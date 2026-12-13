@@ -56,7 +56,7 @@ flowchart TD
         DynamicPlanner["Dynamisk lagplanlegger (VRAM-margin & Flyt)"]
         CUDA_PTX["CUDA Driver API (nvcuda.dll) PTX-kjerner"]
         CPU_AVX["CPU AVX2+FMA SIMD (Rayon trådpool)"]
-        ModelArch["Modellarkitektur (Qwen3.5 SSM DeltaNet / Standard Transformer)"]
+        ModelArch["Modellarkitekturer (Gemma 4 PLE/MoE/SWA, Gemma 2/3, Qwen 3/3.5, Llama 3, Phi-4)"]
         Sampler["Sampler (Temperatur, Top-P, Repetisjonssperre)"]
         AutoEval["Auto-vurder & Fortsett (Gjenbruk av KV-cache)"]
     end
@@ -290,6 +290,7 @@ flowchart LR
 - **Minnesikkerhet**: Working set for prosessen tømmes aldri under aktiv token-generering, slik at minnekartlagte vekter forblir varme i minnet uten sidefeil (page faults).
 
 ### C. Hybrid inferensmotor
-- **CUDA PTX-kjerner**: Egendefinerte PTX-kjerner for kvantiserte matriseoperasjoner (`matmul_q4k`, `matmul_q6k`, `matmul_q5k`, `matmul_q8_0`, `matmul_q4_0`, `matmul_f16`, `matmul_bf16`, `matmul_f32`) og fusjonert SwiGLU FFN (`swiglu_f32`) lastes direkte via `nvcuda.dll` uten eksterne runtime-avhengigheter.
-- **AVX2+FMA CPU-kjerner**: Resterende lag kjøres over Rayon parallell trådpool konfigurert med sub-maksimal trådmengde og `THREAD_PRIORITY_BELOW_NORMAL`.
-- **Tilstandsbevarende auto-vurdering**: Modellen gjenbruker sin eksisterende KV-cache og State Space Model (SSM)-tilstand for å vurdere svaret og fullføre avkuttede setninger uten å måtte kjøre oppstarts-prefill på nytt.
+- **CUDA PTX-kjerner & Pinned Async DMA**: 19 egendefinerte 32-lane warp-kooperative PTX-kjerner (`Q4_K`, `Q6_K`, `Q5_K`, `Q3_K`, `Q2_K`, `IQ4_XS`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ4_NL`, `MXFP4`, `F16`, `BF16`, `F32`, `swiglu_f32`, `geglu_f32`, `geglu_split_f32`) kjøres over en ikke-blokkerende CUDA-stream med page-locked pinned host-buffere via `nvcuda.dll`.
+- **Google Gemma 4-arkitektur (`src/gemma4.rs`)**: Full støtte for E2B/E4B (Per-Layer Embeddings + KV-lagdeling med prefill-pruning), 12B, 26B-A4B MoE (128 eksperter / top-8 + parallell shared MLP) og 31B Dense, inkl. dual head-dim (256/512), proportional RoPE (`rope_freqs.weight`), uvektet V-RMSNorm, `V=K` alternative attention og `final_logit_softcapping`.
+- **Prefix KV-Cache Gjenbruk**: Sammenligner token-prefiks mellom samtale-turer og gjenbruker eksisterende KV-cache direkte uten re-prefill.
+- **AVX2+FMA CPU-kjerner**: Full vektorisering for alle kvantiseringsformater og resterende CPU-lag over Rayon-trådpool med `THREAD_PRIORITY_BELOW_NORMAL`.

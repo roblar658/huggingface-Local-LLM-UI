@@ -1,6 +1,7 @@
+use crate::chat_template::ChatMessage;
 use crate::hardware::{HardwareSpec, ResourceGovernor, ResourceLevel, ResourceSnapshot};
-use crate::hf_client::{HfModel, HfPoliteClient};
-use crate::inference::LocalLlm;
+use crate::hf_client::{GgufFileEntry, HfModel, HfPoliteClient};
+use crate::inference::{GenerationStats, HybridStatus, LocalLlm};
 use crate::recommender::{assess_model, FitLevel};
 use eframe::egui;
 use std::path::PathBuf;
@@ -17,19 +18,32 @@ enum ActiveTab {
     Chat,
 }
 
+#[allow(dead_code)]
+pub struct LoadedModelInfo {
+    pub model_name: String,
+    pub architecture: String,
+    pub variant_info: String,
+    pub chat_template_name: String,
+    pub default_temp: Option<f32>,
+    pub default_top_p: Option<f32>,
+    pub default_top_k: Option<usize>,
+}
+
 pub enum AppEvent {
     HardwareDetected(HardwareSpec),
     ModelsLoaded(Result<Vec<HfModel>, String>),
-    FilesLoaded(Result<Vec<String>, String>),
+    FilesLoaded(Result<Vec<GgufFileEntry>, String>),
     DownloadProgress {
+        #[allow(dead_code)]
         filename: String,
         downloaded: u64,
         total: u64,
     },
     DownloadFinished(Result<PathBuf, String>),
-    ModelLoadResult(Result<String, String>),
+    ModelLoadResult(Result<(String, LoadedModelInfo), String>),
     InferenceToken(String),
-    InferenceFinished,
+    InferenceStats(GenerationStats),
+    InferenceFinished(GenerationStats),
     InferenceCancelled,
     InferenceError(String),
     CompositePromptReady(String),
@@ -41,7 +55,9 @@ pub struct AttachedImage {
     pub id: usize,
     pub path: PathBuf,
     pub texture: Option<egui::TextureHandle>,
+    #[allow(dead_code)]
     pub width: usize,
+    #[allow(dead_code)]
     pub height: usize,
 }
 
@@ -59,8 +75,10 @@ pub struct HfAssistantApp {
     is_loading_models: bool,
     filter_search: String,
     filter_only_fitting: bool,
+    hf_token: String,
+    show_token_box: bool,
     selected_model: Option<HfModel>,
-    model_files: Vec<String>,
+    model_files: Vec<GgufFileEntry>,
     is_loading_files: bool,
     selected_file: Option<String>,
 
@@ -68,6 +86,7 @@ pub struct HfAssistantApp {
     downloading_filename: Option<String>,
     download_fraction: f32,
     download_bytes_str: String,
+    download_cancel_flag: Arc<AtomicBool>,
     downloaded_models: Vec<PathBuf>,
 
     // System Prompt
@@ -77,13 +96,17 @@ pub struct HfAssistantApp {
 
     // Chat / Prompting
     loaded_llm: Arc<Mutex<Option<LocalLlm>>>,
-    cached_hybrid_status: Option<crate::inference::HybridStatus>,
+    cached_hybrid_status: Option<HybridStatus>,
+    loaded_model_info: Option<LoadedModelInfo>,
+    last_gen_stats: Option<GenerationStats>,
     selected_llm_path: Option<PathBuf>,
     is_loading_llm: bool,
     chat_history: Vec<(String, String)>, // (sender, text)
     current_prompt: String,
     temperature: f32,
     top_p: f32,
+    top_k: usize,
+    repeat_penalty: f32,
     max_tokens: usize,
     use_context: bool,
     enable_ocr_paste: bool,
@@ -104,6 +127,12 @@ impl HfAssistantApp {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
 
         let (event_tx, event_rx) = channel();
+        let resource_governor = Arc::new(ResourceGovernor::new());
+        let initial_snapshot = resource_governor.sample();
+        let env_token = std::env::var("HF_TOKEN")
+            .ok()
+            .or_else(|| std::env::var("HUGGING_FACE_HUB_TOKEN").ok())
+            .unwrap_or_default();
 
         let mut app = Self {
             tokio_handle: tokio_handle.clone(),
@@ -112,12 +141,14 @@ impl HfAssistantApp {
 
             active_tab: ActiveTab::Explore,
             hardware: None,
-            status_msg: "Starter Hugging Face Assistant...".to_string(),
+            status_msg: "Starter Hugging Face Assistant v2 (Gemma 4 klar)...".to_string(),
 
             models: Vec::new(),
             is_loading_models: true,
             filter_search: String::new(),
             filter_only_fitting: false,
+            hf_token: env_token,
+            show_token_box: false,
             selected_model: None,
             model_files: Vec::new(),
             is_loading_files: false,
@@ -126,21 +157,26 @@ impl HfAssistantApp {
             downloading_filename: None,
             download_fraction: 0.0,
             download_bytes_str: String::new(),
+            download_cancel_flag: Arc::new(AtomicBool::new(false)),
             downloaded_models: Vec::new(),
 
-            system_prompt: "Du er en ekstremt kortfattet assistent. Svar kun med selve svaret på norsk i maksimalt 1–2 korte setninger uten innledning. Om ikke mulig, øk antall setninger med 1 inntil det gir mening.".to_string(),
+            system_prompt: "Du er en hjelpsom, presis og kortfattet assistent. Svar direkte på norsk med mindre brukeren ber om et annet språk.".to_string(),
             disable_thinking_tags: true,
-            system_prompt_approved: false,
+            system_prompt_approved: true,
 
             loaded_llm: Arc::new(Mutex::new(None)),
             cached_hybrid_status: None,
+            loaded_model_info: None,
+            last_gen_stats: None,
             selected_llm_path: None,
             is_loading_llm: false,
             chat_history: Vec::new(),
             current_prompt: String::new(),
             temperature: 0.7,
-            top_p: 0.9,
-            max_tokens: 500,
+            top_p: 0.92,
+            top_k: 64,
+            repeat_penalty: 1.06,
+            max_tokens: 800,
             use_context: true,
             enable_ocr_paste: true,
             auto_evaluate_and_continue: true,
@@ -150,14 +186,10 @@ impl HfAssistantApp {
             is_generating: false,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             egui_ctx: cc.egui_ctx.clone(),
-            resource_governor: {
-                let gov = Arc::new(ResourceGovernor::new());
-                gov
-            },
-            resource_snapshot: ResourceGovernor::new().sample(),
+            resource_governor,
+            resource_snapshot: initial_snapshot,
             last_resource_refresh: std::time::Instant::now(),
         };
-        app.resource_snapshot = app.resource_governor.sample();
 
         // 1. Detekter maskinvare asynkront
         let tx = event_tx.clone();
@@ -174,10 +206,19 @@ impl HfAssistantApp {
             app.load_selected_model();
         }
 
-        // 3. Hent modeller fra HF
+        // 3. Hent modeller fra HF (inkl. kuraterte Google Gemma 4 modeller)
         app.fetch_hf_models();
 
         app
+    }
+
+    fn current_auth_token(&self) -> Option<String> {
+        let t = self.hf_token.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        }
     }
 
     fn refresh_local_models(&mut self) {
@@ -187,6 +228,14 @@ impl HfAssistantApp {
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if path.extension().and_then(|e| e.to_str()) == Some("gguf") {
+                        let fname = path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_lowercase();
+                        if fname.starts_with("mmproj") || fname.starts_with("mtp-") {
+                            continue;
+                        }
                         if !list.contains(&path) {
                             list.push(path);
                         }
@@ -194,13 +243,15 @@ impl HfAssistantApp {
                 }
             }
         }
+        list.sort();
         self.downloaded_models = list;
     }
 
     fn fetch_hf_models(&self) {
         let tx = self.event_tx.clone();
+        let tok = self.current_auth_token();
         self.tokio_handle.spawn(async move {
-            let client = HfPoliteClient::new();
+            let client = HfPoliteClient::with_token(tok);
             match client.list_open_gguf_models(120).await {
                 Ok(models) => {
                     let _ = tx.send(AppEvent::ModelsLoaded(Ok(models)));
@@ -214,8 +265,9 @@ impl HfAssistantApp {
 
     fn search_hf_hub(&self, query: String) {
         let tx = self.event_tx.clone();
+        let tok = self.current_auth_token();
         self.tokio_handle.spawn(async move {
-            let client = HfPoliteClient::new();
+            let client = HfPoliteClient::with_token(tok);
             match client.search_open_gguf_models(&query, 60).await {
                 Ok(models) => {
                     let _ = tx.send(AppEvent::ModelsLoaded(Ok(models)));
@@ -229,9 +281,10 @@ impl HfAssistantApp {
 
     fn fetch_model_files(&self, model_id: String) {
         let tx = self.event_tx.clone();
+        let tok = self.current_auth_token();
         self.tokio_handle.spawn(async move {
-            let client = HfPoliteClient::new();
-            match client.get_model_files(&model_id).await {
+            let client = HfPoliteClient::with_token(tok);
+            match client.get_model_files_detailed(&model_id).await {
                 Ok(files) => {
                     let _ = tx.send(AppEvent::FilesLoaded(Ok(files)));
                 }
@@ -245,22 +298,27 @@ impl HfAssistantApp {
     fn start_download(&mut self, repo_id: String, filename: String) {
         self.downloading_filename = Some(filename.clone());
         self.download_fraction = 0.0;
-        self.download_bytes_str = "Klargjør nedlasting...".to_string();
+        self.download_bytes_str = "Klargjør gjenopptakbar nedlasting...".to_string();
         self.status_msg = format!("Laster ned {}...", filename);
+        self.download_cancel_flag.store(false, Ordering::SeqCst);
 
         let tx = self.event_tx.clone();
         let fname_clone = filename.clone();
         let repo_clone = repo_id.clone();
+        let auth_tok = self.current_auth_token();
+        let cancel_arc = self.download_cancel_flag.clone();
 
         self.tokio_handle.spawn(async move {
             let models_dir = crate::downloader::get_default_models_dir();
             let tx_prog = tx.clone();
             let fname_for_prog = fname_clone.clone();
 
-            let res = crate::downloader::download_hf_file_with_progress(
+            let res = crate::downloader::download_hf_file_with_progress_cancelable(
                 &repo_clone,
                 &fname_clone,
                 &models_dir,
+                auth_tok.as_deref(),
+                Some(cancel_arc.as_ref()),
                 move |downloaded, total| {
                     let _ = tx_prog.send(AppEvent::DownloadProgress {
                         filename: fname_for_prog.clone(),
@@ -271,11 +329,14 @@ impl HfAssistantApp {
             )
             .await;
 
-            // Smart nedlasting av tokenizer.json (sjekker både GGUF-depot og moder-depot)
-            let _ = crate::downloader::ensure_tokenizer_for_repo(&repo_clone, &models_dir).await;
-
             match res {
                 Ok(path) => {
+                    // Forhåndslast modellspesifikk tokenizer i egen tokenizers/-undermappe
+                    let _ = crate::downloader::ensure_tokenizer_for_gguf_file(
+                        &path,
+                        auth_tok.as_deref(),
+                    )
+                    .await;
                     let _ = tx.send(AppEvent::DownloadFinished(Ok(path)));
                 }
                 Err(e) => {
@@ -312,7 +373,13 @@ impl HfAssistantApp {
             let res = crate::ocr::OcrEngine::grab_clipboard_image(&dest_png, &dest_thumb_raw);
             match res {
                 Ok((w, h)) => {
-                    let _ = tx.send(AppEvent::ImagePasted(Ok((id, dest_png, dest_thumb_raw, w, h))));
+                    let _ = tx.send(AppEvent::ImagePasted(Ok((
+                        id,
+                        dest_png,
+                        dest_thumb_raw,
+                        w,
+                        h,
+                    ))));
                 }
                 Err(e) => {
                     let err_str = e.to_string();
@@ -351,7 +418,10 @@ impl HfAssistantApp {
             if prompt.is_empty() {
                 format!("[Kjører OCR på {} vedlagt(e) bilde(r)...]", num_images)
             } else {
-                format!("{}\n\n[Kjører OCR på {} vedlagt(e) bilde(r)...]", prompt, num_images)
+                format!(
+                    "{}\n\n[Kjører OCR på {} vedlagt(e) bilde(r)...]",
+                    prompt, num_images
+                )
             }
         } else {
             prompt.clone()
@@ -364,7 +434,7 @@ impl HfAssistantApp {
         self.status_msg = if num_images > 0 {
             format!("Gjenkjenner tekst fra {} bilde(r) med OCR...", num_images)
         } else {
-            "Genererer svar...".to_string()
+            "Kjører prefill og genererer svar...".to_string()
         };
 
         let llm_arc = self.loaded_llm.clone();
@@ -372,6 +442,8 @@ impl HfAssistantApp {
         let max_toks = self.max_tokens;
         let temp = self.temperature as f64;
         let p = self.top_p as f64;
+        let top_k = self.top_k;
+        let rep_pen = self.repeat_penalty;
         let base_system_prompt = self.system_prompt.trim().to_string();
         let disable_think = self.disable_thinking_tags;
         let cancel_arc = self.cancel_flag.clone();
@@ -381,171 +453,285 @@ impl HfAssistantApp {
         let ui_ctx = self.egui_ctx.clone();
 
         thread::spawn(move || {
-            // 1. Kjør OCR på alle vedlagte bilder med linjeskift og mellomrom bevart
-            let mut composite_parts = Vec::new();
-            for (i, img) in images_to_process.iter().enumerate() {
-                if cancel_arc.load(Ordering::Relaxed) {
-                    let _ = tx.send(AppEvent::InferenceCancelled);
-                    return;
-                }
-                let ocr_res = crate::ocr::OcrEngine::recognize_file(&img.path);
-                let text = ocr_res.unwrap_or_default().trim().to_string();
-                if num_images > 1 {
-                    if text.is_empty() {
-                        composite_parts.push(format!("[Bilde {}]:\n(Ingen tekst gjenkjent)", i + 1));
-                    } else {
-                        composite_parts.push(format!("[Bilde {}]:\n{}", i + 1, text));
-                    }
-                } else if text.is_empty() {
-                    composite_parts.push("[Bilde]:\n(Ingen tekst gjenkjent)".to_string());
-                } else if prompt.is_empty() {
-                    composite_parts.push(text);
-                } else {
-                    composite_parts.push(format!("[Bilde]:\n{}", text));
-                }
-            }
-
-            if !prompt.is_empty() {
-                composite_parts.push(prompt.clone());
-            }
-
-            let final_prompt = composite_parts.join("\n\n");
-            let _ = tx.send(AppEvent::CompositePromptReady(final_prompt.clone()));
-
-            // 2. Bygg prompt og system-prompt med eller uten kontekst
-            let (prompt_to_send, sys_to_send) = if use_context {
-                let mut parts: Vec<String> = Vec::new();
-                let history_len = history_snapshot.len();
-                let prior = if history_len >= 2 { &history_snapshot[..history_len - 2] } else { &[] };
-                for (sender, text) in prior {
-                    let t = text.trim();
-                    if t.is_empty() || t == "[Avbrutt av bruker]" || sender == "System" {
-                        continue;
-                    }
-                    if sender == "Du" {
-                        parts.push(format!("[bruker] {}", t));
-                    } else if sender == "Modell" {
-                        parts.push(format!("[AI] {}", t));
-                    }
-                }
-                parts.push(format!("[bruker] {}", final_prompt));
-                let full_prompt = parts.join(" ");
-
-                let context_instruction = "Samtalehistorikk og kontekst er strukturert kronologisk der [bruker] angir meldinger fra brukeren og [AI] angir svar fra assistenten, adskilt med mellomrom. Tolk denne konteksten og svar som [AI] på den siste [bruker]-meldingen.";
-                let full_sys = if base_system_prompt.is_empty() {
-                    context_instruction.to_string()
-                } else {
-                    format!("{} {}", base_system_prompt, context_instruction)
-                };
-
-                (full_prompt, full_sys)
-            } else {
-                (final_prompt.clone(), base_system_prompt)
-            };
-
-            // 3. Utfør inferens med dynamisk ressursstyring og anti-hang
-            let mut guard = llm_arc.lock().unwrap();
-            if let Some(ref mut llm) = *guard {
-                let tx_token = tx.clone();
-                let tx_status = tx.clone();
-                let ctx_tok = ui_ctx.clone();
-                let ctx_stat = ui_ctx.clone();
-                let cancel_for_cb = cancel_arc.clone();
-                let first_answer_ref = Arc::new(Mutex::new(String::new()));
-                let first_ans_cb = first_answer_ref.clone();
-
-                let res = llm.generate_with_callback_and_status(
-                    &sys_to_send,
-                    disable_think,
-                    &prompt_to_send,
-                    max_toks,
-                    temp,
-                    p,
-                    Some(cancel_arc.as_ref()),
-                    move |status_str| {
-                        let _ = tx_status.send(AppEvent::InferenceStatus(status_str.to_string()));
-                        ctx_stat.request_repaint();
-                    },
-                    move |token| {
-                        if cancel_for_cb.load(Ordering::Relaxed) {
-                            return false;
-                        }
-                        if let Ok(mut g) = first_ans_cb.lock() {
-                            g.push_str(token);
-                        }
-                        let _ = tx_token.send(AppEvent::InferenceToken(token.to_string()));
-                        ctx_tok.request_repaint();
-                        true
-                    },
-                );
-
-                if cancel_arc.load(Ordering::Relaxed) {
-                    let _ = tx.send(AppEvent::InferenceCancelled);
-                    ui_ctx.request_repaint();
-                    return;
-                } else if let Err(e) = res {
-                    let msg = e.to_string();
-                    if msg.contains("Avbrutt av bruker") {
+            let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // 1. Kjør OCR på eventuelle vedlagte bilder
+                let mut composite_parts = Vec::new();
+                for (i, img) in images_to_process.iter().enumerate() {
+                    if cancel_arc.load(Ordering::Relaxed) {
                         let _ = tx.send(AppEvent::InferenceCancelled);
-                    } else {
-                        let _ = tx.send(AppEvent::InferenceError(msg));
+                        ui_ctx.request_repaint();
+                        return;
                     }
-                    ui_ctx.request_repaint();
-                    return;
+                    let ocr_res = crate::ocr::OcrEngine::recognize_file(&img.path);
+                    let text = ocr_res.unwrap_or_default().trim().to_string();
+                    if num_images > 1 {
+                        if text.is_empty() {
+                            composite_parts
+                                .push(format!("[Bilde {}]:\n(Ingen tekst gjenkjent)", i + 1));
+                        } else {
+                            composite_parts.push(format!("[Bilde {}]:\n{}", i + 1, text));
+                        }
+                    } else if text.is_empty() {
+                        composite_parts.push("[Bilde]:\n(Ingen tekst gjenkjent)".to_string());
+                    } else if prompt.is_empty() {
+                        composite_parts.push(text);
+                    } else {
+                        composite_parts.push(format!("[Bilde]:\n{}", text));
+                    }
                 }
 
-                // 4. Lynrask tilstandsbasert vurdering og automatisk fortsettelse (uten re-prefill/hang)
-                let first_ans = first_answer_ref.lock().unwrap().clone();
-                if auto_eval && !first_ans.trim().is_empty() {
-                    let tx_eval_token = tx.clone();
-                    let tx_eval_status = tx.clone();
-                    let ctx_eval_tok = ui_ctx.clone();
-                    let ctx_eval_stat = ui_ctx.clone();
-                    let cancel_eval = cancel_arc.clone();
+                if !prompt.is_empty() {
+                    composite_parts.push(prompt.clone());
+                }
 
-                    let eval_res = llm.evaluate_and_continue_with_callback(
-                        &first_ans,
+                let final_prompt = composite_parts.join("\n\n");
+                let _ = tx.send(AppEvent::CompositePromptReady(final_prompt.clone()));
+                ui_ctx.request_repaint();
+
+                // 2. Bygg ekte multi-turn meldingsliste (for native Gemma 4 / Llama 3 / ChatML / Phi-4 + Prefix KV-Cache Reuse!)
+                let mut messages: Vec<ChatMessage> = Vec::new();
+                if use_context {
+                    let history_len = history_snapshot.len();
+                    let prior = if history_len >= 2 {
+                        &history_snapshot[..history_len - 2]
+                    } else {
+                        &[]
+                    };
+                    for (sender, text) in prior {
+                        let t = text.trim();
+                        if t.is_empty() || t == "[Avbrutt av bruker]" || sender == "System" {
+                            continue;
+                        }
+                        if sender == "Du" {
+                            messages.push(ChatMessage {
+                                role: "user".to_string(),
+                                content: t.to_string(),
+                            });
+                        } else if sender == "Modell" {
+                            messages.push(ChatMessage {
+                                role: "assistant".to_string(),
+                                content: t.to_string(),
+                            });
+                        }
+                    }
+                }
+                messages.push(ChatMessage {
+                    role: "user".to_string(),
+                    content: final_prompt,
+                });
+
+                // 3. Utfør inferens med safe mutex recovery og 60 Hz UI-repaint throttling (maks utskriftshastighet!)
+                let mut guard = llm_arc.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref mut llm) = *guard {
+                    llm.set_sampling_extras(top_k, rep_pen);
+
+                    let tx_token = tx.clone();
+                    let tx_status = tx.clone();
+                    let ctx_tok = ui_ctx.clone();
+                    let ctx_stat = ui_ctx.clone();
+                    let cancel_for_cb = cancel_arc.clone();
+                    let first_answer_ref = Arc::new(Mutex::new(String::new()));
+                    let first_ans_cb = first_answer_ref.clone();
+                    let mut last_repaint =
+                        std::time::Instant::now() - std::time::Duration::from_secs(1);
+
+                    let res = llm.generate_messages_with_callback_and_status(
+                        &base_system_prompt,
+                        disable_think,
+                        &messages,
                         max_toks,
                         temp,
                         p,
                         Some(cancel_arc.as_ref()),
                         move |status_str| {
-                            let _ = tx_eval_status.send(AppEvent::InferenceStatus(status_str.to_string()));
-                            ctx_eval_stat.request_repaint();
+                            let _ =
+                                tx_status.send(AppEvent::InferenceStatus(status_str.to_string()));
+                            ctx_stat.request_repaint();
                         },
                         move |token| {
-                            if cancel_eval.load(Ordering::Relaxed) {
+                            if cancel_for_cb.load(Ordering::Relaxed) {
                                 return false;
                             }
-                            let _ = tx_eval_token.send(AppEvent::InferenceToken(token.to_string()));
-                            ctx_eval_tok.request_repaint();
+                            if let Ok(mut g) = first_ans_cb.lock() {
+                                g.push_str(token);
+                            }
+                            let _ = tx_token.send(AppEvent::InferenceToken(token.to_string()));
+                            // Throttle repaint til maks ~60 Hz så høy tok/s aldri bremser GUI-tråden!
+                            if last_repaint.elapsed() >= std::time::Duration::from_millis(16) {
+                                ctx_tok.request_repaint();
+                                last_repaint = std::time::Instant::now();
+                            }
                             true
                         },
                     );
+
+                    let _ = tx.send(AppEvent::InferenceStats(llm.last_stats));
 
                     if cancel_arc.load(Ordering::Relaxed) {
                         let _ = tx.send(AppEvent::InferenceCancelled);
                         ui_ctx.request_repaint();
                         return;
-                    } else if let Err(e) = eval_res {
+                    } else if let Err(e) = res {
                         let msg = e.to_string();
                         if msg.contains("Avbrutt av bruker") {
                             let _ = tx.send(AppEvent::InferenceCancelled);
+                        } else {
+                            let _ = tx.send(AppEvent::InferenceError(msg));
+                        }
+                        ui_ctx.request_repaint();
+                        return;
+                    }
+
+                    // 4. Smart tilstandsbasert fullføring KUN hvis svaret faktisk ble avkuttet!
+                    let first_ans = first_answer_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if auto_eval && !first_ans.trim().is_empty() {
+                        let tx_eval_token = tx.clone();
+                        let tx_eval_status = tx.clone();
+                        let ctx_eval_tok = ui_ctx.clone();
+                        let ctx_eval_stat = ui_ctx.clone();
+                        let cancel_eval = cancel_arc.clone();
+                        let mut last_eval_repaint =
+                            std::time::Instant::now() - std::time::Duration::from_secs(1);
+
+                        let eval_res = llm.evaluate_and_continue_with_callback(
+                            &first_ans,
+                            max_toks,
+                            temp,
+                            p,
+                            Some(cancel_arc.as_ref()),
+                            move |status_str| {
+                                let _ = tx_eval_status
+                                    .send(AppEvent::InferenceStatus(status_str.to_string()));
+                                ctx_eval_stat.request_repaint();
+                            },
+                            move |token| {
+                                if cancel_eval.load(Ordering::Relaxed) {
+                                    return false;
+                                }
+                                let _ = tx_eval_token
+                                    .send(AppEvent::InferenceToken(token.to_string()));
+                                if last_eval_repaint.elapsed()
+                                    >= std::time::Duration::from_millis(16)
+                                {
+                                    ctx_eval_tok.request_repaint();
+                                    last_eval_repaint = std::time::Instant::now();
+                                }
+                                true
+                            },
+                        );
+
+                        if cancel_arc.load(Ordering::Relaxed) {
+                            let _ = tx.send(AppEvent::InferenceCancelled);
                             ui_ctx.request_repaint();
                             return;
+                        } else if let Err(e) = eval_res {
+                            let msg = e.to_string();
+                            if msg.contains("Avbrutt av bruker") {
+                                let _ = tx.send(AppEvent::InferenceCancelled);
+                                ui_ctx.request_repaint();
+                                return;
+                            }
                         }
                     }
-                }
 
-                let _ = tx.send(AppEvent::InferenceFinished);
-                ui_ctx.request_repaint();
-            } else {
+                    let _ = tx.send(AppEvent::InferenceFinished(llm.last_stats));
+                    ui_ctx.request_repaint();
+                } else {
+                    let _ = tx.send(AppEvent::InferenceError(
+                        "Ingen modell er lastet inn i minnet enda. Gå til 'Nedlastinger & Lokale Modeller' og klikk 'Last inn & Åpne i Chat'.".to_string(),
+                    ));
+                    ui_ctx.request_repaint();
+                }
+            }));
+
+            if run_result.is_err() {
                 let _ = tx.send(AppEvent::InferenceError(
-                    "Ingen modell er lastet inn i minnet enda. Gå til 'Nedlastinger & Lokale Modeller' og klikk 'Last inn & Åpne i Chat'.".to_string(),
+                    "Uventet intern feil (fanget trygt for å hindre krasj). Prøv å nullstille chatten eller laste modellen på nytt.".to_string(),
                 ));
                 ui_ctx.request_repaint();
             }
         });
+    }
+
+    fn load_selected_model(&mut self) {
+        if self.is_loading_llm {
+            return;
+        }
+        if let Some(ref path) = self.selected_llm_path {
+            let p_clone = path.clone();
+            let arc_llm = self.loaded_llm.clone();
+            let tx = self.event_tx.clone();
+            let handle = self.tokio_handle.clone();
+            let gov = self.resource_governor.clone();
+            let ui_ctx = self.egui_ctx.clone();
+            let auth_tok = self.current_auth_token();
+
+            self.is_loading_llm = true;
+            self.status_msg = format!(
+                "Laster inn {:?} og identifiserer arkitektur/tokenizer...",
+                path.file_name().unwrap_or_default()
+            );
+
+            thread::spawn(move || {
+                let load_attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // 1. Slipp gammel modell først slik at all GPU VRAM frigjøres før ny modell allokeres!
+                    {
+                        let mut guard = arc_llm.lock().unwrap_or_else(|e| e.into_inner());
+                        *guard = None;
+                    }
+
+                    // 2. Finn eksakt riktig modellspesifikk tokenizer fra GGUF-header (eller None -> innebygd GGUF-tokenizer!)
+                    let tok_path = handle.block_on(async {
+                        crate::downloader::ensure_tokenizer_for_gguf_file(
+                            &p_clone,
+                            auth_tok.as_deref(),
+                        )
+                        .await
+                    });
+
+                    match LocalLlm::load_optional_tokenizer(&p_clone, tok_path.as_deref()) {
+                        Ok(mut model) => {
+                            model.set_resource_governor(gov);
+                            let info = LoadedModelInfo {
+                                model_name: model.model_name.clone(),
+                                architecture: model.architecture.clone(),
+                                variant_info: model.variant_info.clone(),
+                                chat_template_name: model.chat_style.display_name().to_string(),
+                                default_temp: model.default_temp,
+                                default_top_p: model.default_top_p,
+                                default_top_k: model.default_top_k,
+                            };
+                            let hybrid = model.get_hybrid_status();
+                            let msg = format!(
+                                "Modell {:?} ({} | Chat-mal: {} | {}) er lastet inn og klar!",
+                                p_clone.file_name().unwrap_or_default(),
+                                info.variant_info,
+                                info.chat_template_name,
+                                hybrid.summary()
+                            );
+                            let mut guard = arc_llm.lock().unwrap_or_else(|e| e.into_inner());
+                            *guard = Some(model);
+                            ui_ctx.request_repaint();
+                            let _ = tx.send(AppEvent::ModelLoadResult(Ok((msg, info))));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::ModelLoadResult(Err(e.to_string())));
+                            ui_ctx.request_repaint();
+                        }
+                    }
+                }));
+
+                if load_attempt.is_err() {
+                    let _ = tx.send(AppEvent::ModelLoadResult(Err(
+                        "Uventet feil under modelllasting (filen kan være ufullstendig eller korrupt).".to_string(),
+                    )));
+                    ui_ctx.request_repaint();
+                }
+            });
+        }
     }
 }
 
@@ -553,9 +739,7 @@ fn get_animated_hourglass(ctx: &egui::Context) -> &'static str {
     let time = ctx.input(|i| i.time);
     let step = ((time * 2.8) as usize) % 4;
     match step {
-        0 => "⏳",
-        1 => "⌛",
-        2 => "⏳",
+        0 | 2 => "⏳",
         _ => "⌛",
     }
 }
@@ -578,7 +762,7 @@ impl eframe::App for HfAssistantApp {
             self.resource_snapshot = self.resource_governor.sample();
             self.last_resource_refresh = std::time::Instant::now();
         }
-        if self.enable_ocr_paste && !self.is_pasting_image {
+        if self.enable_ocr_paste && !self.is_pasting_image && self.active_tab == ActiveTab::Chat {
             let wants_paste = ctx.input(|i| {
                 (i.modifiers.ctrl && i.key_pressed(egui::Key::V))
                     || (i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::V))
@@ -591,6 +775,7 @@ impl eframe::App for HfAssistantApp {
             self.cancel_generation();
         }
 
+        // Tøm hele meldingskøen på én frame for maksimal utprintingshastighet!
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
                 AppEvent::HardwareDetected(hw) => {
@@ -627,12 +812,9 @@ impl eframe::App for HfAssistantApp {
                     match res {
                         Ok(files) => {
                             self.model_files = files;
-                            self.selected_file = self
-                                .model_files
-                                .iter()
-                                .find(|f| f.to_lowercase().contains("q4_k_m"))
-                                .cloned()
-                                .or_else(|| self.model_files.first().cloned());
+                            // Listen er allerede sortert etter anbefalt kvantisering (UD-Q4_K_M / Q4_K_M / Q4_0 først)
+                            self.selected_file =
+                                self.model_files.first().map(|f| f.rfilename.clone());
                         }
                         Err(err) => {
                             self.status_msg = format!("Feil ved henting av filer: {}", err);
@@ -645,15 +827,26 @@ impl eframe::App for HfAssistantApp {
                     total,
                 } => {
                     if total > 0 {
-                        self.download_fraction = downloaded as f32 / total as f32;
-                        let mb_down = downloaded as f64 / 1024.0 / 1024.0;
-                        let mb_tot = total as f64 / 1024.0 / 1024.0;
-                        self.download_bytes_str = format!(
-                            "{:.1} MB / {:.1} MB ({:.1}%)",
-                            mb_down,
-                            mb_tot,
-                            self.download_fraction * 100.0
-                        );
+                        self.download_fraction = (downloaded as f32 / total as f32).clamp(0.0, 1.0);
+                        let gb_down = downloaded as f64 / (1024.0 * 1024.0 * 1024.0);
+                        let gb_tot = total as f64 / (1024.0 * 1024.0 * 1024.0);
+                        if gb_tot >= 1.0 {
+                            self.download_bytes_str = format!(
+                                "{:.2} GB / {:.2} GB ({:.1}%)",
+                                gb_down,
+                                gb_tot,
+                                self.download_fraction * 100.0
+                            );
+                        } else {
+                            let mb_down = downloaded as f64 / (1024.0 * 1024.0);
+                            let mb_tot = total as f64 / (1024.0 * 1024.0);
+                            self.download_bytes_str = format!(
+                                "{:.1} MB / {:.1} MB ({:.1}%)",
+                                mb_down,
+                                mb_tot,
+                                self.download_fraction * 100.0
+                            );
+                        }
                     }
                 }
                 AppEvent::DownloadFinished(res) => {
@@ -668,14 +861,25 @@ impl eframe::App for HfAssistantApp {
                             self.selected_llm_path = Some(path);
                         }
                         Err(e) => {
-                            self.status_msg = format!("Nedlasting feilet: {}", e);
+                            self.status_msg = format!("Nedlasting: {}", e);
                         }
                     }
                 }
                 AppEvent::ModelLoadResult(res) => {
                     self.is_loading_llm = false;
                     match res {
-                        Ok(msg) => {
+                        Ok((msg, info)) => {
+                            // Bruk modellens anbefalte sampling-verdier (f.eks. Gemma 4: temp=1.0, top_p=0.95, top_k=64)
+                            if let Some(t) = info.default_temp {
+                                self.temperature = t.clamp(0.1, 1.5);
+                            }
+                            if let Some(p) = info.default_top_p {
+                                self.top_p = p.clamp(0.5, 1.0);
+                            }
+                            if let Some(k) = info.default_top_k {
+                                self.top_k = k.clamp(1, 200);
+                            }
+                            self.loaded_model_info = Some(info);
                             self.status_msg = msg.clone();
                             self.chat_history.push(("System".to_string(), msg));
                         }
@@ -689,16 +893,23 @@ impl eframe::App for HfAssistantApp {
                 AppEvent::InferenceStatus(status) => {
                     self.status_msg = status;
                 }
+                AppEvent::InferenceStats(stats) => {
+                    self.last_gen_stats = Some(stats);
+                }
                 AppEvent::InferenceToken(token) => {
                     if let Some((_, text)) = self.chat_history.last_mut() {
                         text.push_str(&token);
                     }
                 }
-                AppEvent::InferenceFinished => {
+                AppEvent::InferenceFinished(stats) => {
                     self.is_generating = false;
-                    if self.status_msg.starts_with("Generer") || self.status_msg.starts_with("Vurder") {
-                        self.status_msg = "Generering og vurdering fullført.".to_string();
-                    }
+                    self.last_gen_stats = Some(stats);
+                    let badge = stats.format_badge();
+                    self.status_msg = if badge.is_empty() {
+                        "Generering fullført.".to_string()
+                    } else {
+                        format!("Ferdig • {}", badge)
+                    };
                 }
                 AppEvent::InferenceCancelled => {
                     self.is_generating = false;
@@ -723,15 +934,22 @@ impl eframe::App for HfAssistantApp {
                     if len >= 2 {
                         self.chat_history[len - 2].1 = composite;
                     }
-                    self.status_msg = "Genererer svar...".to_string();
+                    self.status_msg = "Kjører prefill og genererer svar...".to_string();
                 }
                 AppEvent::ImagePasted(res) => {
                     self.is_pasting_image = false;
                     match res {
                         Ok((id, png_path, thumb_path, w, h)) => {
-                            let texture = if let Ok((tw, th, pixels)) = crate::ocr::OcrEngine::load_thumbnail_raw(&thumb_path) {
-                                let color_img = egui::ColorImage::from_rgba_unmultiplied([tw, th], &pixels);
-                                Some(ctx.load_texture(format!("thumb_{}", id), color_img, Default::default()))
+                            let texture = if let Ok((tw, th, pixels)) =
+                                crate::ocr::OcrEngine::load_thumbnail_raw(&thumb_path)
+                            {
+                                let color_img =
+                                    egui::ColorImage::from_rgba_unmultiplied([tw, th], &pixels);
+                                Some(ctx.load_texture(
+                                    format!("thumb_{}", id),
+                                    color_img,
+                                    Default::default(),
+                                ))
                             } else {
                                 None
                             };
@@ -742,7 +960,11 @@ impl eframe::App for HfAssistantApp {
                                 width: w,
                                 height: h,
                             });
-                            self.status_msg = format!("Bilde #{} lagt til (totalt {} bilde(r) vedlagt).", id, self.attached_images.len());
+                            self.status_msg = format!(
+                                "Bilde #{} lagt til (totalt {} bilde(r) vedlagt).",
+                                id,
+                                self.attached_images.len()
+                            );
                         }
                         Err(err) => {
                             if !err.is_empty() {
@@ -754,7 +976,7 @@ impl eframe::App for HfAssistantApp {
             }
         }
 
-        // Topp-panel med maskinvareoversikt (samme stil som før)
+        // Topp-panel med maskinvareoversikt og faner
         egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -764,8 +986,8 @@ impl eframe::App for HfAssistantApp {
                         .strong(),
                 );
                 ui.label(
-                    egui::RichText::new("Windows / Rust GUI")
-                        .color(egui::Color32::from_rgb(0, 180, 255))
+                    egui::RichText::new("v2 • Google Gemma 4 & Hybrid CUDA/AVX2")
+                        .color(egui::Color32::from_rgb(0, 195, 255))
                         .strong(),
                 );
 
@@ -774,18 +996,38 @@ impl eframe::App for HfAssistantApp {
                         self.is_loading_models = true;
                         self.fetch_hf_models();
                     }
+                    if ui
+                        .button(if self.hf_token.trim().is_empty() {
+                            "🔑 HF Token"
+                        } else {
+                            "🔑 HF Token (✓)"
+                        })
+                        .on_hover_text("Valgfritt Hugging Face-token for modeller med lisenskrav")
+                        .clicked()
+                    {
+                        self.show_token_box = !self.show_token_box;
+                    }
                 });
             });
+
+            if self.show_token_box {
+                ui.horizontal(|ui| {
+                    ui.label("HF Token (valgfritt, ikke nødvendig for åpne Gemma 4-modeller):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.hf_token)
+                            .password(true)
+                            .desired_width(280.0)
+                            .hint_text("hf_..."),
+                    );
+                });
+            }
 
             ui.add_space(4.0);
 
             ui.group(|ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if let Some(ref hw) = self.hardware {
-                        ui.label(format!(
-                            "🖥️ CPU: {} ({} kjerner)",
-                            hw.cpu_brand, hw.cpu_cores
-                        ));
+                        ui.label(format!("🖥️ CPU: {} ({} tråder)", hw.cpu_brand, hw.cpu_cores));
                         ui.separator();
                         ui.label(format!(
                             "💾 RAM: {:.1} GB (ledig {:.1} GB)",
@@ -803,16 +1045,15 @@ impl eframe::App for HfAssistantApp {
                         ui.separator();
                         if let Some(ref st) = self.cached_hybrid_status {
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "⚡ {}",
-                                    st.summary()
-                                ))
-                                .color(if st.gpu_layers == st.total_layers && st.total_layers > 0 {
-                                    egui::Color32::from_rgb(50, 220, 100)
-                                } else {
-                                    egui::Color32::from_rgb(240, 200, 50)
-                                })
-                                .strong(),
+                                egui::RichText::new(format!("⚡ {}", st.summary()))
+                                    .color(
+                                        if st.gpu_layers == st.total_layers && st.total_layers > 0 {
+                                            egui::Color32::from_rgb(50, 220, 100)
+                                        } else {
+                                            egui::Color32::from_rgb(240, 200, 50)
+                                        },
+                                    )
+                                    .strong(),
                             );
                             ui.separator();
                         }
@@ -824,7 +1065,7 @@ impl eframe::App for HfAssistantApp {
                         };
                         ui.label(
                             egui::RichText::new(format!(
-                                "⚡ Ressursstyring: {}",
+                                "⚡ {}",
                                 self.resource_snapshot.status_badge()
                             ))
                             .color(badge_color)
@@ -848,37 +1089,37 @@ impl eframe::App for HfAssistantApp {
                 ui.selectable_value(
                     &mut self.active_tab,
                     ActiveTab::Downloads,
-                    "📥 Nedlastinger & Lokale Modeller",
+                    format!("📥 Lokale Modeller ({})", self.downloaded_models.len()),
                 );
                 let sys_label = if self.system_prompt_approved {
                     "⚙️ System Prompt (✓)"
                 } else {
                     "⚙️ System Prompt"
                 };
-                ui.selectable_value(
-                    &mut self.active_tab,
-                    ActiveTab::SystemPrompt,
-                    sys_label,
-                );
+                ui.selectable_value(&mut self.active_tab, ActiveTab::SystemPrompt, sys_label);
                 ui.selectable_value(&mut self.active_tab, ActiveTab::Chat, "💬 Chat & Prompting");
             });
-            ui.add_space(6.0);
+            ui.add_space(4.0);
         });
 
-        // Bunn-panel med status og fremdriftsindikator
+        // Bunn-panel med status, nedlasting og hastighetsmåler
         egui::TopBottomPanel::bottom("status_panel").show(ctx, |ui| {
             ui.add_space(4.0);
-            if let Some(ref fname) = self.downloading_filename {
+            if let Some(ref fname) = self.downloading_filename.clone() {
                 ui.horizontal(|ui| {
                     ui.label(format!("⏳ Laster ned {}:", fname));
                     ui.add(egui::ProgressBar::new(self.download_fraction).show_percentage());
                     ui.label(&self.download_bytes_str);
+                    if ui.button("⏹ Avbryt").clicked() {
+                        self.download_cancel_flag.store(true, Ordering::SeqCst);
+                        self.status_msg = "Avbryter nedlasting (fremdrift lagres i .part)...".to_string();
+                    }
                 });
             }
             if self.is_loading_llm {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Laster inn GGUF-modell og tokenizer i minnet...");
+                    ui.label("Minnekartlegger GGUF-modell, verifiserer tokenizer og laster lag til GPU...");
                 });
             }
             ui.horizontal(|ui| {
@@ -905,7 +1146,7 @@ impl eframe::App for HfAssistantApp {
         });
 
         if self.downloading_filename.is_some() || self.is_generating || self.is_loading_llm {
-            let repaint_ms = if is_focused { 33 } else { 150 };
+            let repaint_ms = if is_focused { 50 } else { 200 };
             ctx.request_repaint_after(std::time::Duration::from_millis(repaint_ms));
         }
     }
@@ -944,20 +1185,30 @@ impl HfAssistantApp {
 
         ui.add_space(4.0);
 
-        // Kategori-knapper / Hurtigfiltre
+        // Moderne kategori-knapper / Hurtigfiltre med Google Gemma 4 i front!
         ui.horizontal_wrapped(|ui| {
             ui.label("Hurtigvalg:");
             if ui.small_button("Alle").clicked() {
                 self.filter_search.clear();
             }
-            if ui.small_button("⚡ 1B - 3B").clicked() {
-                self.filter_search = "3b".to_string();
+            if ui
+                .small_button(
+                    egui::RichText::new("💎 Gemma 4 (NY!)")
+                        .color(egui::Color32::from_rgb(100, 230, 255))
+                        .strong(),
+                )
+                .clicked()
+            {
+                self.filter_search = "gemma-4".to_string();
             }
-            if ui.small_button("🔥 7B - 9B").clicked() {
-                self.filter_search = "7b".to_string();
+            if ui.small_button("⚡ Gemma 4 Edge (E2B/E4B)").clicked() {
+                self.filter_search = "gemma-4-E".to_string();
             }
-            if ui.small_button("🚀 14B - 32B").clicked() {
-                self.filter_search = "14b".to_string();
+            if ui.small_button("💎 Gemma 3").clicked() {
+                self.filter_search = "gemma-3".to_string();
+            }
+            if ui.small_button("✨ Qwen 3 / 3.5").clicked() {
+                self.filter_search = "Qwen3".to_string();
             }
             if ui.small_button("🧠 DeepSeek / R1").clicked() {
                 self.filter_search = "DeepSeek".to_string();
@@ -965,14 +1216,11 @@ impl HfAssistantApp {
             if ui.small_button("💻 Coder").clicked() {
                 self.filter_search = "Coder".to_string();
             }
-            if ui.small_button("✨ Qwen 2.5").clicked() {
-                self.filter_search = "Qwen2.5".to_string();
-            }
             if ui.small_button("🦙 Llama 3").clicked() {
                 self.filter_search = "Llama-3".to_string();
             }
-            if ui.small_button("💎 Gemma 2").clicked() {
-                self.filter_search = "gemma".to_string();
+            if ui.small_button("📐 Phi-4").clicked() {
+                self.filter_search = "phi-4".to_string();
             }
             if ui.small_button("🌪️ Mistral").clicked() {
                 self.filter_search = "Mistral".to_string();
@@ -989,16 +1237,12 @@ impl HfAssistantApp {
         });
 
         let hw_opt = self.hardware.clone();
+        let q_lower = self.filter_search.to_lowercase();
         let visible_count = self
             .models
             .iter()
             .filter(|m| {
-                if !self.filter_search.is_empty()
-                    && !m
-                        .id
-                        .to_lowercase()
-                        .contains(&self.filter_search.to_lowercase())
-                {
+                if !q_lower.is_empty() && !m.id.to_lowercase().contains(&q_lower) {
                     return false;
                 }
                 if self.filter_only_fitting {
@@ -1032,12 +1276,7 @@ impl HfAssistantApp {
             let selected_model_clone = self.selected_model.clone();
 
             for m in self.models.clone() {
-                if !self.filter_search.is_empty()
-                    && !m
-                        .id
-                        .to_lowercase()
-                        .contains(&self.filter_search.to_lowercase())
-                {
+                if !q_lower.is_empty() && !m.id.to_lowercase().contains(&q_lower) {
                     continue;
                 }
 
@@ -1051,15 +1290,39 @@ impl HfAssistantApp {
                     }
                 }
 
+                let is_gemma4 = m.id.to_lowercase().contains("gemma-4")
+                    || m.gguf
+                        .as_ref()
+                        .and_then(|g| g.architecture.as_deref())
+                        == Some("gemma4");
+
                 ui.group(|ui| {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            ui.label(
-                                egui::RichText::new(&m.id)
-                                    .color(egui::Color32::WHITE)
-                                    .strong()
-                                    .size(15.0),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(&m.id)
+                                        .color(egui::Color32::WHITE)
+                                        .strong()
+                                        .size(15.0),
+                                );
+                                if is_gemma4 {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(90, 225, 255),
+                                        "💎 Gemma 4",
+                                    );
+                                }
+                                if let Some(ctx_len) =
+                                    m.gguf.as_ref().and_then(|g| g.context_length)
+                                {
+                                    let k = ctx_len / 1024;
+                                    ui.label(
+                                        egui::RichText::new(format!("({}K ctx)", k))
+                                            .weak()
+                                            .small(),
+                                    );
+                                }
+                            });
 
                             ui.horizontal(|ui| {
                                 if let Some(ref a) = assessment {
@@ -1078,7 +1341,10 @@ impl HfAssistantApp {
                                         ),
                                     };
                                     ui.colored_label(color, text);
-                                    ui.label(format!("(Est. {})", a.est_param_size));
+                                    ui.label(format!(
+                                        "(Est. {}, ~{:.1} GB)",
+                                        a.est_param_size, a.req_memory_gb
+                                    ));
                                 }
                                 if let Some(dl) = m.downloads {
                                     let dl_str = if dl >= 1_000_000 {
@@ -1105,34 +1371,48 @@ impl HfAssistantApp {
                     if let Some(ref sel) = selected_model_clone {
                         if sel.id == m.id {
                             ui.separator();
-                            ui.label("Tilgjengelige GGUF-filer:");
+                            ui.label("Tilgjengelige GGUF-filer (sortert etter anbefalt kvantisering):");
 
                             if self.is_loading_files {
-                                ui.spinner();
-                                ui.label("Henter filoversikt fra Hugging Face...");
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label("Henter filoversikt og filstørrelser fra Hugging Face...");
+                                });
                             } else if self.model_files.is_empty() {
-                                ui.label("Ingen GGUF-filer funnet.");
+                                ui.label("Ingen enkeltstående GGUF-modellfiler funnet i dette depotet.");
                             } else {
                                 let mut trigger_download: Option<(String, String)> = None;
+                                let selected_label = self
+                                    .selected_file
+                                    .as_deref()
+                                    .and_then(|sf| {
+                                        self.model_files
+                                            .iter()
+                                            .find(|e| e.rfilename == sf)
+                                            .map(|e| e.display_label())
+                                    })
+                                    .unwrap_or_else(|| "Velg fil".to_string());
+
                                 ui.horizontal(|ui| {
-                                    egui::ComboBox::from_label("Velg kvantisering")
-                                        .selected_text(
-                                            self.selected_file
-                                                .as_deref()
-                                                .unwrap_or("Velg fil"),
-                                        )
+                                    egui::ComboBox::from_id_source("quant_combo")
+                                        .width(420.0)
+                                        .selected_text(selected_label)
                                         .show_ui(ui, |ui| {
                                             for f in &self.model_files {
                                                 ui.selectable_value(
                                                     &mut self.selected_file,
-                                                    Some(f.clone()),
-                                                    f,
+                                                    Some(f.rfilename.clone()),
+                                                    f.display_label(),
                                                 );
                                             }
                                         });
 
                                     if let Some(ref target_file) = self.selected_file {
-                                        if ui.button("📥 Start nedlasting").clicked() {
+                                        let busy = self.downloading_filename.is_some();
+                                        if ui
+                                            .add_enabled(!busy, egui::Button::new("📥 Start nedlasting"))
+                                            .clicked()
+                                        {
                                             trigger_download =
                                                 Some((sel.id.clone(), target_file.clone()));
                                         }
@@ -1152,95 +1432,96 @@ impl HfAssistantApp {
     }
 
     fn render_downloads_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading(
-            egui::RichText::new("Nedlastede modeller i C:\\dev\\hf_local_assistant\\models")
-                .color(egui::Color32::WHITE)
-                .strong(),
-        );
+        let default_dir = crate::downloader::get_default_models_dir();
+        ui.horizontal(|ui| {
+            ui.heading(
+                egui::RichText::new("Lokale nedlastede GGUF-modeller")
+                    .color(egui::Color32::WHITE)
+                    .strong(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("🔄 Oppdater").clicked() {
+                    self.refresh_local_models();
+                }
+                if ui.button("📂 Åpne modellmappe").clicked() {
+                    let _ = std::process::Command::new("explorer")
+                        .arg(&default_dir)
+                        .spawn();
+                }
+            });
+        });
         ui.colored_label(
-            egui::Color32::from_gray(225),
-            "Her vises alle .gguf-modeller du har lastet ned lokalt på maskinen.",
+            egui::Color32::from_gray(200),
+            format!("Aktiv modellmappe: {}", default_dir.display()),
         );
         ui.separator();
 
-        let mut local_files = self.downloaded_models.clone();
-        if local_files.is_empty() {
-            self.refresh_local_models();
-            local_files = self.downloaded_models.clone();
-        }
+        let local_files = self.downloaded_models.clone();
 
         if local_files.is_empty() {
             ui.colored_label(
                 egui::Color32::WHITE,
-                "Ingen modeller er lastet ned enda. Gå til fanen 'Utforsk HF Modeller' for å laste ned en modell.",
+                "Ingen modeller er lastet ned enda. Gå til 'Utforsk HF Modeller' og klikk '💎 Gemma 4 (NY!)' for å laste ned en modell.",
             );
         } else {
-            for path in local_files {
-                let fname = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-                let meta = std::fs::metadata(&path).ok();
-                let size_gb = meta
-                    .map(|m| m.len() as f64 / 1024.0 / 1024.0 / 1024.0)
-                    .unwrap_or(0.0);
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for path in local_files {
+                    let fname = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string();
+                    let meta = std::fs::metadata(&path).ok();
+                    let size_gb = meta
+                        .map(|m| m.len() as f64 / (1024.0 * 1024.0 * 1024.0))
+                        .unwrap_or(0.0);
+                    let is_active = self.selected_llm_path.as_ref() == Some(&path);
 
-                ui.group(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("📦 {} ({:.2} GB)", fname, size_gb))
-                                .color(egui::Color32::WHITE)
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} {} ({:.2} GB)",
+                                    if is_active { "✅" } else { "📦" },
+                                    fname,
+                                    size_gb
+                                ))
+                                .color(if is_active {
+                                    egui::Color32::from_rgb(90, 240, 140)
+                                } else {
+                                    egui::Color32::WHITE
+                                })
                                 .strong(),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("💬 Last inn & Åpne i Chat").clicked() {
-                                self.selected_llm_path = Some(path.clone());
-                                self.load_selected_model();
-                                self.active_tab = ActiveTab::Chat;
-                            }
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("💬 Last inn & Åpne i Chat").clicked() {
+                                        self.selected_llm_path = Some(path.clone());
+                                        self.load_selected_model();
+                                        self.active_tab = ActiveTab::Chat;
+                                    }
+                                },
+                            );
                         });
                     });
-                });
-                ui.add_space(4.0);
-            }
+                    ui.add_space(4.0);
+                }
+            });
         }
     }
 
     fn render_system_prompt_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading(
-            egui::RichText::new("System Prompt (Vurdering før bruk)")
+            egui::RichText::new("System Prompt & Tenkemodus")
                 .color(egui::Color32::WHITE)
                 .strong(),
         );
         ui.colored_label(
             egui::Color32::from_gray(225),
-            "Her kan du vurdere, tilpasse og godkjenne System Promptet som styrer modellens oppførsel i chatten.",
+            "Tilpass systeminstruksjoner og velg om moderne modeller (Gemma 4 / Qwen 3 / DeepSeek-R1) skal tenke høyt før svaret.",
         );
         ui.separator();
-
-        ui.group(|ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("Status:")
-                        .color(egui::Color32::WHITE)
-                        .strong(),
-                );
-                if self.system_prompt_approved {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(50, 220, 100),
-                        "🟢 Vurdert og godkjent for bruk i Chat",
-                    );
-                } else {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(240, 200, 50),
-                        "🟡 Ikke godkjent enda – se gjennom under og klikk 'Godkjenn System Prompt'",
-                    );
-                }
-            });
-        });
-
-        ui.add_space(6.0);
 
         ui.group(|ui| {
             ui.label(
@@ -1249,21 +1530,17 @@ impl HfAssistantApp {
                     .strong(),
             );
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Standard (Kortfattet 1–2 setninger)").clicked() {
-                    self.system_prompt = "Du er en ekstremt kortfattet assistent. Svar kun med selve svaret på norsk i maksimalt 1–2 korte setninger uten innledning. Om ikke mulig, øk antall setninger med 1 inntil det gir mening.".to_string();
-                    self.system_prompt_approved = false;
+                if ui.button("Konsis Norsk Assistent (Standard)").clicked() {
+                    self.system_prompt = "Du er en hjelpsom, presis og kortfattet assistent. Svar direkte på norsk med mindre brukeren ber om et annet språk.".to_string();
                 }
-                if ui.button("Konsis Norsk Assistent").clicked() {
-                    self.system_prompt = "Du er en hjelpsom, kunnskapsrik og konsis norskspråklig assistent. Svar alltid direkte og presist på norsk med mindre brukeren ber om et annet språk.".to_string();
-                    self.system_prompt_approved = false;
+                if ui.button("Ekstremt kortfattet (1–2 setninger)").clicked() {
+                    self.system_prompt = "Du er en ekstremt kortfattet assistent. Svar kun med selve svaret på norsk i maksimalt 1–2 korte setninger uten innledning.".to_string();
                 }
                 if ui.button("Rust- & Kodeekspert").clicked() {
-                    self.system_prompt = "Du er en erfaren systemutvikler og Rust-ekspert. Gi presise tekniske svar og ren kode på norsk.".to_string();
-                    self.system_prompt_approved = false;
+                    self.system_prompt = "Du er en erfaren systemutvikler og kodeekspert. Gi presise tekniske svar og ren, veldokumentert kode på norsk.".to_string();
                 }
                 if ui.button("Grundig & Forklarende").clicked() {
                     self.system_prompt = "Du er en grundig fagperson. Forklar ting steg for steg på en oversiktlig måte på norsk.".to_string();
-                    self.system_prompt_approved = false;
                 }
             });
 
@@ -1273,279 +1550,170 @@ impl HfAssistantApp {
                     .color(egui::Color32::WHITE)
                     .strong(),
             );
-            let resp = ui.add_sized(
+            ui.add_sized(
                 [ui.available_width(), 110.0],
                 egui::TextEdit::multiline(&mut self.system_prompt)
                     .text_color(egui::Color32::WHITE)
                     .hint_text("Skriv inn System Prompt her..."),
             );
-            if resp.changed() {
-                self.system_prompt_approved = false;
-            }
 
             ui.add_space(4.0);
-            if ui
-                .checkbox(
-                    &mut self.disable_thinking_tags,
-                    egui::RichText::new(
-                        "Hopp over intern tenkeblokk (<think>...</think>) for raskere, direkte svar",
-                    )
-                    .color(egui::Color32::from_gray(230)),
+            ui.checkbox(
+                &mut self.disable_thinking_tags,
+                egui::RichText::new(
+                    "Rask modus: Hopp over intern tenkeblokk (Gemma 4 <|channel>thought / <think>) for raskest mulig svar",
                 )
-                .changed()
-            {
-                self.system_prompt_approved = false;
-            }
-            if ui
-                .checkbox(
-                    &mut self.use_context,
-                    egui::RichText::new(
-                        "Bruk samtalekontekst (append meldinger med [bruker] og [AI] samt tolkningsinstruks)",
-                    )
-                    .color(egui::Color32::from_gray(230)),
+                .color(egui::Color32::from_gray(230)),
+            );
+            ui.checkbox(
+                &mut self.use_context,
+                egui::RichText::new(
+                    "Bruk ekte fler-turs samtalekontekst med automatisk Prefix KV-Cache gjenbruk",
                 )
-                .changed()
-            {
-                self.system_prompt_approved = false;
-            }
+                .color(egui::Color32::from_gray(230)),
+            );
         });
 
         ui.add_space(6.0);
 
         let words = self.system_prompt.split_whitespace().count();
         let chars = self.system_prompt.chars().count();
-        let est_tokens = ((chars as f32 / 3.8).ceil() as usize).max(1) + 12;
-        let lower = self.system_prompt.to_lowercase();
-        let has_lang = lower.contains("norsk") || lower.contains("engelsk") || lower.contains("språk");
+        let est_tokens = ((chars as f32 / 3.8).ceil() as usize).max(1) + 10;
 
         ui.group(|ui| {
-            ui.label(
-                egui::RichText::new("Vurdering av System Prompt:")
-                    .color(egui::Color32::WHITE)
-                    .strong(),
-            );
             ui.colored_label(
                 egui::Color32::from_gray(230),
                 format!(
-                    "• Størrelse: {} ord ({} tegn, ca. {} prefill-tokens per melding)",
-                    words, chars, est_tokens
-                ),
-            );
-            ui.colored_label(
-                egui::Color32::from_gray(230),
-                format!(
-                    "• Språkinstruks: {}",
-                    if has_lang {
-                        "Spesifisert (sikrer at modellen holder seg til valgt språk)"
-                    } else {
-                        "Ikke spesifisert (modellen kan svare på engelsk)"
-                    }
-                ),
-            );
-            ui.colored_label(
-                egui::Color32::from_gray(230),
-                format!(
-                    "• Tenkeblokk (<think>): {}",
+                    "• Størrelse: {} ord ({} tegn, ca. {} prefill-tokens) • Tenkemodus: {} • Kontekst: {}",
+                    words,
+                    chars,
+                    est_tokens,
                     if self.disable_thinking_tags {
-                        "Deaktivert (gir raskest mulig svar)"
+                        "Rask (direkte svar)"
                     } else {
-                        "Aktivert (modellen tenker høyt før svaret)"
-                    }
-                ),
-            );
-            ui.colored_label(
-                egui::Color32::from_gray(230),
-                format!(
-                    "• Samtalekontekst: {}",
+                        "Aktiv (viser resonnering)"
+                    },
                     if self.use_context {
-                        "Aktivert (appendes med mellomrom, [bruker] og [AI] + instruks i prompt)"
+                        "På (Prefix KV-Cache)"
                     } else {
-                        "Deaktivert (enkelt-forespørsler uten historikk)"
+                        "Av"
                     }
                 ),
             );
         });
 
         ui.add_space(8.0);
-
-        ui.horizontal(|ui| {
-            if ui.button("✅ Godkjenn System Prompt & Åpne Chat").clicked() {
-                self.system_prompt_approved = true;
-                self.status_msg = "System Prompt er vurdert og godkjent.".to_string();
-                self.active_tab = ActiveTab::Chat;
-            }
-            if ui.button("✔️ Godkjenn (bli i fanen)").clicked() {
-                self.system_prompt_approved = true;
-                self.status_msg = "System Prompt er vurdert og godkjent.".to_string();
-            }
-        });
-    }
-
-    fn load_selected_model(&mut self) {
-        if self.is_loading_llm {
-            return;
-        }
-        if let Some(ref path) = self.selected_llm_path {
-            let p_clone = path.clone();
-            let arc_llm = self.loaded_llm.clone();
-            let tx = self.event_tx.clone();
-            let handle = self.tokio_handle.clone();
-            let gov = self.resource_governor.clone();
-            let ui_ctx = self.egui_ctx.clone();
-
-            self.is_loading_llm = true;
-            self.status_msg = format!(
-                "Laster inn {:?} i minnet...",
-                path.file_name().unwrap_or_default()
-            );
-
-            thread::spawn(move || {
-                let models_dir = p_clone.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| crate::downloader::get_default_models_dir());
-                // Sørg for at tokenizer.json er på plass før vi laster GGUF
-                let tok_res = handle.block_on(async {
-                    crate::downloader::ensure_tokenizer_for_repo(
-                        "ornith-ai/Ornith-1.5-9B",
-                        &models_dir,
-                    )
-                    .await
-                });
-
-                let tok_path = match tok_res {
-                    Ok(p) => p,
-                    Err(e) => {
-                        let _ = tx.send(AppEvent::ModelLoadResult(Err(format!(
-                            "Tokenizer-feil: {}",
-                            e
-                        ))));
-                        return;
-                    }
-                };
-
-                {
-                    let mut guard = arc_llm.lock().unwrap();
-                    *guard = None;
-                }
-                match LocalLlm::load(&p_clone, &tok_path) {
-                    Ok(mut model) => {
-                        model.set_resource_governor(gov);
-                        let arch = model.architecture.clone();
-                        let hybrid = model.get_hybrid_status();
-                        let gpu_info = format!(" [{}]", hybrid.summary());
-                        let mut guard = arc_llm.lock().unwrap();
-                        *guard = Some(model);
-                        ui_ctx.request_repaint();
-                        let _ = tx.send(AppEvent::ModelLoadResult(Ok(format!(
-                            "Modell {:?} (arkitektur: {}){} er ferdig lastet inn og klar for prompting!",
-                            p_clone.file_name().unwrap_or_default(),
-                            arch,
-                            gpu_info
-                        ))));
-                    }
-                    Err(e) => {
-                        let _ = tx.send(AppEvent::ModelLoadResult(Err(e.to_string())));
-                    }
-                }
-            });
+        if ui.button("✅ Bruk innstillinger & Åpne Chat").clicked() {
+            self.system_prompt_approved = true;
+            self.status_msg = "System Prompt oppdatert.".to_string();
+            self.active_tab = ActiveTab::Chat;
         }
     }
 
     fn render_chat_tab(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.heading(
-                egui::RichText::new("Lokal Chat & Prompting")
+                egui::RichText::new("Lokal Chat")
                     .color(egui::Color32::WHITE)
                     .strong(),
             );
-            if let Some(ref p) = self.selected_llm_path {
+            if let Some(ref info) = self.loaded_model_info {
                 ui.colored_label(
-                    egui::Color32::from_rgb(0, 200, 100),
+                    egui::Color32::from_rgb(80, 230, 140),
+                    format!("• {} ({})", info.model_name, info.variant_info),
+                );
+                ui.label(
+                    egui::RichText::new(format!("[Mal: {}]", info.chat_template_name))
+                        .color(egui::Color32::from_rgb(130, 200, 255))
+                        .small(),
+                );
+            } else if let Some(ref p) = self.selected_llm_path {
+                ui.colored_label(
+                    egui::Color32::from_rgb(240, 200, 50),
                     format!(
-                        "(Valgt modell: {})",
+                        "(Laster: {})",
                         p.file_name().unwrap_or_default().to_string_lossy()
                     ),
                 );
-                if let Some(ref st) = self.cached_hybrid_status {
-                    let badge_color = if st.gpu_layers == st.total_layers && st.total_layers > 0 {
-                        egui::Color32::from_rgb(50, 220, 100)
-                    } else {
-                        egui::Color32::from_rgb(240, 200, 50)
-                    };
-                    ui.colored_label(
-                        badge_color,
-                        format!("— {}", st.summary()),
-                    );
-                }
             } else {
                 ui.colored_label(
                     egui::Color32::YELLOW,
-                    "(Ingen modell lastet inn - velg fra 'Nedlastinger & Lokale Modeller')",
+                    "(Ingen modell lastet inn – velg fra 'Lokale Modeller' eller last ned Gemma 4)",
                 );
+            }
+
+            if let Some(ref stats) = self.last_gen_stats {
+                let badge = stats.format_badge();
+                if !badge.is_empty() {
+                    ui.separator();
+                    ui.colored_label(egui::Color32::from_rgb(100, 225, 255), badge);
+                }
             }
         });
 
         ui.separator();
 
-        if !self.system_prompt_approved {
-            ui.group(|ui| {
-                ui.horizontal(|ui| {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(240, 200, 50),
-                        "⚠️ System Prompt må vurderes før du starter chat:",
-                    );
-                    if ui.button("⚙️ Vurder i System Prompt-fanen").clicked() {
-                        self.active_tab = ActiveTab::SystemPrompt;
-                    }
-                    if ui.button("✅ Godkjenn standard System Prompt").clicked() {
-                        self.system_prompt_approved = true;
-                        self.status_msg = "System Prompt godkjent.".to_string();
-                    }
-                });
-            });
-            ui.separator();
-        }
+        // Kontrollinje for sampling, tenkemodus og verktøy
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(egui::Color32::WHITE, "Temp:");
+            ui.add(egui::Slider::new(&mut self.temperature, 0.0..=1.5).fixed_decimals(2));
+            ui.colored_label(egui::Color32::WHITE, "Top-K:");
+            ui.add(egui::DragValue::new(&mut self.top_k).range(0..=200));
+            ui.colored_label(egui::Color32::WHITE, "Max:");
+            ui.add(egui::Slider::new(&mut self.max_tokens, 64..=4096));
 
-        ui.horizontal(|ui| {
-            ui.colored_label(egui::Color32::WHITE, "Temperatur:");
-            ui.add(egui::Slider::new(&mut self.temperature, 0.1..=1.5));
-            ui.colored_label(egui::Color32::WHITE, "Max Tokens:");
-            ui.add(egui::Slider::new(&mut self.max_tokens, 50..=2000));
+            let mut thinking_enabled = !self.disable_thinking_tags;
+            if ui
+                .checkbox(
+                    &mut thinking_enabled,
+                    egui::RichText::new("🧠 Tenkemodus").color(egui::Color32::WHITE),
+                )
+                .on_hover_text(
+                    "Aktiverer Gemma 4 / Qwen 3 / DeepSeek intern resonnering før svaret. Skru av for maksimal hastighet.",
+                )
+                .changed()
+            {
+                self.disable_thinking_tags = !thinking_enabled;
+            }
+
             ui.checkbox(
                 &mut self.use_context,
-                egui::RichText::new("Bruk kontekst").color(egui::Color32::WHITE),
+                egui::RichText::new("Kontekst").color(egui::Color32::WHITE),
             )
-            .on_hover_text(
-                "Inkluderer tidligere meldinger formatert med [bruker] og [AI] adskilt med mellomrom samt instruksjon i System Prompt.",
-            );
+            .on_hover_text("Bruker ekte fler-turs samtalehistorikk med Prefix KV-Cache gjenbruk.");
+
             ui.checkbox(
                 &mut self.enable_ocr_paste,
                 egui::RichText::new("Bilde-OCR").color(egui::Color32::WHITE),
-            )
-            .on_hover_text(
-                "Tillater innliming av bilder (fra utklippstavlen eller skjermklipp) som oversettes til tekst via Windows OCR og brukes som prompt.",
             );
+
             ui.checkbox(
                 &mut self.auto_evaluate_and_continue,
-                egui::RichText::new("Auto-vurder & fortsett").color(egui::Color32::WHITE),
+                egui::RichText::new("Fullfør avkutt").color(egui::Color32::WHITE),
             )
             .on_hover_text(
-                "Når AI er ferdig, vurderer den automatisk om svaret er godt nok. Hvis ikke, bes den automatisk om å fortsette og fullføre svaret.",
+                "Fullfører kun dersom svaret faktisk ble kuttet av maks-tokens midt i en setning (0 ms overhead på ferdige svar).",
             );
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .button(egui::RichText::new("🗑️ Nullstill chat").color(egui::Color32::WHITE))
-                    .on_hover_text("Tømmer samtalehistorikken og starter på nytt.")
+                    .button(egui::RichText::new("🗑️ Nullstill").color(egui::Color32::WHITE))
+                    .on_hover_text("Tømmer samtalehistorikk og KV-cache.")
                     .clicked()
                 {
-
-
-            if self.is_generating {
+                    if self.is_generating {
                         self.cancel_generation();
                     }
                     self.chat_history.clear();
-                    self.status_msg = "Samtalehistorikk er nullstilt.".to_string();
+                    self.last_gen_stats = None;
+                    if let Ok(mut guard) = self.loaded_llm.try_lock() {
+                        if let Some(ref mut llm) = *guard {
+                            llm.reset_conversation_cache();
+                        }
+                    }
+                    self.status_msg = "Samtalehistorikk og KV-cache er nullstilt.".to_string();
                 }
-                if ui.button("⚙️ System Prompt").clicked() {
+                if ui.button("⚙️ System").clicked() {
                     self.active_tab = ActiveTab::SystemPrompt;
                 }
             });
@@ -1553,54 +1721,85 @@ impl HfAssistantApp {
 
         ui.separator();
 
-        let text_style = egui::TextStyle::Body;
-        let row_height = ui.text_style_height(&text_style);
-        let num_rows = self.chat_history.len();
-
         let hourglass = get_animated_hourglass(ui.ctx());
+        let attached_extra = if self.attached_images.is_empty() {
+            0.0
+        } else {
+            76.0
+        };
+        let input_height = if self.current_prompt.contains('\n') {
+            74.0
+        } else {
+            42.0
+        };
+        let chat_height = (ui.available_height() - input_height - attached_extra - 24.0).max(180.0);
 
         egui::ScrollArea::vertical()
-            .max_height(430.0)
+            .id_source("chat_scroll")
+            .max_height(chat_height)
+            .auto_shrink([false, false])
             .stick_to_bottom(true)
-            .show_rows(ui, row_height, num_rows, |ui, _row_range| {
+            .show(ui, |ui| {
                 let total = self.chat_history.len();
                 for (idx, (sender, msg)) in self.chat_history.iter().enumerate() {
                     let is_last = idx == total.saturating_sub(1);
                     ui.group(|ui| {
-                        if sender == "Du" {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(100, 180, 255),
-                                format!("👤 {}:", sender),
-                            );
-                        } else if sender == "System" {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(255, 200, 80),
-                                format!("ℹ️ {}:", sender),
-                            );
-                        } else {
-                            let label_header = if is_last && self.is_generating {
-                                format!("🤖 {} {} (Genererer...)", sender, hourglass)
+                        ui.horizontal(|ui| {
+                            if sender == "Du" {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(100, 180, 255),
+                                    format!("👤 {}:", sender),
+                                );
+                            } else if sender == "System" {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(255, 200, 80),
+                                    format!("ℹ️ {}:", sender),
+                                );
                             } else {
-                                format!("🤖 {}:", sender)
-                            };
-                            ui.colored_label(
-                                egui::Color32::from_rgb(100, 255, 150),
-                                label_header,
-                            );
-                        }
-                        // Lysere, ren hvit tekst for høy kontrast i chat, med timeglass-symbol når den tenker
+                                let label_header = if is_last && self.is_generating {
+                                    format!("🤖 {} {} (Genererer...)", sender, hourglass)
+                                } else {
+                                    format!("🤖 {}:", sender)
+                                };
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(100, 255, 150),
+                                    label_header,
+                                );
+                            }
+
+                            if !msg.is_empty() && !(is_last && self.is_generating) {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("📋").on_hover_text("Kopier tekst").clicked() {
+                                            ui.output_mut(|o| o.copied_text = msg.clone());
+                                        }
+                                    },
+                                );
+                            }
+                        });
+
                         if is_last && self.is_generating && msg.is_empty() {
                             ui.colored_label(
                                 egui::Color32::from_rgb(255, 215, 0),
-                                format!("{} Tenker og gjør klar svar...", hourglass),
+                                format!("{} Prosesserer kontekst og klargjør svar...", hourglass),
                             );
                         } else if is_last && self.is_generating {
-                            ui.colored_label(
-                                egui::Color32::WHITE,
-                                format!("{} {}", msg, hourglass),
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!("{} {}", msg, hourglass))
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .wrap(),
                             );
                         } else {
-                            ui.colored_label(egui::Color32::WHITE, msg);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(msg).color(egui::Color32::WHITE),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
                         }
                     });
                     ui.add_space(4.0);
@@ -1663,19 +1862,26 @@ impl HfAssistantApp {
         }
 
         ui.horizontal(|ui| {
-            let mut right_reserve = if self.is_generating { 145.0 } else { 80.0 };
+            let mut right_reserve = if self.is_generating { 150.0 } else { 85.0 };
             if self.enable_ocr_paste {
-                right_reserve += 175.0;
+                right_reserve += 165.0;
             }
 
             let prompt_hint = if self.is_generating {
-                format!("{} Modellen tenker... Vent litt eller trykk [⏹ Avbryt]", hourglass)
+                format!("{} Genererer... Vent litt eller trykk [⏹ Avbryt] / Esc", hourglass)
             } else {
-                "Skriv melding... (eller lim inn bilder med Ctrl+V)".to_string()
+                "Skriv melding... (Enter sender, Shift+Enter for ny linje, Ctrl+V for bilde)".to_string()
             };
 
             let response = ui.add_sized(
-                [ui.available_width() - right_reserve, if self.current_prompt.contains('\n') { 70.0 } else { 34.0 }],
+                [
+                    (ui.available_width() - right_reserve).max(160.0),
+                    if self.current_prompt.contains('\n') {
+                        70.0
+                    } else {
+                        34.0
+                    },
+                ],
                 egui::TextEdit::multiline(&mut self.current_prompt)
                     .text_color(egui::Color32::WHITE)
                     .hint_text(prompt_hint),
@@ -1693,8 +1899,8 @@ impl HfAssistantApp {
                     ui.spinner();
                     ui.colored_label(egui::Color32::from_rgb(255, 200, 80), "Limer inn...");
                 } else if ui
-                    .button(egui::RichText::new("📷 Lim inn bilde (+)").color(egui::Color32::WHITE))
-                    .on_hover_text("Lim inn bilde fra utklippstavlen (Win+Shift+S eller kopi). Du kan legge til flere bilder!")
+                    .button(egui::RichText::new("📷 Lim inn bilde").color(egui::Color32::WHITE))
+                    .on_hover_text("Lim inn bilde fra utklippstavlen (Win+Shift+S eller kopi).")
                     .clicked()
                 {
                     self.paste_clipboard_image(true);
@@ -1704,7 +1910,7 @@ impl HfAssistantApp {
             if self.is_generating {
                 ui.colored_label(
                     egui::Color32::from_rgb(255, 215, 0),
-                    egui::RichText::new(format!("{} Venter", hourglass)).strong(),
+                    egui::RichText::new(format!("{} Jobber", hourglass)).strong(),
                 );
                 if ui.button("⏹ Avbryt").clicked() {
                     self.cancel_generation();

@@ -8,6 +8,7 @@ static PTX_IMAGE: &[u8] = include_bytes!("gguf_kernels.ptx");
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GpuTelemetry {
     pub gpu_util_pct: u32,
+    #[allow(dead_code)]
     pub mem_util_pct: u32,
     pub vram_used_mb: u64,
     pub vram_free_mb: u64,
@@ -141,6 +142,7 @@ pub fn query_gpu_telemetry() -> Option<GpuTelemetry> {
 
 // ============================================================================
 // 2. EGEN CUDA DRIVER API (nvcuda.dll) + PTX GPU-AKSELERATOR FOR GGUF
+//    (Med dedikert CUDA stream, pinned host-staging & 19 PTX-kjerner)
 // ============================================================================
 
 type FnCuInit = unsafe extern "system" fn(u32) -> i32;
@@ -151,8 +153,14 @@ type FnCuCtxSetCurrent = unsafe extern "system" fn(usize) -> i32;
 type FnCuMemGetInfo = unsafe extern "system" fn(*mut usize, *mut usize) -> i32;
 type FnCuMemAlloc = unsafe extern "system" fn(*mut u64, usize) -> i32;
 type FnCuMemFree = unsafe extern "system" fn(u64) -> i32;
+type FnCuMemHostAlloc = unsafe extern "system" fn(*mut *mut c_void, usize, u32) -> i32;
+type FnCuMemFreeHost = unsafe extern "system" fn(*mut c_void) -> i32;
 type FnCuMemcpyHtoD = unsafe extern "system" fn(u64, *const c_void, usize) -> i32;
 type FnCuMemcpyDtoH = unsafe extern "system" fn(*mut c_void, u64, usize) -> i32;
+type FnCuMemcpyHtoDAsync = unsafe extern "system" fn(u64, *const c_void, usize, usize) -> i32;
+type FnCuMemcpyDtoHAsync = unsafe extern "system" fn(*mut c_void, u64, usize, usize) -> i32;
+type FnCuStreamCreate = unsafe extern "system" fn(*mut usize, u32) -> i32;
+type FnCuStreamSynchronize = unsafe extern "system" fn(usize) -> i32;
 type FnCuModuleLoadData = unsafe extern "system" fn(*mut usize, *const c_void) -> i32;
 type FnCuModuleGetFunction = unsafe extern "system" fn(*mut usize, usize, *const u8) -> i32;
 type FnCuLaunchKernel = unsafe extern "system" fn(
@@ -169,6 +177,9 @@ type FnCuLaunchKernel = unsafe extern "system" fn(
     *mut *mut c_void,
 ) -> i32;
 
+const CU_STREAM_NON_BLOCKING: u32 = 1;
+const CU_MEMHOSTALLOC_WRITECOMBINED: u32 = 4;
+
 struct CudaWorkspace {
     d_x: u64,
     x_cap_bytes: usize,
@@ -178,27 +189,52 @@ struct CudaWorkspace {
     inter1_cap_bytes: usize,
     d_inter2: u64,
     inter2_cap_bytes: usize,
+    /// Page-locked (pinned) host staging buffers for fast DMA without driver bounce-buffer overhead
+    h_x_pinned: *mut c_void,
+    h_x_cap_bytes: usize,
+    h_out_pinned: *mut c_void,
+    h_out_cap_bytes: usize,
 }
+
+unsafe impl Send for CudaWorkspace {}
 
 pub struct CudaEngine {
     pub device_name: String,
     ctx: usize,
+    stream: usize,
     cu_ctx_set_current: FnCuCtxSetCurrent,
     cu_mem_get_info: FnCuMemGetInfo,
     cu_mem_alloc: FnCuMemAlloc,
     cu_mem_free: FnCuMemFree,
+    #[allow(dead_code)]
+    cu_mem_free_host: Option<FnCuMemFreeHost>,
     cu_memcpy_htod: FnCuMemcpyHtoD,
     cu_memcpy_dtoh: FnCuMemcpyDtoH,
+    cu_memcpy_htod_async: Option<FnCuMemcpyHtoDAsync>,
+    cu_memcpy_dtoh_async: Option<FnCuMemcpyDtoHAsync>,
+    cu_stream_sync: Option<FnCuStreamSynchronize>,
     cu_launch_kernel: FnCuLaunchKernel,
+    // 16 quantized / floating-point GEMV/GEMM kernels
     fn_q4k: usize,
     fn_q6k: usize,
     fn_q5k: usize,
+    fn_q3k: usize,
+    fn_q2k: usize,
+    fn_iq4_xs: usize,
     fn_q8_0: usize,
     fn_q4_0: usize,
+    fn_q4_1: usize,
+    fn_q5_0: usize,
+    fn_q5_1: usize,
+    fn_iq4_nl: usize,
+    fn_mxfp4: usize,
     fn_f16: usize,
     fn_bf16: usize,
     fn_f32: usize,
+    // 3 fused activation kernels
     fn_swiglu: usize,
+    fn_geglu: usize,
+    fn_geglu_split: usize,
     workspace: Mutex<CudaWorkspace>,
     pub offloaded_bytes: AtomicUsize,
     pub offloaded_tensors: AtomicUsize,
@@ -261,6 +297,16 @@ impl CudaEngine {
                     std::mem::transmute::<*mut c_void, $ty>(p)
                 }};
             }
+            macro_rules! load_opt_sym {
+                ($name:literal, $ty:ty) => {{
+                    let p = GetProcAddress(lib, concat!($name, "\0").as_ptr());
+                    if p.is_null() {
+                        None
+                    } else {
+                        Some(std::mem::transmute::<*mut c_void, $ty>(p))
+                    }
+                }};
+            }
 
             let cu_init = load_sym!("cuInit", FnCuInit);
             let cu_device_get = load_sym!("cuDeviceGet", FnCuDeviceGet);
@@ -275,6 +321,14 @@ impl CudaEngine {
             let cu_module_load_data = load_sym!("cuModuleLoadData", FnCuModuleLoadData);
             let cu_module_get_function = load_sym!("cuModuleGetFunction", FnCuModuleGetFunction);
             let cu_launch_kernel = load_sym!("cuLaunchKernel", FnCuLaunchKernel);
+
+            // Valgfrie hurtig-DMA symboler (CUDA stream + pinned host memory)
+            let cu_stream_create = load_opt_sym!("cuStreamCreate", FnCuStreamCreate);
+            let cu_stream_sync = load_opt_sym!("cuStreamSynchronize", FnCuStreamSynchronize);
+            let cu_mem_host_alloc = load_opt_sym!("cuMemHostAlloc", FnCuMemHostAlloc);
+            let cu_mem_free_host = load_opt_sym!("cuMemFreeHost", FnCuMemFreeHost);
+            let cu_memcpy_htod_async = load_opt_sym!("cuMemcpyHtoDAsync_v2", FnCuMemcpyHtoDAsync);
+            let cu_memcpy_dtoh_async = load_opt_sym!("cuMemcpyDtoHAsync_v2", FnCuMemcpyDtoHAsync);
 
             if cu_init(0) != 0 {
                 return None;
@@ -297,8 +351,16 @@ impl CudaEngine {
                 return None;
             }
 
+            let mut stream = 0usize;
+            if let Some(create_stream) = cu_stream_create {
+                if create_stream(&mut stream, CU_STREAM_NON_BLOCKING) != 0 {
+                    stream = 0;
+                }
+            }
+
             let mut module = 0usize;
             if cu_module_load_data(&mut module, PTX_IMAGE.as_ptr() as *const c_void) != 0 {
+                eprintln!("Advarsel: cuModuleLoadData feilet for gguf_kernels.ptx");
                 return None;
             }
 
@@ -314,12 +376,22 @@ impl CudaEngine {
             let fn_q4k = get_fn(b"matmul_q4k\0")?;
             let fn_q6k = get_fn(b"matmul_q6k\0")?;
             let fn_q5k = get_fn(b"matmul_q5k\0")?;
+            let fn_q3k = get_fn(b"matmul_q3k\0")?;
+            let fn_q2k = get_fn(b"matmul_q2k\0")?;
+            let fn_iq4_xs = get_fn(b"matmul_iq4_xs\0")?;
             let fn_q8_0 = get_fn(b"matmul_q8_0\0")?;
             let fn_q4_0 = get_fn(b"matmul_q4_0\0")?;
+            let fn_q4_1 = get_fn(b"matmul_q4_1\0")?;
+            let fn_q5_0 = get_fn(b"matmul_q5_0\0")?;
+            let fn_q5_1 = get_fn(b"matmul_q5_1\0")?;
+            let fn_iq4_nl = get_fn(b"matmul_iq4_nl\0")?;
+            let fn_mxfp4 = get_fn(b"matmul_mxfp4\0")?;
             let fn_f16 = get_fn(b"matmul_f16\0")?;
             let fn_bf16 = get_fn(b"matmul_bf16\0")?;
             let fn_f32 = get_fn(b"matmul_f32\0")?;
             let fn_swiglu = get_fn(b"swiglu_f32\0")?;
+            let fn_geglu = get_fn(b"geglu_f32\0")?;
+            let fn_geglu_split = get_fn(b"geglu_split_f32\0")?;
 
             let x_cap_bytes = 16 * 1024 * 1024;
             let out_cap_bytes = 32 * 1024 * 1024;
@@ -336,33 +408,82 @@ impl CudaEngine {
                 || cu_mem_alloc(&mut d_inter1, inter1_cap_bytes) != 0
                 || cu_mem_alloc(&mut d_inter2, inter2_cap_bytes) != 0
             {
+                if d_x != 0 { let _ = cu_mem_free(d_x); }
+                if d_out != 0 { let _ = cu_mem_free(d_out); }
+                if d_inter1 != 0 { let _ = cu_mem_free(d_inter1); }
+                if d_inter2 != 0 { let _ = cu_mem_free(d_inter2); }
                 return None;
             }
 
+            // Alloker page-locked pinned host-buffere for lynrask PCIe DMA (8 MB inn / 16 MB ut)
+            let mut h_x_pinned: *mut c_void = std::ptr::null_mut();
+            let mut h_x_cap_bytes = 0usize;
+            let mut h_out_pinned: *mut c_void = std::ptr::null_mut();
+            let mut h_out_cap_bytes = 0usize;
+            if let Some(host_alloc) = cu_mem_host_alloc {
+                let want_x = 8 * 1024 * 1024;
+                let want_out = 16 * 1024 * 1024;
+                if host_alloc(&mut h_x_pinned, want_x, CU_MEMHOSTALLOC_WRITECOMBINED) == 0
+                    && !h_x_pinned.is_null()
+                {
+                    h_x_cap_bytes = want_x;
+                }
+                if host_alloc(&mut h_out_pinned, want_out, 0) == 0 && !h_out_pinned.is_null() {
+                    h_out_cap_bytes = want_out;
+                }
+            }
+
+            let dma_mode = if stream != 0
+                && !h_x_pinned.is_null()
+                && !h_out_pinned.is_null()
+                && cu_memcpy_htod_async.is_some()
+                && cu_memcpy_dtoh_async.is_some()
+                && cu_stream_sync.is_some()
+            {
+                "Pinned Async DMA"
+            } else {
+                "Standard DMA"
+            };
+
             println!(
-                "CUDA Driver API initialisert på '{}' (9 PTX-kjerner lastet i VRAM)!",
-                device_name
+                "CUDA Driver API initialisert på '{}' (19 PTX-kjerner inkl. Gemma 4 GeGLU/IQ4/MXFP4, {})!",
+                device_name, dma_mode
             );
 
             Some(Arc::new(Self {
                 device_name,
                 ctx,
+                stream,
                 cu_ctx_set_current,
                 cu_mem_get_info,
                 cu_mem_alloc,
                 cu_mem_free,
+                cu_mem_free_host,
                 cu_memcpy_htod,
                 cu_memcpy_dtoh,
+                cu_memcpy_htod_async,
+                cu_memcpy_dtoh_async,
+                cu_stream_sync,
                 cu_launch_kernel,
                 fn_q4k,
                 fn_q6k,
                 fn_q5k,
+                fn_q3k,
+                fn_q2k,
+                fn_iq4_xs,
                 fn_q8_0,
                 fn_q4_0,
+                fn_q4_1,
+                fn_q5_0,
+                fn_q5_1,
+                fn_iq4_nl,
+                fn_mxfp4,
                 fn_f16,
                 fn_bf16,
                 fn_f32,
                 fn_swiglu,
+                fn_geglu,
+                fn_geglu_split,
                 workspace: Mutex::new(CudaWorkspace {
                     d_x,
                     x_cap_bytes,
@@ -372,10 +493,14 @@ impl CudaEngine {
                     inter1_cap_bytes,
                     d_inter2,
                     inter2_cap_bytes,
+                    h_x_pinned,
+                    h_x_cap_bytes,
+                    h_out_pinned,
+                    h_out_cap_bytes,
                 }),
                 offloaded_bytes: AtomicUsize::new(0),
                 offloaded_tensors: AtomicUsize::new(0),
-                max_grid_x: AtomicU32::new(512),
+                max_grid_x: AtomicU32::new(1024),
             }))
         }
         #[cfg(not(windows))]
@@ -385,13 +510,26 @@ impl CudaEngine {
     }
 
     #[inline(always)]
+    pub fn supports_dtype(&self, dtype: GgmlDType) -> bool {
+        self.kernel_for_dtype(dtype).is_some()
+    }
+
+    #[inline(always)]
     fn kernel_for_dtype(&self, dtype: GgmlDType) -> Option<usize> {
         match dtype {
             GgmlDType::Q4K => Some(self.fn_q4k),
             GgmlDType::Q6K => Some(self.fn_q6k),
             GgmlDType::Q5K => Some(self.fn_q5k),
+            GgmlDType::Q3K => Some(self.fn_q3k),
+            GgmlDType::Q2K => Some(self.fn_q2k),
+            GgmlDType::IQ4XS => Some(self.fn_iq4_xs),
             GgmlDType::Q8_0 => Some(self.fn_q8_0),
             GgmlDType::Q4_0 => Some(self.fn_q4_0),
+            GgmlDType::Q4_1 => Some(self.fn_q4_1),
+            GgmlDType::Q5_0 => Some(self.fn_q5_0),
+            GgmlDType::Q5_1 => Some(self.fn_q5_1),
+            GgmlDType::IQ4NL => Some(self.fn_iq4_nl),
+            GgmlDType::MXFP4 => Some(self.fn_mxfp4),
             GgmlDType::F16 => Some(self.fn_f16),
             GgmlDType::BF16 => Some(self.fn_bf16),
             GgmlDType::F32 => Some(self.fn_f32),
@@ -399,7 +537,49 @@ impl CudaEngine {
         }
     }
 
+    #[inline(always)]
+    unsafe fn htod_fast(&self, ws: &CudaWorkspace, d_dst: u64, src: &[f32]) -> bool {
+        let bytes = src.len() * 4;
+        if let (Some(htod_async), true) = (
+            self.cu_memcpy_htod_async,
+            self.stream != 0 && !ws.h_x_pinned.is_null() && bytes <= ws.h_x_cap_bytes,
+        ) {
+            std::ptr::copy_nonoverlapping(src.as_ptr() as *const u8, ws.h_x_pinned as *mut u8, bytes);
+            htod_async(d_dst, ws.h_x_pinned as *const c_void, bytes, self.stream) == 0
+        } else {
+            (self.cu_memcpy_htod)(d_dst, src.as_ptr() as *const c_void, bytes) == 0
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn dtoh_fast(&self, ws: &CudaWorkspace, dst: &mut [f32], d_src: u64) -> bool {
+        let bytes = dst.len() * 4;
+        if let (Some(dtoh_async), Some(sync), true) = (
+            self.cu_memcpy_dtoh_async,
+            self.cu_stream_sync,
+            self.stream != 0 && !ws.h_out_pinned.is_null() && bytes <= ws.h_out_cap_bytes,
+        ) {
+            if dtoh_async(ws.h_out_pinned, d_src, bytes, self.stream) != 0 {
+                return false;
+            }
+            if sync(self.stream) != 0 {
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(ws.h_out_pinned as *const u8, dst.as_mut_ptr() as *mut u8, bytes);
+            true
+        } else {
+            if let Some(sync) = self.cu_stream_sync {
+                if self.stream != 0 {
+                    let _ = sync(self.stream);
+                }
+            }
+            (self.cu_memcpy_dtoh)(dst.as_mut_ptr() as *mut c_void, d_src, bytes) == 0
+        }
+    }
+
     /// Sjekker om det er trygt å allokere `bytes` i GPU VRAM uten å overskride sikkerhetsmarginen.
+    /// Reserverer minst ~1.1 GB (eller 12.5% av total VRAM) for Windows DWM og skjermvisning,
+    /// slik at 8 GB GPUer trygt kan utnytte opptil ~6.3 GB til f.eks. Gemma 4 E4B og 8B-modeller.
     pub fn can_safely_alloc(&self, bytes: usize) -> bool {
         if bytes == 0 {
             return true;
@@ -422,13 +602,13 @@ impl CudaEngine {
                 }
             }
 
-            let max_offload_bytes = (total_vram * 58) / 100;
+            let max_offload_bytes = (total_vram * 80) / 100;
             let current_offloaded = self.offloaded_bytes.load(Ordering::Relaxed);
             if current_offloaded + bytes > max_offload_bytes {
                 return false;
             }
 
-            let safety_reserve = (total_vram / 5).max(1600 * 1024 * 1024);
+            let safety_reserve = (total_vram / 8).max(1100 * 1024 * 1024);
             if free_vram <= bytes + safety_reserve {
                 return false;
             }
@@ -436,7 +616,7 @@ impl CudaEngine {
         }
     }
 
-    /// Returnerer true dersom GPU VRAM eller systemet er under merkbart minnepress
+    /// Returnerer true dersom GPU VRAM er under reelt minnepress (med hysterese mot oscillasjon).
     pub fn is_vram_under_pressure(&self) -> bool {
         unsafe {
             if (self.cu_ctx_set_current)(self.ctx) != 0 {
@@ -456,15 +636,13 @@ impl CudaEngine {
                 }
             }
 
-            let safety_reserve = (total_vram / 5).max(1600 * 1024 * 1024);
-            let max_offload_bytes = (total_vram * 58) / 100;
+            let pressure_floor = (total_vram / 10).max(800 * 1024 * 1024);
+            let max_offload_bytes = (total_vram * 84) / 100;
             let current_offloaded = self.offloaded_bytes.load(Ordering::Relaxed);
-            free_vram < safety_reserve || current_offloaded > max_offload_bytes
+            free_vram < pressure_floor || current_offloaded > max_offload_bytes
         }
     }
 
-    /// Laster opp en GGUF-vekttensor til GPU VRAM kun dersom det er trygt over sikkerhetsmarginen
-    /// (beholder alltid minst ~1.25 GB eller 16% av total VRAM ledig for OS, skjerm og andre programmer).
     pub fn try_upload_weight(
         self: &Arc<Self>,
         bytes: &[u8],
@@ -507,19 +685,20 @@ impl CudaEngine {
     }
 
     #[inline(always)]
-    unsafe fn launch_matmul_raw(
+    unsafe fn launch_matmul_ptr(
         &self,
-        buf: &CudaWeightBuffer,
+        d_w: u64,
+        dtype: GgmlDType,
         d_x: u64,
         d_out: u64,
         m: usize,
         n: usize,
         k: usize,
     ) -> bool {
-        let Some(func) = self.kernel_for_dtype(buf.dtype) else {
+        let Some(func) = self.kernel_for_dtype(dtype) else {
             return false;
         };
-        let mut arg_w = buf.d_ptr;
+        let mut arg_w = d_w;
         let mut arg_x = d_x;
         let mut arg_out = d_out;
         let mut arg_m = m as i32;
@@ -536,7 +715,7 @@ impl CudaEngine {
         ];
 
         let needed_blocks = ((n as u32) + 7) / 8;
-        let cap = self.max_grid_x.load(Ordering::Relaxed).max(4);
+        let cap = self.max_grid_x.load(Ordering::Relaxed).max(8);
         let grid_x = needed_blocks.min(cap).max(1);
 
         (self.cu_launch_kernel)(
@@ -548,10 +727,83 @@ impl CudaEngine {
             1,
             1,
             0,
-            0,
+            self.stream,
             params.as_mut_ptr(),
             std::ptr::null_mut(),
         ) == 0
+    }
+
+    #[inline(always)]
+    unsafe fn launch_matmul_raw(
+        &self,
+        buf: &CudaWeightBuffer,
+        d_x: u64,
+        d_out: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> bool {
+        self.launch_matmul_ptr(buf.d_ptr, buf.dtype, d_x, d_out, m, n, k)
+    }
+
+    unsafe fn ensure_ws_capacity(
+        &self,
+        ws: &mut CudaWorkspace,
+        need_x: usize,
+        need_out: usize,
+        need_inter1: usize,
+        need_inter2: usize,
+    ) -> bool {
+        const MAX_WS_BUF: usize = 64 * 1024 * 1024;
+        if need_x > ws.x_cap_bytes {
+            if need_x > MAX_WS_BUF || !self.can_safely_alloc(need_x) {
+                return false;
+            }
+            let mut new_ptr = 0u64;
+            if (self.cu_mem_alloc)(&mut new_ptr, need_x) != 0 || new_ptr == 0 {
+                return false;
+            }
+            let _ = (self.cu_mem_free)(ws.d_x);
+            ws.d_x = new_ptr;
+            ws.x_cap_bytes = need_x;
+        }
+        if need_out > ws.out_cap_bytes {
+            if need_out > MAX_WS_BUF || !self.can_safely_alloc(need_out) {
+                return false;
+            }
+            let mut new_ptr = 0u64;
+            if (self.cu_mem_alloc)(&mut new_ptr, need_out) != 0 || new_ptr == 0 {
+                return false;
+            }
+            let _ = (self.cu_mem_free)(ws.d_out);
+            ws.d_out = new_ptr;
+            ws.out_cap_bytes = need_out;
+        }
+        if need_inter1 > ws.inter1_cap_bytes {
+            if need_inter1 > MAX_WS_BUF || !self.can_safely_alloc(need_inter1) {
+                return false;
+            }
+            let mut new_ptr = 0u64;
+            if (self.cu_mem_alloc)(&mut new_ptr, need_inter1) != 0 || new_ptr == 0 {
+                return false;
+            }
+            let _ = (self.cu_mem_free)(ws.d_inter1);
+            ws.d_inter1 = new_ptr;
+            ws.inter1_cap_bytes = need_inter1;
+        }
+        if need_inter2 > ws.inter2_cap_bytes {
+            if need_inter2 > MAX_WS_BUF || !self.can_safely_alloc(need_inter2) {
+                return false;
+            }
+            let mut new_ptr = 0u64;
+            if (self.cu_mem_alloc)(&mut new_ptr, need_inter2) != 0 || new_ptr == 0 {
+                return false;
+            }
+            let _ = (self.cu_mem_free)(ws.d_inter2);
+            ws.d_inter2 = new_ptr;
+            ws.inter2_cap_bytes = need_inter2;
+        }
+        true
     }
 
     pub fn matmul_batched(
@@ -562,34 +814,70 @@ impl CudaEngine {
         n: usize,
         k: usize,
     ) -> Option<Vec<f32>> {
+        self.matmul_batched_offset(buf, 0, x, m, n, k)
+    }
+
+    pub fn matmul_batched_offset(
+        &self,
+        buf: &CudaWeightBuffer,
+        byte_offset: usize,
+        x: &[f32],
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Option<Vec<f32>> {
+        let mut out = vec![0.0f32; m * n];
+        if self.matmul_batched_offset_into(buf, byte_offset, x, &mut out, m, n, k) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    pub fn matmul_batched_offset_into(
+        &self,
+        buf: &CudaWeightBuffer,
+        byte_offset: usize,
+        x: &[f32],
+        out: &mut [f32],
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> bool {
+        if m == 0 || n == 0 || k == 0 || x.len() < m * k || out.len() < m * n {
+            return false;
+        }
         let x_bytes = m * k * 4;
         let out_bytes = m * n * 4;
 
-        let ws = self.workspace.lock().ok()?;
-        if x_bytes > ws.x_cap_bytes || out_bytes > ws.out_cap_bytes {
-            return None;
-        }
-
+        let mut ws = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             if (self.cu_ctx_set_current)(self.ctx) != 0 {
-                return None;
+                return false;
             }
-            if (self.cu_memcpy_htod)(ws.d_x, x.as_ptr() as *const c_void, x_bytes) != 0 {
-                return None;
+            if !self.ensure_ws_capacity(&mut ws, x_bytes, out_bytes, 0, 0) {
+                return false;
             }
-            if !self.launch_matmul_raw(buf, ws.d_x, ws.d_out, m, n, k) {
-                return None;
+            if !self.htod_fast(&ws, ws.d_x, &x[..m * k]) {
+                return false;
             }
-            let mut out = vec![0.0f32; m * n];
-            if (self.cu_memcpy_dtoh)(out.as_mut_ptr() as *mut c_void, ws.d_out, out_bytes) != 0 {
-                return None;
+            if !self.launch_matmul_ptr(
+                buf.d_ptr + byte_offset as u64,
+                buf.dtype,
+                ws.d_x,
+                ws.d_out,
+                m,
+                n,
+                k,
+            ) {
+                return false;
             }
-            Some(out)
+            self.dtoh_fast(&ws, &mut out[..m * n], ws.d_out)
         }
     }
 
     /// Kjører flere projeksjoner som deler nøyaktig samme input `x` (f.eks. Q, K, V eller SSM QKV, Gate, Alpha, Beta)
-    /// med kun ÉN PCIe-opplasting av `x` og back-to-back kjerne-lanseringer på GPU.
+    /// med kun ÉN PCIe-opplasting av `x`, back-to-back kjerner og ÉN samlet pinned DtoH DMA!
     pub fn matmul_group_same_input(
         &self,
         targets: &[(&CudaWeightBuffer, usize)],
@@ -601,21 +889,19 @@ impl CudaEngine {
         let total_n: usize = targets.iter().map(|&(_, n)| n).sum();
         let total_out_bytes = m * total_n * 4;
 
-        let ws = self.workspace.lock().ok()?;
-        if x_bytes > ws.x_cap_bytes || total_out_bytes > ws.out_cap_bytes {
-            return None;
-        }
-
+        let mut ws = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             if (self.cu_ctx_set_current)(self.ctx) != 0 {
                 return None;
             }
-            if (self.cu_memcpy_htod)(ws.d_x, x.as_ptr() as *const c_void, x_bytes) != 0 {
+            if !self.ensure_ws_capacity(&mut ws, x_bytes, total_out_bytes, 0, 0) {
+                return None;
+            }
+            if !self.htod_fast(&ws, ws.d_x, &x[..m * k]) {
                 return None;
             }
 
             let mut offset_bytes = 0usize;
-
             for &(buf, n) in targets {
                 let d_out_slice = ws.d_out + (offset_bytes as u64);
                 let slice_bytes = m * n * 4;
@@ -625,15 +911,8 @@ impl CudaEngine {
                 offset_bytes += slice_bytes;
             }
 
-            // Én enkelt sammenhengende DtoH DMA-overføring for alle delmatriser (Q, K, V, etc.)
-            // Dette eliminerer PCIe driver-ventetid og 3-4 separate synkroniseringsrunder per lag!
             let mut flat_results = vec![0.0f32; m * total_n];
-            if (self.cu_memcpy_dtoh)(
-                flat_results.as_mut_ptr() as *mut c_void,
-                ws.d_out,
-                total_out_bytes,
-            ) != 0
-            {
+            if !self.dtoh_fast(&ws, &mut flat_results, ws.d_out) {
                 return None;
             }
 
@@ -649,11 +928,110 @@ impl CudaEngine {
         }
     }
 
-    /// Fullstendig fusjonert SwiGLU Feed-Forward Network på GPU:
-    /// 1) `d_inter1 = ffn_in * w_gate^T`
-    /// 2) `d_inter2 = ffn_in * w_up^T`
-    /// 3) `d_inter1 = silu(d_inter1) * d_inter2` (i VRAM/L2-cache uten PCIe-kopiering)
-    /// 4) `d_out = d_inter1 * w_down^T`
+    /// Felles implementasjon for fusjonert SwiGLU (Llama/Qwen) og GeGLU (Gemma 2/3/4) FFN på GPU.
+    fn ffn_gated_fused_impl(
+        &self,
+        gate_buf: &CudaWeightBuffer,
+        gate_offset: usize,
+        up_buf: &CudaWeightBuffer,
+        up_offset: usize,
+        down_buf: &CudaWeightBuffer,
+        down_offset: usize,
+        ffn_in: &[f32],
+        m: usize,
+        n_embd: usize,
+        ffn_inter: usize,
+        use_gelu: bool,
+    ) -> Option<Vec<f32>> {
+        let in_bytes = m * n_embd * 4;
+        let inter_bytes = m * ffn_inter * 4;
+        let out_bytes = m * n_embd * 4;
+
+        let mut ws = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            if (self.cu_ctx_set_current)(self.ctx) != 0 {
+                return None;
+            }
+            if !self.ensure_ws_capacity(&mut ws, in_bytes, out_bytes, inter_bytes, inter_bytes) {
+                return None;
+            }
+            if !self.htod_fast(&ws, ws.d_x, &ffn_in[..m * n_embd]) {
+                return None;
+            }
+
+            if !self.launch_matmul_ptr(
+                gate_buf.d_ptr + gate_offset as u64,
+                gate_buf.dtype,
+                ws.d_x,
+                ws.d_inter1,
+                m,
+                ffn_inter,
+                n_embd,
+            ) {
+                return None;
+            }
+            if !self.launch_matmul_ptr(
+                up_buf.d_ptr + up_offset as u64,
+                up_buf.dtype,
+                ws.d_x,
+                ws.d_inter2,
+                m,
+                ffn_inter,
+                n_embd,
+            ) {
+                return None;
+            }
+
+            let mut arg_gate = ws.d_inter1;
+            let mut arg_up = ws.d_inter2;
+            let mut arg_elems = (m * ffn_inter) as i32;
+            let mut act_params: [*mut c_void; 3] = [
+                &mut arg_gate as *mut u64 as *mut c_void,
+                &mut arg_up as *mut u64 as *mut c_void,
+                &mut arg_elems as *mut i32 as *mut c_void,
+            ];
+            let needed_blocks = (((m * ffn_inter) as u32) + 255) / 256;
+            let cap = self.max_grid_x.load(Ordering::Relaxed).max(8);
+            let grid_x = needed_blocks.min(cap).max(1);
+            let act_fn = if use_gelu { self.fn_geglu } else { self.fn_swiglu };
+
+            if (self.cu_launch_kernel)(
+                act_fn,
+                grid_x,
+                1,
+                1,
+                256,
+                1,
+                1,
+                0,
+                self.stream,
+                act_params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) != 0
+            {
+                return None;
+            }
+
+            if !self.launch_matmul_ptr(
+                down_buf.d_ptr + down_offset as u64,
+                down_buf.dtype,
+                ws.d_inter1,
+                ws.d_out,
+                m,
+                n_embd,
+                ffn_inter,
+            ) {
+                return None;
+            }
+
+            let mut out = vec![0.0f32; m * n_embd];
+            if !self.dtoh_fast(&ws, &mut out, ws.d_out) {
+                return None;
+            }
+            Some(out)
+        }
+    }
+
     pub fn ffn_swiglu_fused(
         &self,
         gate_buf: &CudaWeightBuffer,
@@ -664,48 +1042,112 @@ impl CudaEngine {
         n_embd: usize,
         ffn_inter: usize,
     ) -> Option<Vec<f32>> {
+        self.ffn_gated_fused_impl(
+            gate_buf, 0, up_buf, 0, down_buf, 0, ffn_in, m, n_embd, ffn_inter, false,
+        )
+    }
+
+    pub fn ffn_geglu_fused(
+        &self,
+        gate_buf: &CudaWeightBuffer,
+        up_buf: &CudaWeightBuffer,
+        down_buf: &CudaWeightBuffer,
+        ffn_in: &[f32],
+        m: usize,
+        n_embd: usize,
+        ffn_inter: usize,
+    ) -> Option<Vec<f32>> {
+        self.ffn_gated_fused_impl(
+            gate_buf, 0, up_buf, 0, down_buf, 0, ffn_in, m, n_embd, ffn_inter, true,
+        )
+    }
+
+    pub fn ffn_geglu_fused_offset(
+        &self,
+        gate_buf: &CudaWeightBuffer,
+        gate_offset: usize,
+        up_buf: &CudaWeightBuffer,
+        up_offset: usize,
+        down_buf: &CudaWeightBuffer,
+        down_offset: usize,
+        ffn_in: &[f32],
+        m: usize,
+        n_embd: usize,
+        ffn_inter: usize,
+    ) -> Option<Vec<f32>> {
+        self.ffn_gated_fused_impl(
+            gate_buf,
+            gate_offset,
+            up_buf,
+            up_offset,
+            down_buf,
+            down_offset,
+            ffn_in,
+            m,
+            n_embd,
+            ffn_inter,
+            true,
+        )
+    }
+
+    /// Fusjonert Gemma 4 MoE-ekspert FFN når gate+up er sammenslått i én 3D-tensor (`ffn_gate_up_exps`):
+    /// 1) `d_inter1 = x @ W_gate_up_e^T` (`[m, 2*ffn_inter]`)
+    /// 2) `d_inter2 = geglu_split(d_inter1)` (`[m, ffn_inter]`)
+    /// 3) `d_out = d_inter2 @ W_down_e^T` (`[m, n_embd]`)
+    pub fn ffn_geglu_merged_fused_offset(
+        &self,
+        gate_up_buf: &CudaWeightBuffer,
+        gate_up_offset: usize,
+        down_buf: &CudaWeightBuffer,
+        down_offset: usize,
+        ffn_in: &[f32],
+        m: usize,
+        n_embd: usize,
+        ffn_inter: usize,
+    ) -> Option<Vec<f32>> {
         let in_bytes = m * n_embd * 4;
-        let inter_bytes = m * ffn_inter * 4;
+        let inter1_bytes = m * (2 * ffn_inter) * 4;
+        let inter2_bytes = m * ffn_inter * 4;
         let out_bytes = m * n_embd * 4;
 
-        let ws = self.workspace.lock().ok()?;
-        if in_bytes > ws.x_cap_bytes
-            || inter_bytes > ws.inter1_cap_bytes
-            || inter_bytes > ws.inter2_cap_bytes
-            || out_bytes > ws.out_cap_bytes
-        {
-            return None;
-        }
-
+        let mut ws = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             if (self.cu_ctx_set_current)(self.ctx) != 0 {
                 return None;
             }
-            if (self.cu_memcpy_htod)(ws.d_x, ffn_in.as_ptr() as *const c_void, in_bytes) != 0 {
+            if !self.ensure_ws_capacity(&mut ws, in_bytes, out_bytes, inter1_bytes, inter2_bytes) {
+                return None;
+            }
+            if !self.htod_fast(&ws, ws.d_x, &ffn_in[..m * n_embd]) {
+                return None;
+            }
+            if !self.launch_matmul_ptr(
+                gate_up_buf.d_ptr + gate_up_offset as u64,
+                gate_up_buf.dtype,
+                ws.d_x,
+                ws.d_inter1,
+                m,
+                2 * ffn_inter,
+                n_embd,
+            ) {
                 return None;
             }
 
-            if !self.launch_matmul_raw(gate_buf, ws.d_x, ws.d_inter1, m, ffn_inter, n_embd) {
-                return None;
-            }
-            if !self.launch_matmul_raw(up_buf, ws.d_x, ws.d_inter2, m, ffn_inter, n_embd) {
-                return None;
-            }
-
-            let mut arg_gate = ws.d_inter1;
-            let mut arg_up = ws.d_inter2;
-            let mut arg_elems = (m * ffn_inter) as i32;
-            let mut swiglu_params: [*mut c_void; 3] = [
-                &mut arg_gate as *mut u64 as *mut c_void,
-                &mut arg_up as *mut u64 as *mut c_void,
-                &mut arg_elems as *mut i32 as *mut c_void,
+            let mut arg_gu = ws.d_inter1;
+            let mut arg_out_act = ws.d_inter2;
+            let mut arg_m = m as i32;
+            let mut arg_nff = ffn_inter as i32;
+            let mut act_params: [*mut c_void; 4] = [
+                &mut arg_gu as *mut u64 as *mut c_void,
+                &mut arg_out_act as *mut u64 as *mut c_void,
+                &mut arg_m as *mut i32 as *mut c_void,
+                &mut arg_nff as *mut i32 as *mut c_void,
             ];
             let needed_blocks = (((m * ffn_inter) as u32) + 255) / 256;
-            let cap = self.max_grid_x.load(Ordering::Relaxed).max(4);
+            let cap = self.max_grid_x.load(Ordering::Relaxed).max(8);
             let grid_x = needed_blocks.min(cap).max(1);
-
             if (self.cu_launch_kernel)(
-                self.fn_swiglu,
+                self.fn_geglu_split,
                 grid_x,
                 1,
                 1,
@@ -713,24 +1155,31 @@ impl CudaEngine {
                 1,
                 1,
                 0,
-                0,
-                swiglu_params.as_mut_ptr(),
+                self.stream,
+                act_params.as_mut_ptr(),
                 std::ptr::null_mut(),
             ) != 0
             {
                 return None;
             }
 
-            if !self.launch_matmul_raw(down_buf, ws.d_inter1, ws.d_out, m, n_embd, ffn_inter) {
+            if !self.launch_matmul_ptr(
+                down_buf.d_ptr + down_offset as u64,
+                down_buf.dtype,
+                ws.d_inter2,
+                ws.d_out,
+                m,
+                n_embd,
+                ffn_inter,
+            ) {
                 return None;
             }
 
             let mut out = vec![0.0f32; m * n_embd];
-            if (self.cu_memcpy_dtoh)(out.as_mut_ptr() as *mut c_void, ws.d_out, out_bytes) != 0 {
+            if !self.dtoh_fast(&ws, &mut out, ws.d_out) {
                 return None;
             }
             Some(out)
         }
     }
 }
-

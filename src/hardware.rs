@@ -69,6 +69,7 @@ pub enum ResourceLevel {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
 pub struct ResourceSnapshot {
     pub avail_phys_mb: u64,
     pub avail_page_file_mb: u64,
@@ -242,10 +243,10 @@ impl ResourceGovernor {
 
         // Merk: GPU-inferens allokerer 0 bytes ny VRAM under kjøring (alt ligger i fast workspace).
         // Lav ledig VRAM skal derfor ALDRI låse tråden i CriticalPause, kun justere GPU-grid skånsomt.
-        let vram_tight = tel.vram_total_mb > 0 && tel.vram_free_mb < 450;
-        let gpu_hot_crit = tel.temp_c >= 89;
-        let gpu_hot_low = tel.temp_c >= 84;
-        let gpu_hot_bal = tel.temp_c >= 79;
+        let vram_tight = tel.vram_total_mb > 0 && tel.vram_free_mb < 350;
+        let gpu_hot_crit = tel.temp_c >= 90;
+        let gpu_hot_low = tel.temp_c >= 85;
+        let gpu_hot_bal = tel.temp_c >= 80;
 
         let (level, recommended_threads, prefill_chunk_size, throttle_sleep_ms) =
             if (avail_phys_mb < 350 && memory_load_pct >= 97)
@@ -258,34 +259,28 @@ impl ResourceGovernor {
                 || memory_load_pct >= 92
                 || gpu_hot_low
             {
-                (ResourceLevel::LowResources, self.low_threads, 24, 4)
+                (ResourceLevel::LowResources, self.low_threads, 32, 4)
             } else if !app_focused
-                || avail_phys_mb < 1800
-                || avail_page_file_mb < 1600
-                || memory_load_pct >= 85
+                || avail_phys_mb < 1600
+                || avail_page_file_mb < 1400
+                || memory_load_pct >= 87
                 || gpu_hot_bal
                 || vram_tight
             {
                 // Ved aktiv bruk unngår vi kunstig trådsøvn i Balanced slik at tekstflyten er lynrask
                 let sleep_ms = if !app_focused { 1 } else { 0 };
-                (ResourceLevel::Balanced, self.balanced_threads, 48, sleep_ms)
+                (ResourceLevel::Balanced, self.balanced_threads, 64, sleep_ms)
             } else {
-                (ResourceLevel::OptimalSubMax, self.submax_threads, 64, 0)
+                (ResourceLevel::OptimalSubMax, self.submax_threads, 128, 0)
             };
 
-        // Oppdater dynamisk CUDA thread-block tak slik at GPU utnyttes optimalt (opptil 512 blokker)
+        // Oppdater dynamisk CUDA thread-block tak slik at GPU utnyttes maksimalt under aktiv kjøring
         if let Some(cuda) = crate::gpu::CudaEngine::global() {
             let grid_cap = match level {
-                ResourceLevel::OptimalSubMax => {
-                    if tel.gpu_util_pct >= 96 {
-                        256
-                    } else {
-                        512
-                    }
-                }
-                ResourceLevel::Balanced => 256,
-                ResourceLevel::LowResources => 64,
-                ResourceLevel::CriticalPause => 16,
+                ResourceLevel::OptimalSubMax => 1024,
+                ResourceLevel::Balanced => if !app_focused { 256 } else { 512 },
+                ResourceLevel::LowResources => 128,
+                ResourceLevel::CriticalPause => 32,
             };
             cuda.max_grid_x.store(grid_cap, Ordering::Relaxed);
         }

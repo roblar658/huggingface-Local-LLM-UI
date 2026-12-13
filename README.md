@@ -1,6 +1,6 @@
 # Hugging Face Local Assistant
 
-En Windows-applikasjon i Rust for utforsking, nedlasting og lokal kjøring av GGUF-språkmodeller med en egenutviklet GPU- og CPU-inferensmotor (CUDA Driver API PTX-kjerner og AVX2/FMA SIMD), minnekartlegging og dynamisk ressursstyring.
+En Windows-applikasjon i Rust for utforsking, nedlasting og lokal kjøring av moderne GGUF-språkmodeller — inkludert **Google Gemma 4** (E2B, E4B, 12B, 26B-A4B MoE og 31B), **Gemma 3**, **Qwen 3 / 3.5**, **DeepSeek-R1**, **Llama 3.2/3.1** og **Phi-4** — med en egenutviklet hybrid GPU- og CPU-inferensmotor (19 CUDA Driver API PTX-kjerner med pinned async DMA og AVX2/FMA SIMD), minnekartlegging, Prefix KV-Cache gjenbruk og dynamisk ressursstyring.
 <img width="955" height="524" alt="image" src="https://github.com/user-attachments/assets/22db2ff2-9ec5-4dda-b34f-a51a0649bf63" />
 <img width="956" height="533" alt="image" src="https://github.com/user-attachments/assets/4f94dae6-9173-4d60-b359-f49551d5b650" />
 <img width="957" height="545" alt="image" src="https://github.com/user-attachments/assets/921df855-9dfc-40ee-9b9a-735c6f3c4573" />
@@ -61,7 +61,7 @@ flowchart TD
         DynamicPlanner["Dynamisk lagplanlegger (VRAM-margin og flyt)"]
         CUDA_PTX["CUDA Driver API (nvcuda.dll) PTX-kjerner"]
         CPU_AVX["CPU AVX2+FMA SIMD (Rayon trådpool)"]
-        ModelArch["Modellarkitektur (Qwen3.5 SSM DeltaNet / Standard Transformer)"]
+        ModelArch["Modellarkitekturer (Gemma 4 PLE/MoE/SWA, Gemma 2/3, Qwen 3/3.5, Llama 3, Phi-4)"]
         Sampler["Sampler (Temperatur, Top-P, Repetisjonssperre)"]
         AutoEval["Auto-vurder og fortsett (Gjenbruk av KV-cache)"]
     end
@@ -295,35 +295,29 @@ flowchart LR
 - **Automatisk håndtering av lavt minne og overbelastning**: Ved lavt tilgjengelig RAM/VRAM eller høy GPU-temperatur reduseres ressursbruken dynamisk med korte, avbrytbare mikropauser for å gi systemet pusterom uten at genereringen henger seg opp eller forårsaker sidefeil i minnekartlagte vekter.
 
 ### 2. Hugging Face Hub-integrasjon
-- Søk og filtrering i åpne GGUF-modeller via Hugging Face REST API (Topp 120 + direkte live-søk).
-- Kuratert bibliotek med over 30 verifiserte modeller innen DeepSeek-R1-Distill, Qwen2.5 / Coder, Llama 3.2 / 3.1, Gemma 2, Mistral, SmolLM2 og Phi.
-- Hurtigfilterknapper i GUI for umiddelbar oppdeling etter modellstørrelse og familie.
-- Strukturert forespørselshåndtering med egendefinert User-Agent, rate-limiting og eksponentiell tilbakeholdelse ved HTTP 429.
-- Automatisk analyse og klassifisering av modeller basert på om de får plass i dedikert VRAM, system-RAM eller overskrider maskinvarens kapasitet.
+- Søk og filtrering i åpne GGUF-modeller via Hugging Face REST API (Topp 120 + direkte live-søk, inkludert `any-to-any` og `image-text-to-text`-modeller som Google Gemma 4).
+- Kuratert bibliotek med nyeste modeller: **Google Gemma 4** (E2B, E4B, 12B, 26B-A4B MoE, 31B — Unsloth, Google QAT og ggml-org), **Gemma 3**, **Qwen 3 / 3.5**, **Phi-4**, **DeepSeek-R1**, **Llama 3.2 / 3.1**, **Mistral** og **SmolLM2**.
+- Automatisk filtrering av `mmproj`- og `mtp-`-filer samt visning av eksakt filstørrelse i GB og anbefalt kvantisering (`UD-Q4_K_M`, `Q4_K_M`, `Q4_0`, `IQ4_XS`, `MXFP4`, m.fl.).
+- Valgfritt Hugging Face-token (`HF_TOKEN` eller direkte i GUI) for modeller med lisenskrav.
 
 ### 3. Nedlasting og tokenisering
-- Asynkron strømming av GGUF-filer med sanntids fremdriftsrapportering.
-- Automatisk deteksjon og nedlasting av kompatibel `tokenizer.json` for valgt modell, inkludert oppslag mot opprinnelig basemodell der GGUF-depotet kun inneholder binærvekter.
+- **Atomisk og gjenopptakbar nedlasting**: Laster ned til `.part`-fil med HTTP `Range`-gjenopptakelse og avbryt-knapp, slik at avbrutte nedlastinger aldri gir ødelagte GGUF-filer.
+- **Modellspesifikk tokenizer-oppløsning + innebygd GGUF-fallback**: Leser `general.base_model.0.repo_url` og `general.architecture` direkte fra GGUF-headeren og lagrer hver modells tokenizer separat under `models/tokenizers/`. Ved frakoblet bruk bygges en komplett tokenizer automatisk direkte fra GGUF-filens innebygde ordliste!
 
 ### 4. Egenutviklet GPU- og CPU-inferensmotor
-- **Direkte GPU-akselerasjon via CUDA Driver API (`nvcuda.dll`) og PTX**:
-  - Egenutviklede warp-reduserende CUDA PTX-kjerner (`matmul_q4k`, `matmul_q6k`, `matmul_q5k`, `matmul_q8_0`, `matmul_q4_0`, `matmul_f16`, `matmul_bf16`, `matmul_f32` og `swiglu_f32`) lastes direkte inn via `nvcuda.dll` uten krav om eksterne biblioteker ved kjøring.
-  - **Skalert GPU-grid (opptil 512 blokker)**: Sikrer at moderne skjermkort (som GeForce RTX 4060) utnytter alle 24 Streaming Multiprocessors (SM) og 3072 CUDA-kjerner parallelt uten unødvendige sekvensielle bølger.
-  - **Fusjonerte GPU-pipelines og batched DMA-overføring**: Q/K/V-projeksjoner og SSM-projeksjoner som deler samme input kjøres i grupperte GPU-kall med én enkelt samlet PCIe-overføring, og hele SwiGLU Feed-Forward Network (`ffn_gate`, `ffn_up`, `swiglu_f32`, `ffn_down`) kjøres fusjonert i VRAM/L2-cache uten mellomliggende kopiering til CPU.
-  - **Lynrask inkrementell token-dekoding (O(1) streaming)**: Erstatter repetitiv full-sekvens dekoding med `FastIncrementalDecoder`. Dekoder kun nye tokens direkte til tekst med innebygd håndtering av flerbyte UTF-8 tegn, og eliminerer CPU-forsinkelser under tekststrømming.
-  - **Zero-allocation oppmerksomhetsbuffer (Stack Attention)**: Attention scores i transformator-lagene benytter en 2048-elementers stack-allokert buffer per hode, noe som fjerner hundrevis av heap-allokeringer og låsekonkurranse per token under multitrådet kjøring.
-  - **2x unrolled AVX2 og FMA i CPU-kjerner**: Vektoroperasjoner i CPU-lagene kjøres med to parallelle FMA-rader for optimal utnyttelse av uavhengige execution ports på moderne x86-64-prosessorer.
-  - **Dynamisk hybrid GPU/CPU-fordeling (lagvis allokering og sanntidstilpasning)**:
-    - Modeller som er for store til å passe i VRAM alene (f.eks. 9B, 14B eller 32B på 6 GB / 8 GB GPU), kjøres som en sømløs hybrid der en del av transformator-lagene akselereres i GPU VRAM og resterende lag kjøres på CPU.
-    - Hvert lag håndteres som en koherent beregningsenhet slik at GPU-lagene fullt ut utnytter fusjonerte PTX-kjerner.
-    - **Dynamisk tilpasning og hysterese-cooldown**: Fordelingen evalueres fortløpende mot NVML med minst 4 sekunders stabilitetsperiode for å unngå unødig lagflytting over PCIe under aktiv token-generering.
-- **Zero-Copy minnekartlegging**: Benytter Win32 API (`CreateFileMappingW` og `MapViewOfFile`) for å kartlegge fler-gigabyte `.gguf`-filer direkte fra disk uten unødig allokering i sidevekslingsfilen.
-- **Dynamisk oppdelt prefill (Chunked Prefill)**: Innkommende prompts prosesseres i dynamiske del-batches tilpasset ledig RAM og VRAM (48-64 tokens i sub-maksimal modus).
-- **GGUF-parser**: Fullstendig parser for GGUF-formatversjoner 1, 2 og 3, inkludert metadatastruktur, arraytyper og tensordeskriptorer.
-- **Modellarkitekturer**:
-  - `qwen35`: Hybridarkitektur med Gated DeltaNet State Space Model (SSM) og Full Attention (støtter opptil 8192 tokens kontekstlengde).
-  - Standard Transformer: Støtte for modeller basert på RoPE, RMSNorm og SiLU/SwiGLU (inkludert Llama-, Mistral-, Gemma- og Phi-varianter).
-- **Sampling, repetisjonsvern og kontroll**: Temperatur- og Top-P-sampling, automatisk deteksjon av n-gram-repetisjonsløkker samt umiddelbar avbruddshåndtering via atomiske flagg.
+- **Direkte GPU-akselerasjon via CUDA Driver API (`nvcuda.dll`), Pinned Async DMA og 19 PTX-kjerner**:
+  - 32-lane warp-kooperative, coalesced PTX-kjerner for `Q4_K`, `Q6_K`, `Q5_K`, `Q3_K`, `Q2_K`, `IQ4_XS`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ4_NL`, `MXFP4`, `F16`, `BF16`, `F32` samt fusjonerte `swiglu_f32`, `geglu_f32` og `geglu_split_f32` (for Gemma 4 dense og MoE).
+  - Dedikert ikke-blokkerende CUDA-stream med page-locked pinned host-buffere (`cuMemHostAlloc` + `cuMemcpy*Async`) og skalert GPU-grid (opptil 1024 blokker) for maksimal utskriftshastighet (`tok/s`).
+  - Smart VRAM-allokering (opptil 80 % VRAM med ~1,1 GB sikkerhetsmargin) slik at bl.a. **Gemma 4 E2B** og **Gemma 4 E4B** kjører 100 % på 8 GB GPU, og **Gemma 4 26B-A4B MoE** prioriterer alle 30 attention- og delte MLP-lag i VRAM.
+- **Ekte AVX2 + FMA CPU-kjerner**: Full SIMD-vektorisering for `Q4_K`, `Q6_K`, `Q5_K`, `IQ4_XS`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ4_NL`, `MXFP4`, `RMSNorm` og vektoraddisjon.
+- **Prefix KV-Cache Gjenbruk & Gemma 4 KV-Shared Prefill Pruning**:
+  - Gjenbruker eksisterende KV-cache på tvers av samtale-turer slik at oppfølgingsspørsmål starter utskrift umiddelbart.
+  - På Gemma 4 E2B/E4B (med 20 delte KV-lag) beskjæres ikke-siste tokens før de delte lagene under prefill — over **2x raskere Time-To-First-Token (TTFT)**.
+- **Støttede modellarkitekturer**:
+  - `gemma4`: Komplett støtte for **Google Gemma 4** (E2B, E4B med Per-Layer Embeddings + KV-deling, 12B, 26B-A4B MoE med 128 eksperter/top-8, og 31B Dense), inkl. dual head-dim (256/512), dual RoPE + proportional `rope_freqs`, uvektet V-RMSNorm, `V=K` alternative attention, GeGLU, `layer_output_scale`, `final_logit_softcapping` og native `<|turn>` / `<|think|>` / `<|channel>thought`-mal.
+  - `qwen35`: Hybridarkitektur med Gated DeltaNet SSM + Full Attention og ubegrenset dynamisk RoPE.
+  - Moderne Standard Transformer: **Gemma 2 / Gemma 3** (GeGLU, SWA, post-norms, softcap), **Qwen 3 / 2.5** (Q/K RMSNorm), **Llama 3.2 / 3.1** (korrekt interleaved NORM RoPE), **Phi-3 / Phi-4** (fusjonert QKV), **Mistral**, **DeepSeek-R1** og **SmolLM2**.
+- **Sampling, stabilitet og sanntids telemetri**: Temperatur, Top-K, Top-P, Min-P og repetisjonsstraff, panikk-sikrede bakgrunnstråder (`catch_unwind`), giftfri muteks-håndtering, 60 Hz UI-strømming og sanntids visning av `tok/s` og `TTFT`.
 
 ### 5. Brukergrensesnitt
 - **Grafisk grensesnitt (GUI)**: Bygget med `eframe` og `egui`.
@@ -406,15 +400,18 @@ installer/
   build_msi.ps1       Byggescript for release-kompilering og MSI-pakking
 src/
   main.rs             Inngangspunkt for applikasjonen (velger GUI eller CLI)
-  ui.rs               Grafisk brukergrensesnitt implementert med egui/eframe
-  gpu.rs              CUDA Driver API (nvcuda.dll) PTX-akselerator og NVML GPU-telemetri
-  gguf_kernels.ptx    Forhåndskompilerte CUDA PTX-kjerner for kvantiserte matriseoperasjoner og SwiGLU
-  inference.rs        Egenutviklet inferensmotor (GGUF-parser, Win32 mmap, GPU/CPU-dispatch, KV-cache gjenbruk)
+  ui.rs               Grafisk brukergrensesnitt implementert med egui/eframe (inkl. tok/s & Gemma 4 tenkemodus)
+  gpu.rs              CUDA Driver API (nvcuda.dll) Pinned Async DMA + 19 PTX-kjerner og NVML-telemetri
+  gguf_kernels.cu     CUDA-kildekode for alle 19 kvantiserte GEMV/GEMM- og GeGLU/SwiGLU-kjerner
+  gguf_kernels.ptx    Forhåndskompilerte CUDA PTX-kjerner (sm_75)
+  gemma4.rs           Dedikert Google Gemma 4-motor (E2B/E4B PLE, KV-deling, SWA, 26B-A4B MoE, 31B)
+  chat_template.rs    Modellspesifikke chat-maler (Gemma 4/3/2, Llama 3, ChatML, Phi-4, Mistral) & innebygd GGUF-tokenizer
+  inference.rs        GGUF-parser, Win32 mmap, 18 kvantiseringsformater, AVX2+FMA SIMD, Qwen3.5/Standard-motor, Prefix KV-cache
   ocr.rs              OCR-integrasjon og utklippstavlehåndtering
   hardware.rs         Maskinvaredeteksjon via Windows DXGI/NVML og dynamisk ressursstyring (ResourceGovernor)
-  hf_client.rs        Klient mot Hugging Face Hub API med hastighetsbegrensning
-  recommender.rs      Beregning av minnebehov og maskinvarekompatibilitet
-  downloader.rs       Håndtering av filnedlastinger og oppløsning av tokenizer
+  hf_client.rs        Klient mot Hugging Face Hub API med Gemma 4-katalog, filstørrelser og token-støtte
+  recommender.rs      Beregning av minnebehov (inkl. E2B/E4B PLE og MoE) og maskinvarekompatibilitet
+  downloader.rs       Atomisk, gjenopptakbar nedlasting (.part/Range) og per-modell tokenizer-oppløser
 tools/
   ocr_engine.py       RapidOCR layout- og linjeskiftrekonstruksjon
 ```

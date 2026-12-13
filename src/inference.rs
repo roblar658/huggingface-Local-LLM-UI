@@ -1,3 +1,8 @@
+use crate::chat_template::{
+    build_tokenizer_from_gguf, format_conversation, format_followup_turn, resolve_eos_token_ids,
+    ChatMessage, ChatTemplateStyle,
+};
+use crate::gemma4::Gemma4NativeEngine;
 use anyhow::{anyhow, bail, Context, Result};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -110,7 +115,7 @@ mod mmap {
 use mmap::MmapFile;
 
 // ============================================================================
-// 2. EGEN GGUF v1/v2/v3 BINÆRPARSER (100% EGEN KODE)
+// 2. EGEN GGUF v1/v2/v3 BINÆRPARSER (MED STØTTE FOR ALLE MODERNE KVANTISERINGER)
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,7 +134,10 @@ pub enum GgmlDType {
     Q5K,
     Q6K,
     Q8K,
+    IQ4NL,
+    IQ4XS,
     BF16,
+    MXFP4,
 }
 
 impl GgmlDType {
@@ -149,8 +157,14 @@ impl GgmlDType {
             13 => Ok(Self::Q5K),
             14 => Ok(Self::Q6K),
             15 => Ok(Self::Q8K),
+            20 => Ok(Self::IQ4NL),
+            23 => Ok(Self::IQ4XS),
             30 => Ok(Self::BF16),
-            other => bail!("Ukjent GGML-datatype i GGUF: {}", other),
+            39 => Ok(Self::MXFP4),
+            other => bail!(
+                "Ustøttet GGML-datatype {} i GGUF (støtter F32/F16/BF16, Q4_0..Q8_0, Q2_K..Q8_K, IQ4_NL, IQ4_XS, MXFP4)",
+                other
+            ),
         }
     }
 
@@ -158,8 +172,17 @@ impl GgmlDType {
     pub fn block_size(self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
-            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::Q8_1 => 32,
-            Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8K => 256,
+            Self::Q4_0
+            | Self::Q4_1
+            | Self::Q5_0
+            | Self::Q5_1
+            | Self::Q8_0
+            | Self::Q8_1
+            | Self::IQ4NL
+            | Self::MXFP4 => 32,
+            Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8K | Self::IQ4XS => {
+                256
+            }
         }
     }
 
@@ -168,7 +191,8 @@ impl GgmlDType {
         match self {
             Self::F32 => 4,
             Self::F16 | Self::BF16 => 2,
-            Self::Q4_0 => 18,
+            Self::MXFP4 => 17,
+            Self::Q4_0 | Self::IQ4NL => 18,
             Self::Q4_1 => 20,
             Self::Q5_0 => 22,
             Self::Q5_1 => 24,
@@ -176,6 +200,7 @@ impl GgmlDType {
             Self::Q8_1 => 36,
             Self::Q2K => 84,
             Self::Q3K => 110,
+            Self::IQ4XS => 136,
             Self::Q4K => 144,
             Self::Q5K => 176,
             Self::Q6K => 210,
@@ -185,6 +210,7 @@ impl GgmlDType {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub enum GgufValue {
     U8(u8),
     I8(i8),
@@ -224,12 +250,33 @@ impl GgufValue {
         }
     }
 
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            Self::U8(v) => Some(*v != 0),
+            Self::U32(v) => Some(*v != 0),
+            Self::I32(v) => Some(*v != 0),
+            _ => None,
+        }
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s.as_str()),
             _ => None,
         }
     }
+}
+
+/// Rask, lettvekts metadata-oppsummering av en lokal GGUF-fil (for automatisk tokenizer-oppslag).
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct GgufHeaderInfo {
+    pub architecture: String,
+    pub name: String,
+    pub base_model_repo: Option<String>,
+    pub context_length: Option<usize>,
+    pub has_embedded_tokenizer: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -256,11 +303,20 @@ struct ByteCursor<'a> {
 
 impl<'a> ByteCursor<'a> {
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
-        if self.pos + n > self.data.len() {
-            bail!("Uventet slutt på GGUF-fil ved posisjon {}", self.pos);
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| anyhow!("Heltallsoverflyt i GGUF-leser"))?;
+        if end > self.data.len() {
+            bail!(
+                "Uventet slutt på GGUF-fil ved posisjon {} (trengte {} bytes, fil er {} bytes)",
+                self.pos,
+                n,
+                self.data.len()
+            );
         }
-        let s = &self.data[self.pos..self.pos + n];
-        self.pos += n;
+        let s = &self.data[self.pos..end];
+        self.pos = end;
         Ok(s)
     }
 
@@ -332,6 +388,47 @@ impl<'a> ByteCursor<'a> {
         Ok(String::from_utf8_lossy(bytes).into_owned())
     }
 
+    fn skip_value(&mut self, vtype: u32) -> Result<()> {
+        match vtype {
+            0 | 1 | 7 => {
+                let _ = self.read_bytes(1)?;
+            }
+            2 | 3 => {
+                let _ = self.read_bytes(2)?;
+            }
+            4 | 5 | 6 => {
+                let _ = self.read_bytes(4)?;
+            }
+            10 | 11 | 12 => {
+                let _ = self.read_bytes(8)?;
+            }
+            8 => {
+                let len = self.read_len()?;
+                let _ = self.read_bytes(len)?;
+            }
+            9 => {
+                let elem_type = self.read_u32()?;
+                let len = self.read_len()?;
+                let fixed = match elem_type {
+                    0 | 1 | 7 => Some(1usize),
+                    2 | 3 => Some(2usize),
+                    4 | 5 | 6 => Some(4usize),
+                    10 | 11 | 12 => Some(8usize),
+                    _ => None,
+                };
+                if let Some(sz) = fixed {
+                    let _ = self.read_bytes(len.saturating_mul(sz))?;
+                } else {
+                    for _ in 0..len {
+                        self.skip_value(elem_type)?;
+                    }
+                }
+            }
+            other => bail!("Ukjent GGUF metadata-verdi-type: {}", other),
+        }
+        Ok(())
+    }
+
     fn read_value(&mut self, vtype: u32) -> Result<GgufValue> {
         match vtype {
             0 => Ok(GgufValue::U8(self.read_u8()?)),
@@ -346,7 +443,7 @@ impl<'a> ByteCursor<'a> {
             9 => {
                 let elem_type = self.read_u32()?;
                 let len = self.read_len()?;
-                let mut arr = Vec::with_capacity(len.min(1024));
+                let mut arr = Vec::with_capacity(len.min(4096));
                 for _ in 0..len {
                     arr.push(self.read_value(elem_type)?);
                 }
@@ -361,7 +458,89 @@ impl<'a> ByteCursor<'a> {
 }
 
 impl GgufModelFile {
+    /// Leser lynraskt kun nøkkel-metadata fra GGUF-header (hopper over store ordliste-arrays)
+    /// slik at tokenizer-oppløser og UI kan identifisere eksakt arkitektur og basemodell på < 5 ms!
+    pub fn peek_header(path: &Path) -> Result<GgufHeaderInfo> {
+        let file = File::open(path)
+            .with_context(|| format!("Kunne ikke åpne GGUF-fil: {:?}", path))?;
+        let mmap = MmapFile::open(file)?;
+        let data = mmap.as_slice();
+        if data.len() < 16 || &data[0..4] != b"GGUF" {
+            bail!("Filen er ikke en gyldig GGUF-fil (mangler 'GGUF'-header)");
+        }
+        let version = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+        if !(1..=3).contains(&version) {
+            bail!("Ustøttet GGUF-versjon: {}", version);
+        }
+        let mut cur = ByteCursor {
+            data,
+            pos: 8,
+            version,
+        };
+        let _tensor_count = cur.read_len()?;
+        let kv_count = cur.read_len()?;
+
+        let mut architecture = "llama".to_string();
+        let mut name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("GGUF-modell")
+            .to_string();
+        let mut base_model_repo: Option<String> = None;
+        let mut context_length: Option<usize> = None;
+        let mut has_embedded_tokenizer = false;
+
+        for _ in 0..kv_count {
+            let key = cur.read_string()?;
+            let vtype = cur.read_u32()?;
+            if key == "general.architecture" {
+                if let Ok(GgufValue::String(s)) = cur.read_value(vtype) {
+                    architecture = s;
+                }
+            } else if key == "general.name" {
+                if let Ok(GgufValue::String(s)) = cur.read_value(vtype) {
+                    name = s;
+                }
+            } else if key == "general.base_model.0.repo_url" {
+                if let Ok(GgufValue::String(url)) = cur.read_value(vtype) {
+                    if let Some(repo) = url
+                        .trim()
+                        .trim_end_matches('/')
+                        .strip_prefix("https://huggingface.co/")
+                    {
+                        base_model_repo = Some(repo.to_string());
+                    }
+                }
+            } else if key.ends_with(".context_length") {
+                if let Ok(v) = cur.read_value(vtype) {
+                    context_length = v.as_usize();
+                }
+            } else if key == "tokenizer.ggml.tokens" {
+                has_embedded_tokenizer = true;
+                cur.skip_value(vtype)?;
+            } else {
+                cur.skip_value(vtype)?;
+            }
+        }
+
+        Ok(GgufHeaderInfo {
+            architecture,
+            name,
+            base_model_repo,
+            context_length,
+            has_embedded_tokenizer,
+        })
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_internal(path, false)
+    }
+
+    pub fn open_with_tokenizer_meta(path: &Path) -> Result<Self> {
+        Self::open_internal(path, true)
+    }
+
+    fn open_internal(path: &Path, load_large_tok_arrays: bool) -> Result<Self> {
         let file = File::open(path)
             .with_context(|| format!("Kunne ikke åpne GGUF-fil: {:?}", path))?;
         let mmap = Arc::new(MmapFile::open(file)?);
@@ -388,6 +567,18 @@ impl GgufModelFile {
         for _ in 0..kv_count {
             let key = cur.read_string()?;
             let vtype = cur.read_u32()?;
+            // Hopp over store tokenizer-arrays (~262k elementer på Gemma 4) når ekstern tokenizer.json brukes -> lynrask lasting!
+            let is_large_tok = matches!(
+                key.as_str(),
+                "tokenizer.ggml.tokens"
+                    | "tokenizer.ggml.scores"
+                    | "tokenizer.ggml.token_type"
+                    | "tokenizer.ggml.merges"
+            );
+            if is_large_tok && !load_large_tok_arrays {
+                cur.skip_value(vtype)?;
+                continue;
+            }
             let val = cur.read_value(vtype)?;
             metadata.insert(key, val);
         }
@@ -416,14 +607,33 @@ impl GgufModelFile {
 
         let mut tensors = HashMap::with_capacity(tensor_count);
         for (name, dims, dtype, rel_offset) in raw_tensors {
-            let elem_count: usize = dims.iter().product();
-            let byte_len = (elem_count / dtype.block_size()) * dtype.type_size();
-            let abs_offset = data_offset + rel_offset;
-            if abs_offset + byte_len > data.len() {
+            let mut elem_count: usize = 1;
+            for &d in &dims {
+                elem_count = elem_count
+                    .checked_mul(d)
+                    .ok_or_else(|| anyhow!("Dimensjonsoverflyt i tensor '{}'", name))?;
+            }
+            let bs = dtype.block_size();
+            if elem_count % bs != 0 {
                 bail!(
-                    "Tensor '{}' går utenfor GGUF-filens slutt ({} > {})",
+                    "Tensor '{}' har {} elementer som ikke går opp i blokkstørrelse {} for {:?}",
                     name,
-                    abs_offset + byte_len,
+                    elem_count,
+                    bs,
+                    dtype
+                );
+            }
+            let byte_len = (elem_count / bs)
+                .checked_mul(dtype.type_size())
+                .ok_or_else(|| anyhow!("Byte-overflyt i tensor '{}'", name))?;
+            let abs_offset = data_offset
+                .checked_add(rel_offset)
+                .ok_or_else(|| anyhow!("Offset-overflyt i tensor '{}'", name))?;
+            if abs_offset.saturating_add(byte_len) > data.len() {
+                bail!(
+                    "Tensor '{}' går utenfor GGUF-filens slutt ({} > {}) – filen kan være ufullstendig nedlastet",
+                    name,
+                    abs_offset.saturating_add(byte_len),
                     data.len()
                 );
             }
@@ -452,6 +662,43 @@ impl GgufModelFile {
             .ok_or_else(|| anyhow!("Mangler heltalls-metadata '{}' i GGUF", key))
     }
 
+    /// Leser enten én skalar `usize` (gjentas `n_layers` ganger) eller et array av `usize` per lag.
+    /// Kritisk for Gemma 4 (`feed_forward_length`, `attention.head_count_kv`, `expert_feed_forward_length`).
+    pub fn get_usize_or_arr(&self, key: &str, n_layers: usize) -> Result<Vec<usize>> {
+        match self.metadata.get(key) {
+            Some(GgufValue::Array(arr)) => {
+                let mut out = Vec::with_capacity(n_layers);
+                for i in 0..n_layers {
+                    let val = arr
+                        .get(i)
+                        .or_else(|| arr.last())
+                        .and_then(|v| v.as_usize())
+                        .ok_or_else(|| anyhow!("Ugyldig element i metadata-array '{}'", key))?;
+                    out.push(val);
+                }
+                Ok(out)
+            }
+            Some(v) => {
+                let single = v
+                    .as_usize()
+                    .ok_or_else(|| anyhow!("Ugyldig heltalls-metadata '{}'", key))?;
+                Ok(vec![single; n_layers])
+            }
+            None => Err(anyhow!("Mangler metadata '{}' i GGUF", key)),
+        }
+    }
+
+    pub fn get_bool_arr(&self, key: &str) -> Option<Vec<bool>> {
+        match self.metadata.get(key) {
+            Some(GgufValue::Array(arr)) => Some(
+                arr.iter()
+                    .map(|v| v.as_bool().unwrap_or(false))
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
     pub fn get_f32(&self, key: &str) -> Result<f32> {
         self.metadata
             .get(key)
@@ -474,6 +721,7 @@ impl GgufModelFile {
         })
     }
 
+    #[allow(dead_code)]
     pub fn tensor(&self, name: &str) -> Result<MmapWeight> {
         let desc = self
             .tensors
@@ -517,11 +765,12 @@ pub struct MmapWeight {
     pub dims: Vec<usize>,
     pub dtype: GgmlDType,
     abs_offset: usize,
-    byte_len: usize,
+    pub byte_len: usize,
     pub gpu_buf: Option<Arc<crate::gpu::CudaWeightBuffer>>,
 }
 
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
 pub struct HybridStatus {
     pub total_layers: usize,
     pub gpu_layers: usize,
@@ -534,94 +783,86 @@ impl HybridStatus {
     pub fn summary(&self) -> String {
         let vram_gb = (self.gpu_vram_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
         if self.gpu_layers == self.total_layers && self.total_layers > 0 {
-            format!("Full GPU (alle {}/{} lag i VRAM: {:.2} GB)", self.gpu_layers, self.total_layers, vram_gb)
+            format!(
+                "Full GPU (alle {}/{} lag i VRAM: {:.2} GB)",
+                self.gpu_layers, self.total_layers, vram_gb
+            )
         } else if self.gpu_layers > 0 {
             format!(
                 "Partiell ({} / {} lag i GPU [{:.2} GB VRAM] + {} lag i RAM - dynamisk)",
                 self.gpu_layers, self.total_layers, vram_gb, self.cpu_layers
             )
         } else {
-            format!("Partiell / CPU (alle {} lag i RAM via AVX2+FMA)", self.total_layers)
+            format!(
+                "CPU AVX2+FMA (alle {} lag i RAM)",
+                self.total_layers
+            )
         }
     }
 }
 
-impl MmapWeight {
-    pub fn try_promote_to_gpu(&mut self) -> bool {
-        if self.gpu_buf.is_some() {
-            return true;
-        }
-        let Some(cuda) = crate::gpu::CudaEngine::global() else {
-            return false;
-        };
-        if !cuda.can_safely_alloc(self.byte_len) {
-            return false;
-        }
-        if let Some(buf) = cuda.try_upload_weight(self.bytes(), self.dtype) {
-            self.gpu_buf = Some(buf);
-            true
+/// Sanntids ytelsesmåling for prefill og token-generering ("utprintingshastighet").
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GenerationStats {
+    pub prompt_tokens: usize,
+    pub cached_prefix_tokens: usize,
+    pub generated_tokens: usize,
+    pub ttft_ms: f64,
+    pub prefill_tok_s: f64,
+    pub decode_tok_s: f64,
+}
+
+impl GenerationStats {
+    pub fn format_badge(&self) -> String {
+        let cache_note = if self.cached_prefix_tokens > 0 {
+            format!(" | {} KV-cache gjenbrukt", self.cached_prefix_tokens)
         } else {
-            false
+            String::new()
+        };
+        if self.generated_tokens > 0 && self.decode_tok_s > 0.0 {
+            format!(
+                "⚡ {:.1} tok/s | TTFT {:.0} ms | {} tokens{}",
+                self.decode_tok_s, self.ttft_ms, self.generated_tokens, cache_note
+            )
+        } else if self.prefill_tok_s > 0.0 {
+            format!(
+                "⚡ Prefill {:.1} tok/s ({} tok){}",
+                self.prefill_tok_s, self.prompt_tokens, cache_note
+            )
+        } else {
+            String::new()
         }
     }
+}
 
-    pub fn evict_from_gpu(&mut self) {
-        self.gpu_buf = None;
-    }
+/// Kjør CPU AVX2/FMA matmul på vilkårlig byte-slice av en kvantisert vektmatrise `[n, k]`.
+pub(crate) fn matmul_cpu_raw(
+    w_bytes: &[u8],
+    dtype: GgmlDType,
+    x: &[f32],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<Vec<f32>> {
+    let row_bytes = (k / dtype.block_size()) * dtype.type_size();
+    let mut out = vec![0.0f32; m * n];
 
-    #[inline(always)]
-    pub fn bytes(&self) -> &[u8] {
-        &self.mmap.as_slice()[self.abs_offset..self.abs_offset + self.byte_len]
-    }
-
-    /// Henter ut gitt rad (`row_idx`) som `f32`-vektor (brukes f.eks. til ordliste-oppslag `embedding`).
-    pub fn get_row_f32(&self, row_idx: usize, out: &mut [f32]) -> Result<()> {
-        let cols = *self.dims.last().unwrap_or(&0);
-        let row_bytes = (cols / self.dtype.block_size()) * self.dtype.type_size();
-        let start = row_idx * row_bytes;
-        let slice = &self.bytes()[start..start + row_bytes];
-        dequantize_slice(slice, self.dtype, out)
-    }
-
-    /// Egenutviklet flertrådet (`rayon`) + AVX2/FMA matrisemultiplikasjon: `Y[m, n] = X[m, k] * W[n, k]^T`.
-    /// Under prefill (`m > 1`) kvantiseres alle `m` rader av `X` én gang, og hver vektrad i `W`
-    /// leses kun ÉN gang fra minnekartet inn i L1-cache for alle `m` tokens.
-    pub fn matmul_batched(&self, x: &[f32], m: usize, k: usize) -> Result<Vec<f32>> {
-        let n = self.dims[0];
-        let w_k = self.dims[1];
-        if k != w_k {
-            bail!(
-                "Dimensjonsfeil i matmul_batched: X har k={}, men W har [{}, {}]",
-                k,
-                n,
-                w_k
-            );
-        }
-        if let Some(ref gpu_buf) = self.gpu_buf {
-            if let Some(cuda) = crate::gpu::CudaEngine::global() {
-                if let Some(gpu_out) = cuda.matmul_batched(gpu_buf, x, m, n, k) {
-                    return Ok(gpu_out);
-                }
+    match dtype {
+        GgmlDType::Q4K | GgmlDType::Q6K | GgmlDType::Q5K | GgmlDType::IQ4XS => {
+            let nb = k / 256;
+            let mut x_q8k = vec![BlockQ8K::zeroed(); m * nb];
+            for m_idx in 0..m {
+                quantize_row_q8_k(
+                    &x[m_idx * k..(m_idx + 1) * k],
+                    &mut x_q8k[m_idx * nb..(m_idx + 1) * nb],
+                );
             }
-        }
 
-        let w_bytes = self.bytes();
-        let row_bytes = (k / self.dtype.block_size()) * self.dtype.type_size();
-
-        let mut out = vec![0.0f32; m * n];
-
-        match self.dtype {
-            GgmlDType::Q4K | GgmlDType::Q6K | GgmlDType::Q5K => {
-                let nb = k / 256;
-                let mut x_q8k = vec![BlockQ8K:: zeroed(); m * nb];
-                for m_idx in 0..m {
-                    quantize_row_q8_k(&x[m_idx * k..(m_idx + 1) * k], &mut x_q8k[m_idx * nb..(m_idx + 1) * nb]);
-                }
-
-                if m == 1 {
-                    let x_row = &x_q8k[0..nb];
-                    let dtype = self.dtype;
-                    out.par_chunks_mut(64).enumerate().for_each(|(chunk_idx, out_chunk)| {
+            if m == 1 {
+                let x_row = &x_q8k[0..nb];
+                out.par_chunks_mut(64)
+                    .enumerate()
+                    .for_each(|(chunk_idx, out_chunk)| {
                         let base_col = chunk_idx * 64;
                         for (i, dst) in out_chunk.iter_mut().enumerate() {
                             let col = base_col + i;
@@ -631,56 +872,66 @@ impl MmapWeight {
                                     GgmlDType::Q4K => vec_dot_q4k_q8k_avx2(w_row, x_row),
                                     GgmlDType::Q6K => vec_dot_q6k_q8k_avx2(w_row, x_row),
                                     GgmlDType::Q5K => vec_dot_q5k_q8k_avx2(w_row, x_row),
+                                    GgmlDType::IQ4XS => vec_dot_iq4xs_q8k_avx2(w_row, x_row),
                                     _ => unreachable!(),
                                 }
                             };
                         }
                     });
-                } else {
-                    // For m > 1: regn ut [n, m] parallelt over n slik at hver vektrad i W kun leses ÉN gang!
-                    let dtype = self.dtype;
-                    let mut out_nm = vec![0.0f32; n * m];
-                    out_nm
-                        .par_chunks_mut(m * 32)
-                        .enumerate()
-                        .for_each(|(chunk_idx, chunk)| {
-                            let base_col = chunk_idx * 32;
-                            let cols_in_chunk = chunk.len() / m;
-                            for c in 0..cols_in_chunk {
-                                let col = base_col + c;
-                                let w_row = &w_bytes[col * row_bytes..(col + 1) * row_bytes];
-                                let dst_col = &mut chunk[c * m..(c + 1) * m];
-                                for m_idx in 0..m {
-                                    let x_row = &x_q8k[m_idx * nb..(m_idx + 1) * nb];
-                                    dst_col[m_idx] = unsafe {
-                                        match dtype {
-                                            GgmlDType::Q4K => vec_dot_q4k_q8k_avx2(w_row, x_row),
-                                            GgmlDType::Q6K => vec_dot_q6k_q8k_avx2(w_row, x_row),
-                                            GgmlDType::Q5K => vec_dot_q5k_q8k_avx2(w_row, x_row),
-                                            _ => unreachable!(),
-                                        }
-                                    };
-                                }
+            } else {
+                let mut out_nm = vec![0.0f32; n * m];
+                out_nm
+                    .par_chunks_mut(m * 32)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        let base_col = chunk_idx * 32;
+                        let cols_in_chunk = chunk.len() / m;
+                        for c in 0..cols_in_chunk {
+                            let col = base_col + c;
+                            let w_row = &w_bytes[col * row_bytes..(col + 1) * row_bytes];
+                            let dst_col = &mut chunk[c * m..(c + 1) * m];
+                            for m_idx in 0..m {
+                                let x_row = &x_q8k[m_idx * nb..(m_idx + 1) * nb];
+                                dst_col[m_idx] = unsafe {
+                                    match dtype {
+                                        GgmlDType::Q4K => vec_dot_q4k_q8k_avx2(w_row, x_row),
+                                        GgmlDType::Q6K => vec_dot_q6k_q8k_avx2(w_row, x_row),
+                                        GgmlDType::Q5K => vec_dot_q5k_q8k_avx2(w_row, x_row),
+                                        GgmlDType::IQ4XS => vec_dot_iq4xs_q8k_avx2(w_row, x_row),
+                                        _ => unreachable!(),
+                                    }
+                                };
                             }
-                        });
-                    for m_idx in 0..m {
-                        let dst_row = &mut out[m_idx * n..(m_idx + 1) * n];
-                        for col in 0..n {
-                            dst_row[col] = out_nm[col * m + m_idx];
                         }
+                    });
+                for m_idx in 0..m {
+                    let dst_row = &mut out[m_idx * n..(m_idx + 1) * n];
+                    for col in 0..n {
+                        dst_row[col] = out_nm[col * m + m_idx];
                     }
                 }
             }
-            GgmlDType::Q8_0 | GgmlDType::Q4_0 => {
-                let nb = k / 32;
-                let mut x_q8_0 = vec![BlockQ8_0::zeroed(); m * nb];
-                for m_idx in 0..m {
-                    quantize_row_q8_0(&x[m_idx * k..(m_idx + 1) * k], &mut x_q8_0[m_idx * nb..(m_idx + 1) * nb]);
-                }
-                let dtype = self.dtype;
-                if m == 1 {
-                    let x_row = &x_q8_0[0..nb];
-                    out.par_chunks_mut(64).enumerate().for_each(|(chunk_idx, out_chunk)| {
+        }
+        GgmlDType::Q8_0
+        | GgmlDType::Q4_0
+        | GgmlDType::Q4_1
+        | GgmlDType::Q5_0
+        | GgmlDType::Q5_1
+        | GgmlDType::IQ4NL
+        | GgmlDType::MXFP4 => {
+            let nb = k / 32;
+            let mut x_q8_0 = vec![BlockQ8_0::zeroed(); m * nb];
+            for m_idx in 0..m {
+                quantize_row_q8_0(
+                    &x[m_idx * k..(m_idx + 1) * k],
+                    &mut x_q8_0[m_idx * nb..(m_idx + 1) * nb],
+                );
+            }
+            if m == 1 {
+                let x_row = &x_q8_0[0..nb];
+                out.par_chunks_mut(64)
+                    .enumerate()
+                    .for_each(|(chunk_idx, out_chunk)| {
                         let base_col = chunk_idx * 64;
                         for (i, dst) in out_chunk.iter_mut().enumerate() {
                             let col = base_col + i;
@@ -689,45 +940,69 @@ impl MmapWeight {
                                 match dtype {
                                     GgmlDType::Q8_0 => vec_dot_q8_0_q8_0_avx2(w_row, x_row),
                                     GgmlDType::Q4_0 => vec_dot_q4_0_q8_0_avx2(w_row, x_row),
+                                    GgmlDType::Q4_1 => vec_dot_q4_1_q8_0_avx2(w_row, x_row),
+                                    GgmlDType::Q5_0 => vec_dot_q5_0_q8_0_avx2(w_row, x_row),
+                                    GgmlDType::Q5_1 => vec_dot_q5_1_q8_0_avx2(w_row, x_row),
+                                    GgmlDType::IQ4NL => vec_dot_iq4nl_q8_0_avx2(w_row, x_row),
+                                    GgmlDType::MXFP4 => vec_dot_mxfp4_q8_0_avx2(w_row, x_row),
                                     _ => unreachable!(),
                                 }
                             };
                         }
                     });
-                } else {
-                    let mut out_nm = vec![0.0f32; n * m];
-                    out_nm
-                        .par_chunks_mut(m * 32)
-                        .enumerate()
-                        .for_each(|(chunk_idx, chunk)| {
-                            let base_col = chunk_idx * 32;
-                            let cols_in_chunk = chunk.len() / m;
-                            for c in 0..cols_in_chunk {
-                                let col = base_col + c;
-                                let w_row = &w_bytes[col * row_bytes..(col + 1) * row_bytes];
-                                let dst_col = &mut chunk[c * m..(c + 1) * m];
-                                for m_idx in 0..m {
-                                    let x_row = &x_q8_0[m_idx * nb..(m_idx + 1) * nb];
-                                    dst_col[m_idx] = unsafe {
-                                        match dtype {
-                                            GgmlDType::Q8_0 => vec_dot_q8_0_q8_0_avx2(w_row, x_row),
-                                            GgmlDType::Q4_0 => vec_dot_q4_0_q8_0_avx2(w_row, x_row),
-                                            _ => unreachable!(),
-                                        }
-                                    };
-                                }
+            } else {
+                let mut out_nm = vec![0.0f32; n * m];
+                out_nm
+                    .par_chunks_mut(m * 32)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        let base_col = chunk_idx * 32;
+                        let cols_in_chunk = chunk.len() / m;
+                        for c in 0..cols_in_chunk {
+                            let col = base_col + c;
+                            let w_row = &w_bytes[col * row_bytes..(col + 1) * row_bytes];
+                            let dst_col = &mut chunk[c * m..(c + 1) * m];
+                            for m_idx in 0..m {
+                                let x_row = &x_q8_0[m_idx * nb..(m_idx + 1) * nb];
+                                dst_col[m_idx] = unsafe {
+                                    match dtype {
+                                        GgmlDType::Q8_0 => vec_dot_q8_0_q8_0_avx2(w_row, x_row),
+                                        GgmlDType::Q4_0 => vec_dot_q4_0_q8_0_avx2(w_row, x_row),
+                                        GgmlDType::Q4_1 => vec_dot_q4_1_q8_0_avx2(w_row, x_row),
+                                        GgmlDType::Q5_0 => vec_dot_q5_0_q8_0_avx2(w_row, x_row),
+                                        GgmlDType::Q5_1 => vec_dot_q5_1_q8_0_avx2(w_row, x_row),
+                                        GgmlDType::IQ4NL => vec_dot_iq4nl_q8_0_avx2(w_row, x_row),
+                                        GgmlDType::MXFP4 => vec_dot_mxfp4_q8_0_avx2(w_row, x_row),
+                                        _ => unreachable!(),
+                                    }
+                                };
                             }
-                        });
-                    for m_idx in 0..m {
-                        let dst_row = &mut out[m_idx * n..(m_idx + 1) * n];
-                        for col in 0..n {
-                            dst_row[col] = out_nm[col * m + m_idx];
                         }
+                    });
+                for m_idx in 0..m {
+                    let dst_row = &mut out[m_idx * n..(m_idx + 1) * n];
+                    for col in 0..n {
+                        dst_row[col] = out_nm[col * m + m_idx];
                     }
                 }
             }
-            _ => {
-                let dtype = self.dtype;
+        }
+        _ => {
+            if m == 1 {
+                let x_row = &x[0..k];
+                out.par_chunks_mut(64)
+                    .enumerate()
+                    .for_each(|(chunk_idx, out_chunk)| {
+                        let base_col = chunk_idx * 64;
+                        let mut w_f32 = vec![0.0f32; k];
+                        for (i, dst) in out_chunk.iter_mut().enumerate() {
+                            let col = base_col + i;
+                            let w_row = &w_bytes[col * row_bytes..(col + 1) * row_bytes];
+                            let _ = dequantize_slice(w_row, dtype, &mut w_f32);
+                            *dst = unsafe { vec_dot_f32_avx2(&w_f32, x_row) };
+                        }
+                    });
+            } else {
                 let mut out_nm = vec![0.0f32; n * m];
                 out_nm
                     .par_chunks_mut(m * 32)
@@ -755,8 +1030,97 @@ impl MmapWeight {
                 }
             }
         }
+    }
 
-        Ok(out)
+    Ok(out)
+}
+
+impl MmapWeight {
+    pub fn try_promote_to_gpu(&mut self) -> bool {
+        if self.gpu_buf.is_some() {
+            return true;
+        }
+        let Some(cuda) = crate::gpu::CudaEngine::global() else {
+            return false;
+        };
+        if !cuda.supports_dtype(self.dtype) || !cuda.can_safely_alloc(self.byte_len) {
+            return false;
+        }
+        if let Some(buf) = cuda.try_upload_weight(self.bytes(), self.dtype) {
+            self.gpu_buf = Some(buf);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn evict_from_gpu(&mut self) {
+        self.gpu_buf = None;
+    }
+
+    #[inline(always)]
+    pub fn bytes(&self) -> &[u8] {
+        &self.mmap.as_slice()[self.abs_offset..self.abs_offset + self.byte_len]
+    }
+
+    /// Henter ut gitt rad (`row_idx`) som `f32`-vektor (brukes til ordliste-oppslag og PLE).
+    pub fn get_row_f32(&self, row_idx: usize, out: &mut [f32]) -> Result<()> {
+        let rows = *self.dims.first().unwrap_or(&0);
+        let cols = *self.dims.last().unwrap_or(&0);
+        if row_idx >= rows {
+            bail!(
+                "Token/rad-indeks {} er utenfor tensor-rekkevidde (maks {})",
+                row_idx,
+                rows
+            );
+        }
+        let row_bytes = (cols / self.dtype.block_size()) * self.dtype.type_size();
+        let start = row_idx * row_bytes;
+        let slice = &self.bytes()[start..start + row_bytes];
+        dequantize_slice(slice, self.dtype, out)
+    }
+
+    pub fn matmul_batched(&self, x: &[f32], m: usize, k: usize) -> Result<Vec<f32>> {
+        let n = self.dims[0];
+        let w_k = self.dims[1];
+        if k != w_k {
+            bail!(
+                "Dimensjonsfeil i matmul_batched: X har k={}, men W har [{}, {}]",
+                k,
+                n,
+                w_k
+            );
+        }
+        if let Some(ref gpu_buf) = self.gpu_buf {
+            if let Some(cuda) = crate::gpu::CudaEngine::global() {
+                if let Some(gpu_out) = cuda.matmul_batched(gpu_buf, x, m, n, k) {
+                    return Ok(gpu_out);
+                }
+            }
+        }
+        matmul_cpu_raw(self.bytes(), self.dtype, x, m, n, k)
+    }
+
+    pub fn matmul_pair_same_input(
+        w1: &Self,
+        w2: &Self,
+        x: &[f32],
+        m: usize,
+        k: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        if let (Some(ref b1), Some(ref b2)) = (&w1.gpu_buf, &w2.gpu_buf) {
+            if let Some(cuda) = crate::gpu::CudaEngine::global() {
+                let targets = [(b1.as_ref(), w1.dims[0]), (b2.as_ref(), w2.dims[0])];
+                if let Some(mut res) = cuda.matmul_group_same_input(&targets, x, m, k) {
+                    if res.len() == 2 {
+                        let r2 = res.pop().unwrap();
+                        let r1 = res.pop().unwrap();
+                        return Ok((r1, r2));
+                    }
+                }
+            }
+        }
+        Ok((w1.matmul_batched(x, m, k)?, w2.matmul_batched(x, m, k)?))
     }
 
     pub fn matmul_triple_same_input(
@@ -858,14 +1222,175 @@ impl MmapWeight {
         }
         w_down.matmul_batched(&gate, m, ffn_inter)
     }
+
+    /// Fusjonert GeGLU Feed-Forward Network (Gemma 2 / Gemma 3 / Gemma 4):
+    /// `down(gelu_tanh(gate(x)) * up(x))` med dedikert `geglu_f32` CUDA PTX-kjerne på GPU!
+    pub fn ffn_geglu_batched(
+        w_gate: &Self,
+        w_up: &Self,
+        w_down: &Self,
+        ffn_in: &[f32],
+        m: usize,
+        n_embd: usize,
+    ) -> Result<Vec<f32>> {
+        if let (Some(ref b_gate), Some(ref b_up), Some(ref b_down)) =
+            (&w_gate.gpu_buf, &w_up.gpu_buf, &w_down.gpu_buf)
+        {
+            if let Some(cuda) = crate::gpu::CudaEngine::global() {
+                let ffn_inter = w_gate.dims[0];
+                if let Some(down) =
+                    cuda.ffn_geglu_fused(b_gate, b_up, b_down, ffn_in, m, n_embd, ffn_inter)
+                {
+                    return Ok(down);
+                }
+            }
+        }
+        let mut gate = w_gate.matmul_batched(ffn_in, m, n_embd)?;
+        let up = w_up.matmul_batched(ffn_in, m, n_embd)?;
+        let ffn_inter = gate.len() / m;
+        for i in 0..gate.len() {
+            gate[i] = gelu_tanh(gate[i]) * up[i];
+        }
+        w_down.matmul_batched(&gate, m, ffn_inter)
+    }
+
+    /// Kjører én valgt Gemma 4 MoE-ekspert fra sammenslått 3D `ffn_gate_up_exps` + `ffn_down_exps`.
+    pub fn ffn_geglu_merged_expert_1tok(
+        gate_up_exps: &Self,
+        down_exps: &Self,
+        expert_id: usize,
+        n_ff_exp: usize,
+        n_embd: usize,
+        x_1tok: &[f32],
+    ) -> Result<Vec<f32>> {
+        let gu_row_bytes = (n_embd / gate_up_exps.dtype.block_size()) * gate_up_exps.dtype.type_size();
+        let gu_exp_bytes = (2 * n_ff_exp) * gu_row_bytes;
+        let gu_off = expert_id * gu_exp_bytes;
+
+        let dn_row_bytes = (n_ff_exp / down_exps.dtype.block_size()) * down_exps.dtype.type_size();
+        let dn_exp_bytes = n_embd * dn_row_bytes;
+        let dn_off = expert_id * dn_exp_bytes;
+
+        if let (Some(ref b_gu), Some(ref b_dn)) = (&gate_up_exps.gpu_buf, &down_exps.gpu_buf) {
+            if let Some(cuda) = crate::gpu::CudaEngine::global() {
+                if let Some(out) = cuda.ffn_geglu_merged_fused_offset(
+                    b_gu,
+                    gu_off,
+                    b_dn,
+                    dn_off,
+                    x_1tok,
+                    1,
+                    n_embd,
+                    n_ff_exp,
+                ) {
+                    return Ok(out);
+                }
+            }
+        }
+
+        let gu_slice = &gate_up_exps.bytes()[gu_off..gu_off + gu_exp_bytes];
+        let gu_out = matmul_cpu_raw(gu_slice, gate_up_exps.dtype, x_1tok, 1, 2 * n_ff_exp, n_embd)?;
+        let mut h = vec![0.0f32; n_ff_exp];
+        for i in 0..n_ff_exp {
+            h[i] = gelu_tanh(gu_out[i]) * gu_out[n_ff_exp + i];
+        }
+        let dn_slice = &down_exps.bytes()[dn_off..dn_off + dn_exp_bytes];
+        matmul_cpu_raw(dn_slice, down_exps.dtype, &h, 1, n_embd, n_ff_exp)
+    }
+
+    /// Kjører én valgt Gemma 4 MoE-ekspert fra separate 3D `ffn_gate_exps`, `ffn_up_exps`, `ffn_down_exps`.
+    pub fn ffn_geglu_separate_expert_1tok(
+        gate_exps: &Self,
+        up_exps: &Self,
+        down_exps: &Self,
+        expert_id: usize,
+        n_ff_exp: usize,
+        n_embd: usize,
+        x_1tok: &[f32],
+    ) -> Result<Vec<f32>> {
+        let g_exp_bytes =
+            n_ff_exp * (n_embd / gate_exps.dtype.block_size()) * gate_exps.dtype.type_size();
+        let u_exp_bytes =
+            n_ff_exp * (n_embd / up_exps.dtype.block_size()) * up_exps.dtype.type_size();
+        let d_exp_bytes =
+            n_embd * (n_ff_exp / down_exps.dtype.block_size()) * down_exps.dtype.type_size();
+        let g_off = expert_id * g_exp_bytes;
+        let u_off = expert_id * u_exp_bytes;
+        let d_off = expert_id * d_exp_bytes;
+
+        if let (Some(ref bg), Some(ref bu), Some(ref bd)) =
+            (&gate_exps.gpu_buf, &up_exps.gpu_buf, &down_exps.gpu_buf)
+        {
+            if let Some(cuda) = crate::gpu::CudaEngine::global() {
+                if let Some(out) = cuda.ffn_geglu_fused_offset(
+                    bg,
+                    g_off,
+                    bu,
+                    u_off,
+                    bd,
+                    d_off,
+                    x_1tok,
+                    1,
+                    n_embd,
+                    n_ff_exp,
+                ) {
+                    return Ok(out);
+                }
+            }
+        }
+
+        let mut g = matmul_cpu_raw(
+            &gate_exps.bytes()[g_off..g_off + g_exp_bytes],
+            gate_exps.dtype,
+            x_1tok,
+            1,
+            n_ff_exp,
+            n_embd,
+        )?;
+        let u = matmul_cpu_raw(
+            &up_exps.bytes()[u_off..u_off + u_exp_bytes],
+            up_exps.dtype,
+            x_1tok,
+            1,
+            n_ff_exp,
+            n_embd,
+        )?;
+        for i in 0..n_ff_exp {
+            g[i] = gelu_tanh(g[i]) * u[i];
+        }
+        matmul_cpu_raw(
+            &down_exps.bytes()[d_off..d_off + d_exp_bytes],
+            down_exps.dtype,
+            &g,
+            1,
+            n_embd,
+            n_ff_exp,
+        )
+    }
 }
 
 // ============================================================================
-// 3. EGNE KVANTISERINGSBLOKKER OG AVX2 + FMA SIMD-KJERNER
+// 3. EGNE KVANTISERINGSBLOKKER OG EKTE AVX2 + FMA SIMD-KJERNER
 // ============================================================================
 
+const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+const KVALUES_MXFP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
 #[inline(always)]
-fn f16_to_f32(h: u16) -> f32 {
+fn e8m0_to_fp32_half(x: u8) -> f32 {
+    let bits: u32 = if x < 2 {
+        0x0020_0000u32 << x
+    } else {
+        ((x - 1) as u32) << 23
+    };
+    f32::from_bits(bits)
+}
+
+#[inline(always)]
+pub(crate) fn f16_to_f32(h: u16) -> f32 {
     let s = ((h & 0x8000) as u32) << 16;
     let e = ((h >> 10) & 0x1f) as u32;
     let m = (h & 0x03ff) as u32;
@@ -917,6 +1442,7 @@ impl BlockQ8K {
 #[repr(C)]
 struct BlockQ8_0 {
     d: f32,
+    s: f32, // sum(x) for fast Q4_1 / Q5_1 offset term!
     qs: [i8; 32],
 }
 
@@ -925,6 +1451,7 @@ impl BlockQ8_0 {
     const fn zeroed() -> Self {
         Self {
             d: 0.0,
+            s: 0.0,
             qs: [0i8; 32],
         }
     }
@@ -965,7 +1492,9 @@ fn quantize_row_q8_0(x: &[f32], out: &mut [BlockQ8_0]) {
     for (blk_idx, blk) in out.iter_mut().enumerate() {
         let src = &x[blk_idx * 32..(blk_idx + 1) * 32];
         let mut max_abs = 0.0f32;
+        let mut sum_x = 0.0f32;
         for &v in src {
+            sum_x += v;
             let a = v.abs();
             if a > max_abs {
                 max_abs = a;
@@ -978,6 +1507,7 @@ fn quantize_row_q8_0(x: &[f32], out: &mut [BlockQ8_0]) {
         let d = max_abs / 127.0f32;
         let id = 1.0f32 / d;
         blk.d = d;
+        blk.s = sum_x;
         for i in 0..32 {
             blk.qs[i] = (src[i] * id).round().clamp(-127.0, 127.0) as i8;
         }
@@ -1183,11 +1713,16 @@ unsafe fn vec_dot_q6k_q8k_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
     total_sum
 }
 
-/// AVX2 + FMA prikkprodukt mellom `Q5_K`-rad (176 bytes per 256 vekter) og `BlockQ8K`.
+/// EKTE AVX2 + FMA prikkprodukt mellom `Q5_K`-rad (176 bytes per 256 vekter) og `BlockQ8K` (5x raskere enn skalar!).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn vec_dot_q5k_q8k_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
+    use std::arch::x86_64::*;
+    let mask_0f = _mm256_set1_epi8(0x0F);
+    let mask_10 = _mm256_set1_epi8(0x10);
+    let ones_16 = _mm256_set1_epi16(1);
     let mut total_sum = 0.0f32;
+
     for (blk_idx, x_blk) in x_blocks.iter().enumerate() {
         if x_blk.d == 0.0 {
             continue;
@@ -1196,39 +1731,99 @@ unsafe fn vec_dot_q5k_q8k_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
         let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * x_blk.d;
         let dmin = f16_to_f32(u16::from_le_bytes([b[2], b[3]])) * x_blk.d;
         let (sc, m) = decode_q4k_scales(&b[4..16]);
-        let qh = &b[16..48];
-        let qs = &b[48..176];
+        let qh_vec = _mm256_loadu_si256(b.as_ptr().add(16) as *const __m256i);
+        let qs_ptr = b.as_ptr().add(48);
+        let x_ptr = x_blk.qs.as_ptr();
 
         let mut isum = 0i32;
         let mut msum = 0i32;
-        let mut u1 = 1u8;
-        let mut u2 = 2u8;
 
+        // Chunk 0..4: bruker bit (chunk*2) og bit (chunk*2 + 1) fra qh_vec!
+        let mut qh_cur = qh_vec;
         for chunk in 0..4 {
             let is = chunk * 2;
-            let q = &qs[chunk * 32..(chunk + 1) * 32];
-            let x0 = &x_blk.qs[chunk * 64..chunk * 64 + 32];
-            let x1 = &x_blk.qs[chunk * 64 + 32..chunk * 64 + 64];
-            let mut s0 = 0i32;
-            let mut s1 = 0i32;
-            for l in 0..32 {
-                let v0 = (q[l] & 0x0F) | if (qh[l] & u1) != 0 { 16 } else { 0 };
-                let v1 = (q[l] >> 4) | if (qh[l] & u2) != 0 { 16 } else { 0 };
-                s0 += (v0 as i32) * (x0[l] as i32);
-                s1 += (v1 as i32) * (x1[l] as i32);
-            }
-            isum += s0 * (sc[is] as i32) + s1 * (sc[is + 1] as i32);
+            let q_bytes = _mm256_loadu_si256(qs_ptr.add(chunk * 32) as *const __m256i);
+
+            // Bit 0 -> bit 4 (0x10); bit 1 -> bit 4 (0x10)
+            let h0 = _mm256_and_si256(_mm256_slli_epi16(qh_cur, 4), mask_10);
+            let h1 = _mm256_and_si256(_mm256_slli_epi16(qh_cur, 3), mask_10);
+            qh_cur = _mm256_srli_epi16(qh_cur, 2);
+
+            let q_lo = _mm256_or_si256(_mm256_and_si256(q_bytes, mask_0f), h0);
+            let q_hi = _mm256_or_si256(
+                _mm256_and_si256(_mm256_srli_epi16(q_bytes, 4), mask_0f),
+                h1,
+            );
+
+            let x_lo = _mm256_loadu_si256(x_ptr.add(chunk * 64) as *const __m256i);
+            let x_hi = _mm256_loadu_si256(x_ptr.add(chunk * 64 + 32) as *const __m256i);
+
+            let sum_lo = hsum_epi32_avx2(_mm256_madd_epi16(
+                _mm256_maddubs_epi16(q_lo, x_lo),
+                ones_16,
+            ));
+            let sum_hi = hsum_epi32_avx2(_mm256_madd_epi16(
+                _mm256_maddubs_epi16(q_hi, x_hi),
+                ones_16,
+            ));
+
+            isum += sum_lo * (sc[is] as i32) + sum_hi * (sc[is + 1] as i32);
+
             let bsum_lo = (x_blk.bsums[chunk * 4] as i32) + (x_blk.bsums[chunk * 4 + 1] as i32);
             let bsum_hi =
                 (x_blk.bsums[chunk * 4 + 2] as i32) + (x_blk.bsums[chunk * 4 + 3] as i32);
             msum += bsum_lo * (m[is] as i32) + bsum_hi * (m[is + 1] as i32);
-            u1 = u1.wrapping_shl(2);
-            u2 = u2.wrapping_shl(2);
         }
 
         total_sum += d * (isum as f32) - dmin * (msum as f32);
     }
     total_sum
+}
+
+/// AVX2 + FMA prikkprodukt for `IQ4_XS` (136 bytes per 256 vekter) mot `BlockQ8K`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn vec_dot_iq4xs_q8k_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
+    use std::arch::x86_64::*;
+    let lut128 = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
+    let lut256 = _mm256_broadcastsi128_si256(lut128);
+    let mask_0f = _mm_set1_epi8(0x0F);
+    let ones_16 = _mm256_set1_epi16(1);
+    let mut total = 0.0f32;
+
+    for (blk_idx, x_blk) in x_blocks.iter().enumerate() {
+        if x_blk.d == 0.0 {
+            continue;
+        }
+        let b = &w_bytes[blk_idx * 136..(blk_idx + 1) * 136];
+        let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * x_blk.d;
+        let scales_h = u16::from_le_bytes([b[2], b[3]]);
+        let scales_l = &b[4..8];
+        let qs_ptr = b.as_ptr().add(8);
+        let x_ptr = x_blk.qs.as_ptr();
+
+        let mut isum = 0i32;
+        for ib in 0..8 {
+            let ls = (((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) as i32)
+                | ((((scales_h >> (2 * ib)) & 3) as i32) << 4);
+            let dl = ls - 32;
+
+            let q16 = _mm_loadu_si128(qs_ptr.add(ib * 16) as *const __m128i);
+            let q_lo = _mm_and_si128(q16, mask_0f);
+            let q_hi = _mm_and_si128(_mm_srli_epi16(q16, 4), mask_0f);
+            let q32_idx = _mm256_set_m128i(q_hi, q_lo);
+            let w_vec = _mm256_shuffle_epi8(lut256, q32_idx);
+            let x_vec = _mm256_loadu_si256(x_ptr.add(ib * 32) as *const __m256i);
+
+            let w_abs = _mm256_abs_epi8(w_vec);
+            let x_signed = _mm256_sign_epi8(x_vec, w_vec);
+            let prod_16 = _mm256_maddubs_epi16(w_abs, x_signed);
+            let dot = hsum_epi32_avx2(_mm256_madd_epi16(prod_16, ones_16));
+            isum += dl * dot;
+        }
+        total += d * (isum as f32);
+    }
+    total
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1245,7 +1840,197 @@ unsafe fn vec_dot_q8_0_q8_0_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8_0]) -> f32 
         let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * x_blk.d;
         let w_vec = _mm256_loadu_si256(b.as_ptr().add(2) as *const __m256i);
         let x_vec = _mm256_loadu_si256(x_blk.qs.as_ptr() as *const __m256i);
-        // Signed i8 * i8 via sign-trick for maddubs_epi16
+        let w_abs = _mm256_abs_epi8(w_vec);
+        let x_signed = _mm256_sign_epi8(x_vec, w_vec);
+        let prod_16 = _mm256_maddubs_epi16(w_abs, x_signed);
+        let isum = hsum_epi32_avx2(_mm256_madd_epi16(prod_16, ones_16));
+        total += d * (isum as f32);
+    }
+    total
+}
+
+/// EKTE AVX2 + FMA prikkprodukt for `Q4_0` (kritisk for Google Gemma 4 QAT Q4_0 GGUF!).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn vec_dot_q4_0_q8_0_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
+    use std::arch::x86_64::*;
+    let mask_0f = _mm_set1_epi8(0x0F);
+    let off_8 = _mm256_set1_epi8(8);
+    let ones_16 = _mm256_set1_epi16(1);
+    let mut total = 0.0f32;
+
+    for (blk_idx, x_blk) in x_blocks.iter().enumerate() {
+        if x_blk.d == 0.0 {
+            continue;
+        }
+        let b = &w_bytes[blk_idx * 18..(blk_idx + 1) * 18];
+        let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * x_blk.d;
+        let q16 = _mm_loadu_si128(b.as_ptr().add(2) as *const __m128i);
+        let q_lo = _mm_and_si128(q16, mask_0f);
+        let q_hi = _mm_and_si128(_mm_srli_epi16(q16, 4), mask_0f);
+        let w_vec = _mm256_sub_epi8(_mm256_set_m128i(q_hi, q_lo), off_8);
+        let x_vec = _mm256_loadu_si256(x_blk.qs.as_ptr() as *const __m256i);
+
+        let w_abs = _mm256_abs_epi8(w_vec);
+        let x_signed = _mm256_sign_epi8(x_vec, w_vec);
+        let prod_16 = _mm256_maddubs_epi16(w_abs, x_signed);
+        let isum = hsum_epi32_avx2(_mm256_madd_epi16(prod_16, ones_16));
+        total += d * (isum as f32);
+    }
+    total
+}
+
+/// AVX2 + FMA prikkprodukt for `Q4_1` (20 bytes per 32 vekter).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn vec_dot_q4_1_q8_0_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
+    use std::arch::x86_64::*;
+    let mask_0f = _mm_set1_epi8(0x0F);
+    let ones_16 = _mm256_set1_epi16(1);
+    let mut total = 0.0f32;
+
+    for (blk_idx, x_blk) in x_blocks.iter().enumerate() {
+        if x_blk.d == 0.0 {
+            continue;
+        }
+        let b = &w_bytes[blk_idx * 20..(blk_idx + 1) * 20];
+        let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * x_blk.d;
+        let m = f16_to_f32(u16::from_le_bytes([b[2], b[3]]));
+        let q16 = _mm_loadu_si128(b.as_ptr().add(4) as *const __m128i);
+        let q_lo = _mm_and_si128(q16, mask_0f);
+        let q_hi = _mm_and_si128(_mm_srli_epi16(q16, 4), mask_0f);
+        let w_u = _mm256_set_m128i(q_hi, q_lo);
+        let x_vec = _mm256_loadu_si256(x_blk.qs.as_ptr() as *const __m256i);
+
+        let prod_16 = _mm256_maddubs_epi16(w_u, x_vec);
+        let isum = hsum_epi32_avx2(_mm256_madd_epi16(prod_16, ones_16));
+        total += d * (isum as f32) + m * x_blk.s;
+    }
+    total
+}
+
+/// AVX2 + FMA prikkprodukt for `Q5_0` (22 bytes per 32 vekter).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn vec_dot_q5_0_q8_0_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
+    use std::arch::x86_64::*;
+    let ones_16 = _mm256_set1_epi16(1);
+    let mut total = 0.0f32;
+    let mut w_tmp = [0i8; 32];
+
+    for (blk_idx, x_blk) in x_blocks.iter().enumerate() {
+        if x_blk.d == 0.0 {
+            continue;
+        }
+        let b = &w_bytes[blk_idx * 22..(blk_idx + 1) * 22];
+        let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * x_blk.d;
+        let qh = u32::from_le_bytes([b[2], b[3], b[4], b[5]]);
+        let qs = &b[6..22];
+        for j in 0..16 {
+            let xh0 = ((qh >> j) << 4) & 0x10;
+            let xh1 = (qh >> (j + 12)) & 0x10;
+            w_tmp[j] = (((qs[j] & 0x0F) as u32 | xh0) as i32 - 16) as i8;
+            w_tmp[j + 16] = (((qs[j] >> 4) as u32 | xh1) as i32 - 16) as i8;
+        }
+        let w_vec = _mm256_loadu_si256(w_tmp.as_ptr() as *const __m256i);
+        let x_vec = _mm256_loadu_si256(x_blk.qs.as_ptr() as *const __m256i);
+        let w_abs = _mm256_abs_epi8(w_vec);
+        let x_signed = _mm256_sign_epi8(x_vec, w_vec);
+        let prod_16 = _mm256_maddubs_epi16(w_abs, x_signed);
+        let isum = hsum_epi32_avx2(_mm256_madd_epi16(prod_16, ones_16));
+        total += d * (isum as f32);
+    }
+    total
+}
+
+/// AVX2 + FMA prikkprodukt for `Q5_1` (24 bytes per 32 vekter – brukt i Gemma 4 26B-A4B `UD-Q4_K_M`!).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn vec_dot_q5_1_q8_0_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
+    use std::arch::x86_64::*;
+    let ones_16 = _mm256_set1_epi16(1);
+    let mut total = 0.0f32;
+    let mut w_tmp = [0u8; 32];
+
+    for (blk_idx, x_blk) in x_blocks.iter().enumerate() {
+        if x_blk.d == 0.0 {
+            continue;
+        }
+        let b = &w_bytes[blk_idx * 24..(blk_idx + 1) * 24];
+        let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * x_blk.d;
+        let m = f16_to_f32(u16::from_le_bytes([b[2], b[3]]));
+        let qh = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+        let qs = &b[8..24];
+        for j in 0..16 {
+            let xh0 = ((qh >> j) << 4) & 0x10;
+            let xh1 = (qh >> (j + 12)) & 0x10;
+            w_tmp[j] = ((qs[j] & 0x0F) as u32 | xh0) as u8;
+            w_tmp[j + 16] = ((qs[j] >> 4) as u32 | xh1) as u8;
+        }
+        let w_u = _mm256_loadu_si256(w_tmp.as_ptr() as *const __m256i);
+        let x_vec = _mm256_loadu_si256(x_blk.qs.as_ptr() as *const __m256i);
+        let prod_16 = _mm256_maddubs_epi16(w_u, x_vec);
+        let isum = hsum_epi32_avx2(_mm256_madd_epi16(prod_16, ones_16));
+        total += d * (isum as f32) + m * x_blk.s;
+    }
+    total
+}
+
+/// AVX2 + FMA prikkprodukt for `IQ4_NL` (18 bytes per 32 vekter).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn vec_dot_iq4nl_q8_0_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
+    use std::arch::x86_64::*;
+    let lut128 = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
+    let lut256 = _mm256_broadcastsi128_si256(lut128);
+    let mask_0f = _mm_set1_epi8(0x0F);
+    let ones_16 = _mm256_set1_epi16(1);
+    let mut total = 0.0f32;
+
+    for (blk_idx, x_blk) in x_blocks.iter().enumerate() {
+        if x_blk.d == 0.0 {
+            continue;
+        }
+        let b = &w_bytes[blk_idx * 18..(blk_idx + 1) * 18];
+        let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * x_blk.d;
+        let q16 = _mm_loadu_si128(b.as_ptr().add(2) as *const __m128i);
+        let q_lo = _mm_and_si128(q16, mask_0f);
+        let q_hi = _mm_and_si128(_mm_srli_epi16(q16, 4), mask_0f);
+        let w_vec = _mm256_shuffle_epi8(lut256, _mm256_set_m128i(q_hi, q_lo));
+        let x_vec = _mm256_loadu_si256(x_blk.qs.as_ptr() as *const __m256i);
+
+        let w_abs = _mm256_abs_epi8(w_vec);
+        let x_signed = _mm256_sign_epi8(x_vec, w_vec);
+        let prod_16 = _mm256_maddubs_epi16(w_abs, x_signed);
+        let isum = hsum_epi32_avx2(_mm256_madd_epi16(prod_16, ones_16));
+        total += d * (isum as f32);
+    }
+    total
+}
+
+/// AVX2 + FMA prikkprodukt for `MXFP4` (17 bytes per 32 vekter – Gemma 4 MXFP4_MOE).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn vec_dot_mxfp4_q8_0_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
+    use std::arch::x86_64::*;
+    let lut128 = _mm_loadu_si128(KVALUES_MXFP4.as_ptr() as *const __m128i);
+    let lut256 = _mm256_broadcastsi128_si256(lut128);
+    let mask_0f = _mm_set1_epi8(0x0F);
+    let ones_16 = _mm256_set1_epi16(1);
+    let mut total = 0.0f32;
+
+    for (blk_idx, x_blk) in x_blocks.iter().enumerate() {
+        if x_blk.d == 0.0 {
+            continue;
+        }
+        let b = &w_bytes[blk_idx * 17..(blk_idx + 1) * 17];
+        let d = e8m0_to_fp32_half(b[0]) * x_blk.d;
+        let q16 = _mm_loadu_si128(b.as_ptr().add(1) as *const __m128i);
+        let q_lo = _mm_and_si128(q16, mask_0f);
+        let q_hi = _mm_and_si128(_mm_srli_epi16(q16, 4), mask_0f);
+        let w_vec = _mm256_shuffle_epi8(lut256, _mm256_set_m128i(q_hi, q_lo));
+        let x_vec = _mm256_loadu_si256(x_blk.qs.as_ptr() as *const __m256i);
+
         let w_abs = _mm256_abs_epi8(w_vec);
         let x_signed = _mm256_sign_epi8(x_vec, w_vec);
         let prod_16 = _mm256_maddubs_epi16(w_abs, x_signed);
@@ -1257,29 +2042,7 @@ unsafe fn vec_dot_q8_0_q8_0_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8_0]) -> f32 
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn vec_dot_q4_0_q8_0_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
-    let mut total = 0.0f32;
-    for (blk_idx, x_blk) in x_blocks.iter().enumerate() {
-        if x_blk.d == 0.0 {
-            continue;
-        }
-        let b = &w_bytes[blk_idx * 18..(blk_idx + 1) * 18];
-        let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * x_blk.d;
-        let qs = &b[2..18];
-        let mut isum = 0i32;
-        for i in 0..16 {
-            let v0 = (qs[i] & 0x0F) as i32 - 8;
-            let v1 = (qs[i] >> 4) as i32 - 8;
-            isum += v0 * (x_blk.qs[i] as i32) + v1 * (x_blk.qs[i + 16] as i32);
-        }
-        total += d * (isum as f32);
-    }
-    total
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn vec_dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) unsafe fn vec_dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
     use std::arch::x86_64::*;
     let n = a.len().min(b.len());
     let mut acc0 = _mm256_setzero_ps();
@@ -1314,14 +2077,13 @@ unsafe fn vec_dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn vec_axpy_f32_avx2(dst: &mut [f32], scale: f32, src: &[f32]) {
+pub(crate) unsafe fn vec_axpy_f32_avx2(dst: &mut [f32], scale: f32, src: &[f32]) {
     use std::arch::x86_64::*;
     let n = dst.len().min(src.len());
     let s_vec = _mm256_set1_ps(scale);
     let mut i = 0;
     let d_ptr = dst.as_mut_ptr();
     let s_ptr = src.as_ptr();
-    // 2x unrolling med to parallelle FMA-porter på x86-64 CPUer
     while i + 16 <= n {
         let vd0 = _mm256_loadu_ps(d_ptr.add(i));
         let vs0 = _mm256_loadu_ps(s_ptr.add(i));
@@ -1343,8 +2105,37 @@ unsafe fn vec_axpy_f32_avx2(dst: &mut [f32], scale: f32, src: &[f32]) {
     }
 }
 
-/// Dekvantiserer en rå byte-slice (`F32`, `F16`, `BF16`, `Q4_K`, `Q6_K`, `Q5_K`, `Q8_0`, `Q4_0`) til `f32`.
-fn dequantize_slice(bytes: &[u8], dtype: GgmlDType, out: &mut [f32]) -> Result<()> {
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn vec_add_f32_avx2(dst: &mut [f32], src: &[f32]) {
+    use std::arch::x86_64::*;
+    let n = dst.len().min(src.len());
+    let mut i = 0;
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    while i + 16 <= n {
+        let vd0 = _mm256_loadu_ps(d_ptr.add(i));
+        let vs0 = _mm256_loadu_ps(s_ptr.add(i));
+        let vd1 = _mm256_loadu_ps(d_ptr.add(i + 8));
+        let vs1 = _mm256_loadu_ps(s_ptr.add(i + 8));
+        _mm256_storeu_ps(d_ptr.add(i), _mm256_add_ps(vd0, vs0));
+        _mm256_storeu_ps(d_ptr.add(i + 8), _mm256_add_ps(vd1, vs1));
+        i += 16;
+    }
+    while i + 8 <= n {
+        let vd = _mm256_loadu_ps(d_ptr.add(i));
+        let vs = _mm256_loadu_ps(s_ptr.add(i));
+        _mm256_storeu_ps(d_ptr.add(i), _mm256_add_ps(vd, vs));
+        i += 8;
+    }
+    while i < n {
+        *d_ptr.add(i) += *s_ptr.add(i);
+        i += 1;
+    }
+}
+
+/// Dekvantiserer rå bytes for ALLE 18 støttede GGML-datatyper til `f32`.
+pub(crate) fn dequantize_slice(bytes: &[u8], dtype: GgmlDType, out: &mut [f32]) -> Result<()> {
     match dtype {
         GgmlDType::F32 => {
             for (i, dst) in out.iter_mut().enumerate() {
@@ -1445,6 +2236,128 @@ fn dequantize_slice(bytes: &[u8], dtype: GgmlDType, out: &mut [f32]) -> Result<(
                 }
             }
         }
+        GgmlDType::Q3K => {
+            let nb = out.len() / 256;
+            const KM1: u32 = 0x03030303;
+            const KM2: u32 = 0x0f0f0f0f;
+            for blk in 0..nb {
+                let b = &bytes[blk * 110..(blk + 1) * 110];
+                let hm = &b[0..32];
+                let qs = &b[32..96];
+                let sc_raw = &b[96..108];
+                let d_all = f16_to_f32(u16::from_le_bytes([b[108], b[109]]));
+                let aux0 = u32::from_le_bytes([sc_raw[0], sc_raw[1], sc_raw[2], sc_raw[3]]);
+                let aux1 = u32::from_le_bytes([sc_raw[4], sc_raw[5], sc_raw[6], sc_raw[7]]);
+                let tmp = u32::from_le_bytes([sc_raw[8], sc_raw[9], sc_raw[10], sc_raw[11]]);
+                let s0 = (aux0 & KM2) | (((tmp >> 0) & KM1) << 4);
+                let s1 = (aux1 & KM2) | (((tmp >> 2) & KM1) << 4);
+                let s2 = ((aux0 >> 4) & KM2) | (((tmp >> 4) & KM1) << 4);
+                let s3 = ((aux1 >> 4) & KM2) | (((tmp >> 6) & KM1) << 4);
+                let mut scales = [0i8; 16];
+                scales[0..4].copy_from_slice(&s0.to_le_bytes().map(|x| x as i8));
+                scales[4..8].copy_from_slice(&s1.to_le_bytes().map(|x| x as i8));
+                scales[8..12].copy_from_slice(&s2.to_le_bytes().map(|x| x as i8));
+                scales[12..16].copy_from_slice(&s3.to_le_bytes().map(|x| x as i8));
+
+                let dst_blk = &mut out[blk * 256..(blk + 1) * 256];
+                let mut y_idx = 0usize;
+                let mut is = 0usize;
+                let mut m_bit = 1u8;
+                for half in 0..2 {
+                    let q = &qs[half * 32..(half + 1) * 32];
+                    let mut shift = 0u32;
+                    for _j in 0..4 {
+                        let dl0 = d_all * ((scales[is] as i32 - 32) as f32);
+                        is += 1;
+                        for l in 0..16 {
+                            let qv = ((q[l] >> shift) & 3) as i32
+                                - if (hm[l] & m_bit) != 0 { 0 } else { 4 };
+                            dst_blk[y_idx] = dl0 * (qv as f32);
+                            y_idx += 1;
+                        }
+                        let dl1 = d_all * ((scales[is] as i32 - 32) as f32);
+                        is += 1;
+                        for l in 0..16 {
+                            let qv = ((q[l + 16] >> shift) & 3) as i32
+                                - if (hm[l + 16] & m_bit) != 0 { 0 } else { 4 };
+                            dst_blk[y_idx] = dl1 * (qv as f32);
+                            y_idx += 1;
+                        }
+                        shift += 2;
+                        m_bit = m_bit.wrapping_shl(1);
+                    }
+                }
+            }
+        }
+        GgmlDType::Q2K => {
+            let nb = out.len() / 256;
+            for blk in 0..nb {
+                let b = &bytes[blk * 84..(blk + 1) * 84];
+                let scales = &b[0..16];
+                let qs = &b[16..80];
+                let d = f16_to_f32(u16::from_le_bytes([b[80], b[81]]));
+                let dmin = f16_to_f32(u16::from_le_bytes([b[82], b[83]]));
+                let dst_blk = &mut out[blk * 256..(blk + 1) * 256];
+                let mut y_idx = 0usize;
+                let mut is = 0usize;
+                for half in 0..2 {
+                    let q = &qs[half * 32..(half + 1) * 32];
+                    let mut shift = 0u32;
+                    for _j in 0..4 {
+                        let sc0 = scales[is];
+                        is += 1;
+                        let dl0 = d * ((sc0 & 0x0F) as f32);
+                        let ml0 = dmin * ((sc0 >> 4) as f32);
+                        for l in 0..16 {
+                            dst_blk[y_idx] = dl0 * (((q[l] >> shift) & 3) as f32) - ml0;
+                            y_idx += 1;
+                        }
+                        let sc1 = scales[is];
+                        is += 1;
+                        let dl1 = d * ((sc1 & 0x0F) as f32);
+                        let ml1 = dmin * ((sc1 >> 4) as f32);
+                        for l in 0..16 {
+                            dst_blk[y_idx] = dl1 * (((q[l + 16] >> shift) & 3) as f32) - ml1;
+                            y_idx += 1;
+                        }
+                        shift += 2;
+                    }
+                }
+            }
+        }
+        GgmlDType::Q8K => {
+            let nb = out.len() / 256;
+            for blk in 0..nb {
+                let b = &bytes[blk * 292..(blk + 1) * 292];
+                let d = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                let dst_blk = &mut out[blk * 256..(blk + 1) * 256];
+                for i in 0..256 {
+                    dst_blk[i] = d * ((b[4 + i] as i8) as f32);
+                }
+            }
+        }
+        GgmlDType::IQ4XS => {
+            let nb = out.len() / 256;
+            for blk in 0..nb {
+                let b = &bytes[blk * 136..(blk + 1) * 136];
+                let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+                let scales_h = u16::from_le_bytes([b[2], b[3]]);
+                let scales_l = &b[4..8];
+                let qs = &b[8..136];
+                let dst_blk = &mut out[blk * 256..(blk + 1) * 256];
+                for ib in 0..8 {
+                    let ls = (((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) as i32)
+                        | ((((scales_h >> (2 * ib)) & 3) as i32) << 4);
+                    let dl = d * ((ls - 32) as f32);
+                    let q = &qs[ib * 16..(ib + 1) * 16];
+                    for j in 0..16 {
+                        dst_blk[ib * 32 + j] = dl * (KVALUES_IQ4NL[(q[j] & 0x0F) as usize] as f32);
+                        dst_blk[ib * 32 + j + 16] =
+                            dl * (KVALUES_IQ4NL[(q[j] >> 4) as usize] as f32);
+                    }
+                }
+            }
+        }
         GgmlDType::Q8_0 => {
             let nb = out.len() / 32;
             for blk in 0..nb {
@@ -1453,6 +2366,17 @@ fn dequantize_slice(bytes: &[u8], dtype: GgmlDType, out: &mut [f32]) -> Result<(
                 let dst_blk = &mut out[blk * 32..(blk + 1) * 32];
                 for i in 0..32 {
                     dst_blk[i] = d * ((b[2 + i] as i8) as f32);
+                }
+            }
+        }
+        GgmlDType::Q8_1 => {
+            let nb = out.len() / 32;
+            for blk in 0..nb {
+                let b = &bytes[blk * 36..(blk + 1) * 36];
+                let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+                let dst_blk = &mut out[blk * 32..(blk + 1) * 32];
+                for i in 0..32 {
+                    dst_blk[i] = d * ((b[4 + i] as i8) as f32);
                 }
             }
         }
@@ -1468,18 +2392,102 @@ fn dequantize_slice(bytes: &[u8], dtype: GgmlDType, out: &mut [f32]) -> Result<(
                 }
             }
         }
-        other => bail!("Dekvantisering ikke implementert for {:?}", other),
+        GgmlDType::Q4_1 => {
+            let nb = out.len() / 32;
+            for blk in 0..nb {
+                let b = &bytes[blk * 20..(blk + 1) * 20];
+                let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+                let m = f16_to_f32(u16::from_le_bytes([b[2], b[3]]));
+                let dst_blk = &mut out[blk * 32..(blk + 1) * 32];
+                for i in 0..16 {
+                    dst_blk[i] = d * ((b[4 + i] & 0x0F) as f32) + m;
+                    dst_blk[i + 16] = d * ((b[4 + i] >> 4) as f32) + m;
+                }
+            }
+        }
+        GgmlDType::Q5_0 => {
+            let nb = out.len() / 32;
+            for blk in 0..nb {
+                let b = &bytes[blk * 22..(blk + 1) * 22];
+                let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+                let qh = u32::from_le_bytes([b[2], b[3], b[4], b[5]]);
+                let qs = &b[6..22];
+                let dst_blk = &mut out[blk * 32..(blk + 1) * 32];
+                for j in 0..16 {
+                    let xh0 = ((qh >> j) << 4) & 0x10;
+                    let xh1 = (qh >> (j + 12)) & 0x10;
+                    let x0 = (((qs[j] & 0x0F) as u32 | xh0) as i32) - 16;
+                    let x1 = (((qs[j] >> 4) as u32 | xh1) as i32) - 16;
+                    dst_blk[j] = d * (x0 as f32);
+                    dst_blk[j + 16] = d * (x1 as f32);
+                }
+            }
+        }
+        GgmlDType::Q5_1 => {
+            let nb = out.len() / 32;
+            for blk in 0..nb {
+                let b = &bytes[blk * 24..(blk + 1) * 24];
+                let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+                let m = f16_to_f32(u16::from_le_bytes([b[2], b[3]]));
+                let qh = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+                let qs = &b[8..24];
+                let dst_blk = &mut out[blk * 32..(blk + 1) * 32];
+                for j in 0..16 {
+                    let xh0 = ((qh >> j) << 4) & 0x10;
+                    let xh1 = (qh >> (j + 12)) & 0x10;
+                    let x0 = (qs[j] & 0x0F) as u32 | xh0;
+                    let x1 = (qs[j] >> 4) as u32 | xh1;
+                    dst_blk[j] = d * (x0 as f32) + m;
+                    dst_blk[j + 16] = d * (x1 as f32) + m;
+                }
+            }
+        }
+        GgmlDType::IQ4NL => {
+            let nb = out.len() / 32;
+            for blk in 0..nb {
+                let b = &bytes[blk * 18..(blk + 1) * 18];
+                let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+                let qs = &b[2..18];
+                let dst_blk = &mut out[blk * 32..(blk + 1) * 32];
+                for j in 0..16 {
+                    dst_blk[j] = d * (KVALUES_IQ4NL[(qs[j] & 0x0F) as usize] as f32);
+                    dst_blk[j + 16] = d * (KVALUES_IQ4NL[(qs[j] >> 4) as usize] as f32);
+                }
+            }
+        }
+        GgmlDType::MXFP4 => {
+            let nb = out.len() / 32;
+            for blk in 0..nb {
+                let b = &bytes[blk * 17..(blk + 1) * 17];
+                let d = e8m0_to_fp32_half(b[0]);
+                let qs = &b[1..17];
+                let dst_blk = &mut out[blk * 32..(blk + 1) * 32];
+                for j in 0..16 {
+                    dst_blk[j] = d * (KVALUES_MXFP4[(qs[j] & 0x0F) as usize] as f32);
+                    dst_blk[j + 16] = d * (KVALUES_MXFP4[(qs[j] >> 4) as usize] as f32);
+                }
+            }
+        }
     }
     Ok(())
 }
 
 // ============================================================================
-// 4. EGNE MATTE- OG NEVRALE OPERASJONER (RMSNorm, L2Norm, SiLU, SSM AVX2)
+// 4. EGNE MATTE- OG NEVRALE OPERASJONER (RMSNorm, GeLU, SiLU, RoPE, SSM AVX2)
 // ============================================================================
 
 #[inline(always)]
 fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
+}
+
+/// Eksakt GGML / PyTorch `gelu_pytorch_tanh` brukt i Google Gemma 2, Gemma 3 og Gemma 4.
+#[inline(always)]
+pub(crate) fn gelu_tanh(x: f32) -> f32 {
+    const SQRT_2_OVER_PI: f32 = 0.797_884_56;
+    const GELU_COEF_A: f32 = 0.044_715;
+    let inner = SQRT_2_OVER_PI * x * (1.0 + GELU_COEF_A * x * x);
+    0.5 * x * (1.0 + inner.tanh())
 }
 
 #[inline(always)]
@@ -1498,20 +2506,43 @@ fn softplus(x: f32) -> f32 {
     }
 }
 
-fn rms_norm_rows(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn rms_norm_scale_row_avx2(src: &[f32], weight: &[f32], dst: &mut [f32], inv_rms: f32) {
+    use std::arch::x86_64::*;
+    let n = src.len();
+    let v_inv = _mm256_set1_ps(inv_rms);
+    let mut i = 0;
+    let sp = src.as_ptr();
+    let wp = weight.as_ptr();
+    let dp = dst.as_mut_ptr();
+    while i + 8 <= n {
+        let vx = _mm256_loadu_ps(sp.add(i));
+        let vw = _mm256_loadu_ps(wp.add(i));
+        let vr = _mm256_mul_ps(_mm256_mul_ps(vx, v_inv), vw);
+        _mm256_storeu_ps(dp.add(i), vr);
+        i += 8;
+    }
+    while i < n {
+        *dp.add(i) = (*sp.add(i)) * inv_rms * (*wp.add(i));
+        i += 1;
+    }
+}
+
+pub(crate) fn rms_norm_rows(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
     let dim = weight.len();
     let mut out = vec![0.0f32; x.len()];
     for (row_in, row_out) in x.chunks_exact(dim).zip(out.chunks_exact_mut(dim)) {
         let ss = unsafe { vec_dot_f32_avx2(row_in, row_in) };
         let inv = 1.0f32 / ((ss / (dim as f32)) + eps).sqrt();
-        for i in 0..dim {
-            row_out[i] = row_in[i] * inv * weight[i];
+        unsafe {
+            rms_norm_scale_row_avx2(row_in, weight, row_out, inv);
         }
     }
     out
 }
 
-fn rms_norm_inplace(buf: &mut [f32], weight: &[f32], eps: f32) {
+pub(crate) fn rms_norm_inplace(buf: &mut [f32], weight: &[f32], eps: f32) {
     let dim = weight.len();
     for chunk in buf.chunks_exact_mut(dim) {
         let ss = unsafe { vec_dot_f32_avx2(chunk, chunk) };
@@ -1520,6 +2551,23 @@ fn rms_norm_inplace(buf: &mut [f32], weight: &[f32], eps: f32) {
             chunk[i] = chunk[i] * inv * weight[i];
         }
     }
+}
+
+/// Uvektet RMSNorm (uten lært vekt-vektor) – kreves for Gemma 4 V-projeksjoner og MoE-router!
+pub(crate) fn rms_norm_unweighted_inplace(buf: &mut [f32], dim: usize, eps: f32) {
+    for chunk in buf.chunks_exact_mut(dim) {
+        let ss = unsafe { vec_dot_f32_avx2(chunk, chunk) };
+        let inv = 1.0f32 / ((ss / (dim as f32)) + eps).sqrt();
+        for v in chunk.iter_mut() {
+            *v *= inv;
+        }
+    }
+}
+
+pub(crate) fn rms_norm_unweighted_rows(x: &[f32], dim: usize, eps: f32) -> Vec<f32> {
+    let mut out = x.to_vec();
+    rms_norm_unweighted_inplace(&mut out, dim, eps);
+    out
 }
 
 fn l2_norm_inplace(buf: &mut [f32], head_dim: usize, eps: f32) {
@@ -1532,9 +2580,63 @@ fn l2_norm_inplace(buf: &mut [f32], head_dim: usize, eps: f32) {
     }
 }
 
+/// NEOX (split-half) RoPE med støtte for vilkårlig posisjon (> 8192) og Gemma 4 proportional RoPE (`rope_freqs`).
+#[inline]
+pub(crate) fn apply_rope_neox_single_row(
+    row: &mut [f32],
+    pos: usize,
+    rope_dim: usize,
+    freq_base: f32,
+    freq_factors: Option<&[f32]>,
+) {
+    let half = (rope_dim / 2).min(row.len() / 2);
+    let pos_f = pos as f32;
+    let inv_rope_dim = 1.0f32 / (rope_dim as f32);
+    for j in 0..half {
+        let ff = freq_factors.and_then(|f| f.get(j).copied()).unwrap_or(1.0);
+        // Proportional RoPE i Gemma 4 setter ukomprimerte/uroterte dimensjoner til ff = 1e30 -> angle ≈ 0
+        if ff > 1e15 || ff.is_infinite() {
+            continue;
+        }
+        let freq = 1.0f32 / (freq_base.powf((2 * j) as f32 * inv_rope_dim) * if ff != 0.0 { ff } else { 1.0 });
+        let angle = pos_f * freq;
+        let (sin_a, cos_a) = angle.sin_cos();
+        let x0 = row[j];
+        let x1 = row[half + j];
+        row[j] = x0 * cos_a - x1 * sin_a;
+        row[half + j] = x1 * cos_a + x0 * sin_a;
+    }
+}
+
+/// Standard GGML interleaved (NORM) RoPE brukt av Llama 2 / Llama 3 / Mistral / DeepSeek.
+#[inline]
+pub(crate) fn apply_rope_norm_single_row(
+    row: &mut [f32],
+    pos: usize,
+    rope_dim: usize,
+    freq_base: f32,
+    freq_factors: Option<&[f32]>,
+) {
+    let half = (rope_dim / 2).min(row.len() / 2);
+    let pos_f = pos as f32;
+    let inv_rope_dim = 1.0f32 / (rope_dim as f32);
+    for j in 0..half {
+        let ff = freq_factors.and_then(|f| f.get(j).copied()).unwrap_or(1.0);
+        if ff > 1e15 || ff.is_infinite() {
+            continue;
+        }
+        let freq = 1.0f32 / (freq_base.powf((2 * j) as f32 * inv_rope_dim) * if ff != 0.0 { ff } else { 1.0 });
+        let angle = pos_f * freq;
+        let (sin_a, cos_a) = angle.sin_cos();
+        let i0 = j * 2;
+        let x0 = row[i0];
+        let x1 = row[i0 + 1];
+        row[i0] = x0 * cos_a - x1 * sin_a;
+        row[i0 + 1] = x1 * cos_a + x0 * sin_a;
+    }
+}
+
 /// Fused AVX2 + FMA Gated DeltaNet SSM oppdatering for ett V-hode (`[d_v, d_k] = [128, 128]`).
-/// Gjør både `sk = S * k`, `d = (v - g * sk) * beta`, `S = g * S + d * k^T` og `o = S * q`
-/// i én enkelt register-pass per rad av `S`!
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn ssm_head_step_avx2(
@@ -1588,13 +2690,16 @@ unsafe fn ssm_head_step_avx2(
 }
 
 // ============================================================================
-// 5. EGEN TOP-P / TEMPERATUR SAMPLER (XORSHIFT64 PRNG)
+// 5. MODERNE SAMPLER (Top-K, Top-P, Min-P, Repetisjonsstraff, Temperatur)
 // ============================================================================
 
 pub struct SelfMadeSampler {
     rng_state: u64,
-    temperature: f32,
-    top_p: f32,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: usize,
+    pub min_p: f32,
+    pub repeat_penalty: f32,
 }
 
 impl SelfMadeSampler {
@@ -1603,6 +2708,9 @@ impl SelfMadeSampler {
             rng_state: if seed == 0 { 0x853c49e6748fea9b } else { seed },
             temperature,
             top_p,
+            top_k: 64,
+            min_p: 0.04,
+            repeat_penalty: 1.06,
         }
     }
 
@@ -1616,12 +2724,47 @@ impl SelfMadeSampler {
         ((x >> 40) as u32 as f32) / ((1u32 << 24) as f32)
     }
 
-    pub fn sample(&mut self, logits: &[f32]) -> u32 {
+    pub fn sample_with_history(&mut self, logits: &[f32], recent_tokens: &[u32]) -> u32 {
+        if logits.is_empty() {
+            return 0;
+        }
+
+        // Påfør repetisjonsstraff KUN på unike nylige tokens (siste 64) for O(64) overhead!
+        let apply_rep = self.repeat_penalty > 1.001 && !recent_tokens.is_empty();
+        let window_start = recent_tokens.len().saturating_sub(64);
+        let window = &recent_tokens[window_start..];
+
+        let adjusted: Option<Vec<f32>> = if apply_rep {
+            let mut buf = logits.to_vec();
+            let pen = self.repeat_penalty;
+            // Bruk liten dedup-liste for de siste 64 tokens
+            let mut seen = [u32::MAX; 64];
+            let mut seen_len = 0usize;
+            for &tok in window {
+                let idx = tok as usize;
+                if idx < buf.len() && !seen[..seen_len].contains(&tok) {
+                    if seen_len < 64 {
+                        seen[seen_len] = tok;
+                        seen_len += 1;
+                    }
+                    if buf[idx] > 0.0 {
+                        buf[idx] /= pen;
+                    } else {
+                        buf[idx] *= pen;
+                    }
+                }
+            }
+            Some(buf)
+        } else {
+            None
+        };
+        let effective_logits: &[f32] = adjusted.as_deref().unwrap_or(logits);
+
         if self.temperature <= 1e-5 {
             let mut best_id = 0usize;
             let mut best_val = f32::NEG_INFINITY;
-            for (i, &v) in logits.iter().enumerate() {
-                if v > best_val {
+            for (i, &v) in effective_logits.iter().enumerate() {
+                if v.is_finite() && v > best_val {
                     best_val = v;
                     best_id = i;
                 }
@@ -1631,53 +2774,84 @@ impl SelfMadeSampler {
 
         let inv_temp = 1.0f32 / self.temperature;
         let mut max_logit = f32::NEG_INFINITY;
-        for &v in logits {
-            if v > max_logit {
+        for &v in effective_logits {
+            if v.is_finite() && v > max_logit {
                 max_logit = v;
             }
         }
-
-        // For store ordlister (f.eks. 248 000 tokens i Qwen3.5): filtrer ut kandidater
-        // som er > 14.0 under max_logit (sannsynlighet < 1e-6) før sortering for lynrask Top-P!
-        let cutoff = max_logit - (14.0f32 * self.temperature);
-        let mut candidates: Vec<(u32, f32)> = Vec::with_capacity(256);
-        let mut sum_prob = 0.0f32;
-
-        for (i, &v) in logits.iter().enumerate() {
-            if v >= cutoff {
-                let p = ((v - max_logit) * inv_temp).exp();
-                candidates.push((i as u32, p));
-                sum_prob += p;
-            }
-        }
-
-        if candidates.is_empty() || sum_prob <= 0.0 {
+        if !max_logit.is_finite() {
             return 0;
         }
 
-        candidates.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        // For 262k ordliste (Gemma 4 / Qwen 3.5): filtrer ut kandidater som har p < 1e-6 før sortering
+        let cutoff = max_logit - (14.0f32 * self.temperature);
+        let mut candidates: Vec<(u32, f32)> = Vec::with_capacity(256);
+        for (i, &v) in effective_logits.iter().enumerate() {
+            if v.is_finite() && v >= cutoff {
+                candidates.push((i as u32, v));
+            }
+        }
+        if candidates.is_empty() {
+            return 0;
+        }
 
-        let target_mass = sum_prob * (self.top_p as f32);
+        // O(N) Top-K beskjæring via select_nth_unstable_by!
+        if self.top_k > 0 && candidates.len() > self.top_k {
+            let k = self.top_k;
+            candidates.select_nth_unstable_by(k, |a, b| {
+                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            candidates.truncate(k);
+        }
+
+        candidates.sort_unstable_by(|a, b| {
+            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        // Konverter logits til sannsynligheter + Min-P filter
+        let mut sum_prob = 0.0f32;
+        let mut probs: Vec<(u32, f32)> = Vec::with_capacity(candidates.len());
+        let top_prob = ((candidates[0].1 - max_logit) * inv_temp).exp();
+        let min_p_thresh = if self.min_p > 0.0 {
+            top_prob * self.min_p
+        } else {
+            0.0
+        };
+
+        for &(id, logit) in &candidates {
+            let p = ((logit - max_logit) * inv_temp).exp();
+            if !probs.is_empty() && p < min_p_thresh {
+                break;
+            }
+            probs.push((id, p));
+            sum_prob += p;
+        }
+
+        if probs.is_empty() || sum_prob <= 0.0 {
+            return candidates[0].0;
+        }
+
+        let target_mass = sum_prob * self.top_p.clamp(0.05, 1.0);
         let mut cum_prob = 0.0f32;
-        let mut keep_count = candidates.len();
-        for (idx, &(_, p)) in candidates.iter().enumerate() {
+        let mut keep_count = probs.len();
+        for (idx, &(_, p)) in probs.iter().enumerate() {
             cum_prob += p;
             if cum_prob >= target_mass {
                 keep_count = idx + 1;
                 break;
             }
         }
-        candidates.truncate(keep_count);
+        probs.truncate(keep_count);
 
         let r = self.next_f32() * cum_prob.min(sum_prob);
         let mut acc = 0.0f32;
-        for &(id, p) in &candidates {
+        for &(id, p) in &probs {
             acc += p;
             if r <= acc {
                 return id;
             }
         }
-        candidates[0].0
+        probs[0].0
     }
 }
 
@@ -1740,10 +2914,17 @@ impl Qwen35Block {
         let ffn = self.ffn_gate.byte_len + self.ffn_up.byte_len + self.ffn_down.byte_len;
         let mixer = match &self.mixer {
             Qwen35Mixer::FullAttention(attn) => {
-                attn.attn_q.byte_len + attn.attn_k.byte_len + attn.attn_v.byte_len + attn.attn_output.byte_len
+                attn.attn_q.byte_len
+                    + attn.attn_k.byte_len
+                    + attn.attn_v.byte_len
+                    + attn.attn_output.byte_len
             }
             Qwen35Mixer::GatedDeltaNet(ssm) => {
-                ssm.attn_qkv.byte_len + ssm.attn_gate.byte_len + ssm.ssm_alpha.byte_len + ssm.ssm_beta.byte_len + ssm.ssm_out.byte_len
+                ssm.attn_qkv.byte_len
+                    + ssm.attn_gate.byte_len
+                    + ssm.ssm_alpha.byte_len
+                    + ssm.ssm_beta.byte_len
+                    + ssm.ssm_out.byte_len
             }
         };
         ffn + mixer
@@ -1765,7 +2946,13 @@ impl Qwen35Block {
                 }
             }
             Qwen35Mixer::GatedDeltaNet(ssm) => {
-                for w in [&ssm.attn_qkv, &ssm.attn_gate, &ssm.ssm_alpha, &ssm.ssm_beta, &ssm.ssm_out] {
+                for w in [
+                    &ssm.attn_qkv,
+                    &ssm.attn_gate,
+                    &ssm.ssm_alpha,
+                    &ssm.ssm_beta,
+                    &ssm.ssm_out,
+                ] {
                     if let Some(ref b) = w.gpu_buf {
                         sum += b.byte_len;
                     }
@@ -1798,8 +2985,13 @@ impl Qwen35Block {
                 let b_v = cuda.try_upload_weight(attn.attn_v.bytes(), attn.attn_v.dtype);
                 let b_out = cuda.try_upload_weight(attn.attn_output.bytes(), attn.attn_output.dtype);
 
-                if b_q.is_some() && b_k.is_some() && b_v.is_some() && b_out.is_some()
-                    && b_gate.is_some() && b_up.is_some() && b_down.is_some()
+                if b_q.is_some()
+                    && b_k.is_some()
+                    && b_v.is_some()
+                    && b_out.is_some()
+                    && b_gate.is_some()
+                    && b_up.is_some()
+                    && b_down.is_some()
                 {
                     attn.attn_q.gpu_buf = b_q;
                     attn.attn_k.gpu_buf = b_k;
@@ -1821,8 +3013,14 @@ impl Qwen35Block {
                 let b_beta = cuda.try_upload_weight(ssm.ssm_beta.bytes(), ssm.ssm_beta.dtype);
                 let b_out = cuda.try_upload_weight(ssm.ssm_out.bytes(), ssm.ssm_out.dtype);
 
-                if b_qkv.is_some() && b_g.is_some() && b_alpha.is_some() && b_beta.is_some() && b_out.is_some()
-                    && b_gate.is_some() && b_up.is_some() && b_down.is_some()
+                if b_qkv.is_some()
+                    && b_g.is_some()
+                    && b_alpha.is_some()
+                    && b_beta.is_some()
+                    && b_out.is_some()
+                    && b_gate.is_some()
+                    && b_up.is_some()
+                    && b_down.is_some()
                 {
                     ssm.attn_qkv.gpu_buf = b_qkv;
                     ssm.attn_gate.gpu_buf = b_g;
@@ -1873,14 +3071,13 @@ pub struct Qwen35NativeEngine {
     n_kv_heads: usize,
     head_dim: usize,
     rope_dim: usize,
+    rope_theta: f32,
     rms_eps: f32,
     ssm_conv_kernel: usize,
     ssm_inner_size: usize,
     ssm_state_size: usize,
     ssm_time_step_rank: usize,
     ssm_n_group: usize,
-    rope_cos: Vec<f32>,
-    rope_sin: Vec<f32>,
 }
 
 impl Qwen35NativeEngine {
@@ -1907,19 +3104,6 @@ impl Qwen35NativeEngine {
         let ssm_state_size = gguf.get_usize("qwen35.ssm.state_size").unwrap_or(128);
         let ssm_time_step_rank = gguf.get_usize("qwen35.ssm.time_step_rank").unwrap_or(32);
         let ssm_n_group = gguf.get_usize("qwen35.ssm.group_count").unwrap_or(16);
-
-        let max_seq_len = 8192usize;
-        let half_rope = rope_dim / 2;
-        let mut rope_cos = vec![0.0f32; max_seq_len * half_rope];
-        let mut rope_sin = vec![0.0f32; max_seq_len * half_rope];
-        for pos in 0..max_seq_len {
-            for j in 0..half_rope {
-                let freq = 1.0f32 / rope_theta.powf((2 * j) as f32 / (rope_dim as f32));
-                let angle = (pos as f32) * freq;
-                rope_cos[pos * half_rope + j] = angle.cos();
-                rope_sin[pos * half_rope + j] = angle.sin();
-            }
-        }
 
         let tok_embeddings = gguf.tensor_no_gpu("token_embd.weight")?;
         let output_norm = gguf.tensor_f32_1d("output_norm.weight")?;
@@ -2007,27 +3191,27 @@ impl Qwen35NativeEngine {
             n_kv_heads,
             head_dim,
             rope_dim,
+            rope_theta,
             rms_eps,
             ssm_conv_kernel,
             ssm_inner_size,
             ssm_state_size,
             ssm_time_step_rank,
             ssm_n_group,
-            rope_cos,
-            rope_sin,
         };
 
         if let Some(cuda) = crate::gpu::CudaEngine::global() {
             println!("Starter dynamisk lag-allokering på GPU ({}) ...", cuda.device_name);
             for (i, blk) in engine.blocks.iter_mut().enumerate() {
                 if !blk.try_promote_to_gpu() {
-                    println!("GPU VRAM nådde trygg sub-maksgrense ved lag {}. Resterende lag kjøres på CPU.", i);
+                    println!(
+                        "GPU VRAM nådde trygg grense ved lag {}. Resterende lag kjøres på CPU.",
+                        i
+                    );
                     break;
                 }
             }
-            if engine.blocks.iter().all(|b| b.is_on_gpu()) {
-                let _ = engine.output.try_promote_to_gpu();
-            }
+            let _ = engine.output.try_promote_to_gpu();
         }
         let status = engine.get_hybrid_status();
         println!("Allokeringsstatus: {}", status.summary());
@@ -2052,10 +3236,11 @@ impl Qwen35NativeEngine {
         }
     }
 
-    pub fn dynamically_adjust_placement(&mut self, snap: &crate::hardware::ResourceSnapshot) -> Option<String> {
-        let Some(cuda) = crate::gpu::CudaEngine::global() else {
-            return None;
-        };
+    pub fn dynamically_adjust_placement(
+        &mut self,
+        snap: &crate::hardware::ResourceSnapshot,
+    ) -> Option<String> {
+        let cuda = crate::gpu::CudaEngine::global()?;
 
         if snap.level == crate::hardware::ResourceLevel::CriticalPause
             || snap.level == crate::hardware::ResourceLevel::LowResources
@@ -2065,7 +3250,10 @@ impl Qwen35NativeEngine {
                 if self.blocks[i].is_on_gpu() {
                     self.blocks[i].evict_from_gpu();
                     let st = self.get_hybrid_status();
-                    let msg = format!("⚡ Dynamisk avlasting: flyttet lag {} til CPU (VRAM-trykk). Nå: {}/{} på GPU", i, st.gpu_layers, st.total_layers);
+                    let msg = format!(
+                        "⚡ Dynamisk avlasting: flyttet lag {} til CPU (VRAM-trykk). Nå: {}/{} på GPU",
+                        i, st.gpu_layers, st.total_layers
+                    );
                     println!("{}", msg);
                     return Some(msg);
                 }
@@ -2080,21 +3268,25 @@ impl Qwen35NativeEngine {
             for i in 0..self.blocks.len() {
                 if !self.blocks[i].is_on_gpu() {
                     let needed = self.blocks[i].total_weight_bytes();
-                    if cuda.can_safely_alloc(needed) {
-                        if self.blocks[i].try_promote_to_gpu() {
-                            let st = self.get_hybrid_status();
-                            let msg = format!("⚡ Dynamisk akselerasjon: forfremmet lag {} til GPU VRAM. Nå: {}/{} på GPU", i, st.gpu_layers, st.total_layers);
-                            println!("{}", msg);
-                            return Some(msg);
-                        }
+                    if cuda.can_safely_alloc(needed) && self.blocks[i].try_promote_to_gpu() {
+                        let st = self.get_hybrid_status();
+                        let msg = format!(
+                            "⚡ Dynamisk akselerasjon: forfremmet lag {} til GPU VRAM. Nå: {}/{} på GPU",
+                            i, st.gpu_layers, st.total_layers
+                        );
+                        println!("{}", msg);
+                        return Some(msg);
                     }
                     break;
                 }
             }
-            if !self.output.gpu_buf.is_some() && cuda.can_safely_alloc(self.output.byte_len) {
-                if self.output.try_promote_to_gpu() {
-                    return Some("⚡ Dynamisk akselerasjon: forfremmet output-lag til GPU VRAM".to_string());
-                }
+            if self.output.gpu_buf.is_none()
+                && cuda.can_safely_alloc(self.output.byte_len)
+                && self.output.try_promote_to_gpu()
+            {
+                return Some(
+                    "⚡ Dynamisk akselerasjon: forfremmet output-lag til GPU VRAM".to_string(),
+                );
             }
         }
         None
@@ -2119,6 +3311,7 @@ impl Qwen35NativeEngine {
         &mut self,
         tokens: &[u32],
         start_pos: usize,
+        compute_logits: bool,
         cancel_flag: Option<&AtomicBool>,
     ) -> Result<Vec<f32>> {
         let seq_len = tokens.len();
@@ -2134,11 +3327,11 @@ impl Qwen35NativeEngine {
             )?;
         }
 
-        let half_rope = self.rope_dim / 2;
         let n_heads = self.n_heads;
         let n_kv_heads = self.n_kv_heads;
         let head_dim = self.head_dim;
         let rope_dim = self.rope_dim;
+        let rope_theta = self.rope_theta;
         let rms_eps = self.rms_eps;
         let n_embd = self.n_embd;
 
@@ -2185,27 +3378,26 @@ impl Qwen35NativeEngine {
                     rms_norm_inplace(&mut k_raw, &attn.attn_k_norm, rms_eps);
 
                     for s in 0..seq_len {
-                        let pos = (start_pos + s).min(8191);
-                        let cos_row = &self.rope_cos[pos * half_rope..(pos + 1) * half_rope];
-                        let sin_row = &self.rope_sin[pos * half_rope..(pos + 1) * half_rope];
-
+                        let pos = start_pos + s;
                         for h in 0..n_heads {
                             let base = (s * n_heads + h) * head_dim;
-                            for j in 0..half_rope {
-                                let x0 = q_only[base + j];
-                                let x1 = q_only[base + half_rope + j];
-                                q_only[base + j] = x0 * cos_row[j] - x1 * sin_row[j];
-                                q_only[base + half_rope + j] = x1 * cos_row[j] + x0 * sin_row[j];
-                            }
+                            apply_rope_neox_single_row(
+                                &mut q_only[base..base + head_dim],
+                                pos,
+                                rope_dim,
+                                rope_theta,
+                                None,
+                            );
                         }
                         for kh in 0..n_kv_heads {
                             let base = (s * n_kv_heads + kh) * head_dim;
-                            for j in 0..half_rope {
-                                let x0 = k_raw[base + j];
-                                let x1 = k_raw[base + half_rope + j];
-                                k_raw[base + j] = x0 * cos_row[j] - x1 * sin_row[j];
-                                k_raw[base + half_rope + j] = x1 * cos_row[j] + x0 * sin_row[j];
-                            }
+                            apply_rope_neox_single_row(
+                                &mut k_raw[base..base + head_dim],
+                                pos,
+                                rope_dim,
+                                rope_theta,
+                                None,
+                            );
                         }
                     }
 
@@ -2221,8 +3413,7 @@ impl Qwen35NativeEngine {
                     let mut attn_out = vec![0.0f32; seq_len * n_heads * head_dim];
 
                     for s in 0..seq_len {
-                        let max_t = start_pos + s + 1;
-                        let valid_t = max_t.min(total_seq);
+                        let valid_t = (start_pos + s + 1).min(total_seq);
                         let q_s = &q_only[s * n_heads * head_dim..(s + 1) * n_heads * head_dim];
                         let gate_s =
                             &gate_only[s * n_heads * head_dim..(s + 1) * n_heads * head_dim];
@@ -2274,7 +3465,6 @@ impl Qwen35NativeEngine {
                             });
                     }
 
-                    let _ = rope_dim;
                     attn.attn_output
                         .matmul_batched(&attn_out, seq_len, n_heads * head_dim)?
                 }
@@ -2340,7 +3530,6 @@ impl Qwen35NativeEngine {
                         let k_ref = &*k_slice;
                         let v_ref = &*v_slice;
 
-                        // Parallelliser de 32 uavhengige V-hodene over CPU-kjernene + AVX2/FMA
                         ssm.ssm_state
                             .par_chunks_mut(d_k * d_v)
                             .zip(y_s.par_chunks_mut(d_v))
@@ -2353,7 +3542,8 @@ impl Qwen35NativeEngine {
                                 let z_head = &z_s[vh * d_v..(vh + 1) * d_v];
 
                                 let beta = sigmoid(beta_s[vh]);
-                                let g = softplus(alpha_s[vh] + ssm_dt_bias_ref[vh]) * ssm_a_ref[vh];
+                                let g =
+                                    softplus(alpha_s[vh] + ssm_dt_bias_ref[vh]) * ssm_a_ref[vh];
                                 let g_exp = g.exp();
 
                                 unsafe {
@@ -2378,8 +3568,8 @@ impl Qwen35NativeEngine {
                 }
             };
 
-            for i in 0..x.len() {
-                x[i] += mixer_out[i];
+            unsafe {
+                vec_add_f32_avx2(&mut x, &mixer_out);
             }
 
             let ffn_in = rms_norm_rows(&x, &blk.post_attention_norm, rms_eps);
@@ -2391,9 +3581,13 @@ impl Qwen35NativeEngine {
                 seq_len,
                 n_embd,
             )?;
-            for i in 0..x.len() {
-                x[i] += down[i];
+            unsafe {
+                vec_add_f32_avx2(&mut x, &down);
             }
+        }
+
+        if !compute_logits {
+            return Ok(Vec::new());
         }
 
         let last_hidden = &x[(seq_len - 1) * n_embd..seq_len * n_embd];
@@ -2404,45 +3598,81 @@ impl Qwen35NativeEngine {
 }
 
 // ============================================================================
-// 7. EGEN STANDARD TRANSFORMER-MOTOR (Llama / Qwen2 / Mistral / Gemma / Phi3)
+// 7. OPPGRADERT MODERNE STANDARD TRANSFORMER-MOTOR
+//    (Gemma 2 / Gemma 3 / Qwen 3 / Qwen 2.5 / Llama 3 / Mistral / Phi-3/4 / DeepSeek)
 // ============================================================================
 
 struct StandardBlock {
+    is_swa: bool,
     attn_norm: Vec<f32>,
-    attn_q: MmapWeight,
-    attn_k: MmapWeight,
-    attn_v: MmapWeight,
+    attn_qkv: Option<MmapWeight>,
+    attn_q: Option<MmapWeight>,
+    attn_k: Option<MmapWeight>,
+    attn_v: Option<MmapWeight>,
     attn_q_bias: Option<Vec<f32>>,
     attn_k_bias: Option<Vec<f32>>,
     attn_v_bias: Option<Vec<f32>>,
+    attn_q_norm: Option<Vec<f32>>,
+    attn_k_norm: Option<Vec<f32>>,
     attn_output: MmapWeight,
+    attn_post_norm: Option<Vec<f32>>,
     ffn_norm: Vec<f32>,
     ffn_gate: MmapWeight,
     ffn_up: MmapWeight,
     ffn_down: MmapWeight,
+    ffn_post_norm: Option<Vec<f32>>,
     k_cache: Vec<f32>,
     v_cache: Vec<f32>,
 }
 
 impl StandardBlock {
     pub fn is_on_gpu(&self) -> bool {
-        self.attn_q.gpu_buf.is_some() && self.ffn_gate.gpu_buf.is_some()
+        let attn_ok = self
+            .attn_q
+            .as_ref()
+            .map(|w| w.gpu_buf.is_some())
+            .or_else(|| self.attn_qkv.as_ref().map(|w| w.gpu_buf.is_some()))
+            .unwrap_or(false);
+        attn_ok && self.ffn_gate.gpu_buf.is_some()
     }
 
     pub fn total_weight_bytes(&self) -> usize {
-        self.attn_q.byte_len + self.attn_k.byte_len + self.attn_v.byte_len +
-        self.attn_output.byte_len + self.ffn_gate.byte_len + self.ffn_up.byte_len +
-        self.ffn_down.byte_len
+        let mut s = self.attn_output.byte_len
+            + self.ffn_gate.byte_len
+            + self.ffn_up.byte_len
+            + self.ffn_down.byte_len;
+        if let Some(ref w) = self.attn_qkv {
+            s += w.byte_len;
+        }
+        if let Some(ref w) = self.attn_q {
+            s += w.byte_len;
+        }
+        if let Some(ref w) = self.attn_k {
+            s += w.byte_len;
+        }
+        if let Some(ref w) = self.attn_v {
+            s += w.byte_len;
+        }
+        s
     }
 
     pub fn gpu_bytes(&self) -> usize {
         let mut s = 0;
         for w in [
-            &self.attn_q, &self.attn_k, &self.attn_v, &self.attn_output,
-            &self.ffn_gate, &self.ffn_up, &self.ffn_down
+            &self.attn_output,
+            &self.ffn_gate,
+            &self.ffn_up,
+            &self.ffn_down,
         ] {
             if let Some(ref b) = w.gpu_buf {
                 s += b.byte_len;
+            }
+        }
+        for w_opt in [&self.attn_qkv, &self.attn_q, &self.attn_k, &self.attn_v] {
+            if let Some(ref w) = w_opt {
+                if let Some(ref b) = w.gpu_buf {
+                    s += b.byte_len;
+                }
             }
         }
         s
@@ -2459,39 +3689,43 @@ impl StandardBlock {
         if !cuda.can_safely_alloc(needed) {
             return false;
         }
-        let b_q = cuda.try_upload_weight(self.attn_q.bytes(), self.attn_q.dtype);
-        let b_k = cuda.try_upload_weight(self.attn_k.bytes(), self.attn_k.dtype);
-        let b_v = cuda.try_upload_weight(self.attn_v.bytes(), self.attn_v.dtype);
-        let b_out = cuda.try_upload_weight(self.attn_output.bytes(), self.attn_output.dtype);
-        let b_gate = cuda.try_upload_weight(self.ffn_gate.bytes(), self.ffn_gate.dtype);
-        let b_up = cuda.try_upload_weight(self.ffn_up.bytes(), self.ffn_up.dtype);
-        let b_down = cuda.try_upload_weight(self.ffn_down.bytes(), self.ffn_down.dtype);
-
-        if b_q.is_some() && b_k.is_some() && b_v.is_some() && b_out.is_some()
-            && b_gate.is_some() && b_up.is_some() && b_down.is_some()
-        {
-            self.attn_q.gpu_buf = b_q;
-            self.attn_k.gpu_buf = b_k;
-            self.attn_v.gpu_buf = b_v;
-            self.attn_output.gpu_buf = b_out;
-            self.ffn_gate.gpu_buf = b_gate;
-            self.ffn_up.gpu_buf = b_up;
-            self.ffn_down.gpu_buf = b_down;
-            true
-        } else {
-            self.evict_from_gpu();
-            false
+        let mut ok = self.attn_output.try_promote_to_gpu()
+            && self.ffn_gate.try_promote_to_gpu()
+            && self.ffn_up.try_promote_to_gpu()
+            && self.ffn_down.try_promote_to_gpu();
+        if ok {
+            if let Some(ref mut w) = self.attn_qkv {
+                ok = w.try_promote_to_gpu();
+            } else {
+                ok = self.attn_q.as_mut().map(|w| w.try_promote_to_gpu()).unwrap_or(false)
+                    && self.attn_k.as_mut().map(|w| w.try_promote_to_gpu()).unwrap_or(false)
+                    && self.attn_v.as_mut().map(|w| w.try_promote_to_gpu()).unwrap_or(false);
+            }
         }
+        if !ok {
+            self.evict_from_gpu();
+            return false;
+        }
+        true
     }
 
     pub fn evict_from_gpu(&mut self) {
-        self.attn_q.gpu_buf = None;
-        self.attn_k.gpu_buf = None;
-        self.attn_v.gpu_buf = None;
-        self.attn_output.gpu_buf = None;
-        self.ffn_gate.gpu_buf = None;
-        self.ffn_up.gpu_buf = None;
-        self.ffn_down.gpu_buf = None;
+        if let Some(ref mut w) = self.attn_qkv {
+            w.evict_from_gpu();
+        }
+        if let Some(ref mut w) = self.attn_q {
+            w.evict_from_gpu();
+        }
+        if let Some(ref mut w) = self.attn_k {
+            w.evict_from_gpu();
+        }
+        if let Some(ref mut w) = self.attn_v {
+            w.evict_from_gpu();
+        }
+        self.attn_output.evict_from_gpu();
+        self.ffn_gate.evict_from_gpu();
+        self.ffn_up.evict_from_gpu();
+        self.ffn_down.evict_from_gpu();
     }
 }
 
@@ -2504,9 +3738,17 @@ pub struct StandardNativeEngine {
     n_heads: usize,
     n_kv_heads: usize,
     head_dim: usize,
+    rope_dim: usize,
     rms_eps: f32,
-    rope_cos: Vec<f32>,
-    rope_sin: Vec<f32>,
+    rope_theta: f32,
+    rope_theta_swa: f32,
+    use_neox_rope: bool,
+    use_geglu: bool,
+    scale_embeddings: bool,
+    attn_scale: f32,
+    sliding_window: usize,
+    attn_logit_softcapping: f32,
+    final_logit_softcapping: f32,
 }
 
 impl StandardNativeEngine {
@@ -2525,6 +3767,9 @@ impl StandardNativeEngine {
         let head_dim = gguf
             .get_usize(&format!("{}.attention.key_length", prefix_arch))
             .unwrap_or(n_embd / n_heads);
+        let rope_dim = gguf
+            .get_usize(&format!("{}.rope.dimension_count", prefix_arch))
+            .unwrap_or(head_dim);
         let rms_eps = gguf
             .get_f32(&format!(
                 "{}.attention.layer_norm_rms_epsilon",
@@ -2534,19 +3779,66 @@ impl StandardNativeEngine {
         let rope_theta = gguf
             .get_f32(&format!("{}.rope.freq_base", prefix_arch))
             .unwrap_or(10_000.0);
+        let rope_theta_swa = gguf
+            .get_f32(&format!("{}.rope.freq_base_swa", prefix_arch))
+            .unwrap_or(if arch == "gemma3" { 10_000.0 } else { rope_theta });
 
-        let max_seq_len = 8192usize;
-        let half_dim = head_dim / 2;
-        let mut rope_cos = vec![0.0f32; max_seq_len * half_dim];
-        let mut rope_sin = vec![0.0f32; max_seq_len * half_dim];
-        for pos in 0..max_seq_len {
-            for j in 0..half_dim {
-                let freq = 1.0f32 / rope_theta.powf((2 * j) as f32 / (head_dim as f32));
-                let angle = (pos as f32) * freq;
-                rope_cos[pos * half_dim + j] = angle.cos();
-                rope_sin[pos * half_dim + j] = angle.sin();
-            }
-        }
+        let is_gemma = arch == "gemma" || arch == "gemma2" || arch == "gemma3";
+        let use_geglu = is_gemma;
+        let scale_embeddings = is_gemma;
+
+        // Eksakt RoPE-modus per arkitektur (matcher llama.cpp):
+        // Llama 2/3, Mistral, DeepSeek bruker NORM (interleaved pairs); Qwen2/3, Gemma 1/2/3, Phi3/4 bruker NEOX (split-half).
+        let use_neox_rope = matches!(
+            arch,
+            "qwen"
+                | "qwen2"
+                | "qwen2moe"
+                | "qwen3"
+                | "qwen3moe"
+                | "gemma"
+                | "gemma2"
+                | "gemma3"
+                | "gemma3n"
+                | "phi2"
+                | "phi3"
+                | "phimoe"
+                | "starcoder2"
+                | "stablelm"
+                | "olmo2"
+        );
+
+        let sliding_window = gguf
+            .get_usize(&format!("{}.attention.sliding_window", prefix_arch))
+            .unwrap_or(if arch == "gemma2" { 4096 } else { 0 });
+
+        let attn_logit_softcapping = gguf
+            .get_f32(&format!("{}.attn_logit_softcapping", prefix_arch))
+            .unwrap_or(0.0);
+        let final_logit_softcapping = gguf
+            .get_f32(&format!("{}.final_logit_softcapping", prefix_arch))
+            .unwrap_or(0.0);
+
+        // Gemma 2/3 27B bruker 1/sqrt(n_embd / n_heads) mens øvrige bruker 1/sqrt(head_dim)
+        let attn_scale = if (arch == "gemma2" && n_layers == 46) || (arch == "gemma3" && n_layers == 62) {
+            1.0f32 / ((n_embd / n_heads) as f32).sqrt()
+        } else {
+            1.0f32 / (head_dim as f32).sqrt()
+        };
+
+        let swa_pattern: Vec<bool> = if let Some(arr) =
+            gguf.get_bool_arr(&format!("{}.attention.sliding_window_pattern", prefix_arch))
+        {
+            arr
+        } else if arch == "gemma3" && sliding_window > 0 {
+            (0..n_layers).map(|i| (i + 1) % 6 != 0).collect()
+        } else if arch == "gemma2" && sliding_window > 0 {
+            (0..n_layers).map(|i| i % 2 == 0).collect()
+        } else if sliding_window > 0 {
+            vec![true; n_layers]
+        } else {
+            vec![false; n_layers]
+        };
 
         let tok_embeddings = gguf.tensor_no_gpu("token_embd.weight")?;
         let output_norm = gguf.tensor_f32_1d("output_norm.weight")?;
@@ -2558,31 +3850,54 @@ impl StandardNativeEngine {
         for i in 0..n_layers {
             let p = format!("blk.{}", i);
             let attn_norm = gguf.tensor_f32_1d(&format!("{}.attn_norm.weight", p))?;
-            let attn_q = gguf.tensor_no_gpu(&format!("{}.attn_q.weight", p))?;
-            let attn_k = gguf.tensor_no_gpu(&format!("{}.attn_k.weight", p))?;
-            let attn_v = gguf.tensor_no_gpu(&format!("{}.attn_v.weight", p))?;
+            let attn_qkv = gguf.tensor_no_gpu(&format!("{}.attn_qkv.weight", p)).ok();
+            let (attn_q, attn_k, attn_v) = if attn_qkv.is_some() {
+                (None, None, None)
+            } else {
+                (
+                    Some(gguf.tensor_no_gpu(&format!("{}.attn_q.weight", p))?),
+                    Some(gguf.tensor_no_gpu(&format!("{}.attn_k.weight", p))?),
+                    Some(gguf.tensor_no_gpu(&format!("{}.attn_v.weight", p))?),
+                )
+            };
             let attn_q_bias = gguf.tensor_f32_1d(&format!("{}.attn_q.bias", p)).ok();
             let attn_k_bias = gguf.tensor_f32_1d(&format!("{}.attn_k.bias", p)).ok();
             let attn_v_bias = gguf.tensor_f32_1d(&format!("{}.attn_v.bias", p)).ok();
+            // Støtte for Qwen 3 og Gemma 3 Q/K RMSNorm!
+            let attn_q_norm = gguf.tensor_f32_1d(&format!("{}.attn_q_norm.weight", p)).ok();
+            let attn_k_norm = gguf.tensor_f32_1d(&format!("{}.attn_k_norm.weight", p)).ok();
             let attn_output = gguf.tensor_no_gpu(&format!("{}.attn_output.weight", p))?;
+            // Støtte for Gemma 2 / Gemma 3 post-norms!
+            let attn_post_norm = gguf
+                .tensor_f32_1d(&format!("{}.post_attention_norm.weight", p))
+                .ok();
             let ffn_norm = gguf.tensor_f32_1d(&format!("{}.ffn_norm.weight", p))?;
             let ffn_gate = gguf.tensor_no_gpu(&format!("{}.ffn_gate.weight", p))?;
             let ffn_up = gguf.tensor_no_gpu(&format!("{}.ffn_up.weight", p))?;
             let ffn_down = gguf.tensor_no_gpu(&format!("{}.ffn_down.weight", p))?;
+            let ffn_post_norm = gguf
+                .tensor_f32_1d(&format!("{}.post_ffw_norm.weight", p))
+                .ok();
 
             blocks.push(StandardBlock {
+                is_swa: swa_pattern.get(i).copied().unwrap_or(false),
                 attn_norm,
+                attn_qkv,
                 attn_q,
                 attn_k,
                 attn_v,
                 attn_q_bias,
                 attn_k_bias,
                 attn_v_bias,
+                attn_q_norm,
+                attn_k_norm,
                 attn_output,
+                attn_post_norm,
                 ffn_norm,
                 ffn_gate,
                 ffn_up,
                 ffn_down,
+                ffn_post_norm,
                 k_cache: Vec::new(),
                 v_cache: Vec::new(),
             });
@@ -2597,22 +3912,31 @@ impl StandardNativeEngine {
             n_heads,
             n_kv_heads,
             head_dim,
+            rope_dim,
             rms_eps,
-            rope_cos,
-            rope_sin,
+            rope_theta,
+            rope_theta_swa,
+            use_neox_rope,
+            use_geglu,
+            scale_embeddings,
+            attn_scale,
+            sliding_window,
+            attn_logit_softcapping,
+            final_logit_softcapping,
         };
 
         if let Some(cuda) = crate::gpu::CudaEngine::global() {
             println!("Starter dynamisk lag-allokering på GPU ({}) ...", cuda.device_name);
             for (i, blk) in engine.blocks.iter_mut().enumerate() {
                 if !blk.try_promote_to_gpu() {
-                    println!("GPU VRAM nådde trygg sub-maksgrense ved lag {}. Resterende lag kjøres på CPU.", i);
+                    println!(
+                        "GPU VRAM nådde trygg grense ved lag {}. Resterende lag kjøres på CPU.",
+                        i
+                    );
                     break;
                 }
             }
-            if engine.blocks.iter().all(|b| b.is_on_gpu()) {
-                let _ = engine.output.try_promote_to_gpu();
-            }
+            let _ = engine.output.try_promote_to_gpu();
         }
         let status = engine.get_hybrid_status();
         println!("Allokeringsstatus: {}", status.summary());
@@ -2637,10 +3961,11 @@ impl StandardNativeEngine {
         }
     }
 
-    pub fn dynamically_adjust_placement(&mut self, snap: &crate::hardware::ResourceSnapshot) -> Option<String> {
-        let Some(cuda) = crate::gpu::CudaEngine::global() else {
-            return None;
-        };
+    pub fn dynamically_adjust_placement(
+        &mut self,
+        snap: &crate::hardware::ResourceSnapshot,
+    ) -> Option<String> {
+        let cuda = crate::gpu::CudaEngine::global()?;
 
         if snap.level == crate::hardware::ResourceLevel::CriticalPause
             || snap.level == crate::hardware::ResourceLevel::LowResources
@@ -2650,7 +3975,10 @@ impl StandardNativeEngine {
                 if self.blocks[i].is_on_gpu() {
                     self.blocks[i].evict_from_gpu();
                     let st = self.get_hybrid_status();
-                    let msg = format!("⚡ Dynamisk avlasting: flyttet lag {} til CPU (VRAM-trykk). Nå: {}/{} på GPU", i, st.gpu_layers, st.total_layers);
+                    let msg = format!(
+                        "⚡ Dynamisk avlasting: flyttet lag {} til CPU (VRAM-trykk). Nå: {}/{} på GPU",
+                        i, st.gpu_layers, st.total_layers
+                    );
                     println!("{}", msg);
                     return Some(msg);
                 }
@@ -2665,21 +3993,25 @@ impl StandardNativeEngine {
             for i in 0..self.blocks.len() {
                 if !self.blocks[i].is_on_gpu() {
                     let needed = self.blocks[i].total_weight_bytes();
-                    if cuda.can_safely_alloc(needed) {
-                        if self.blocks[i].try_promote_to_gpu() {
-                            let st = self.get_hybrid_status();
-                            let msg = format!("⚡ Dynamisk akselerasjon: forfremmet lag {} til GPU VRAM. Nå: {}/{} på GPU", i, st.gpu_layers, st.total_layers);
-                            println!("{}", msg);
-                            return Some(msg);
-                        }
+                    if cuda.can_safely_alloc(needed) && self.blocks[i].try_promote_to_gpu() {
+                        let st = self.get_hybrid_status();
+                        let msg = format!(
+                            "⚡ Dynamisk akselerasjon: forfremmet lag {} til GPU VRAM. Nå: {}/{} på GPU",
+                            i, st.gpu_layers, st.total_layers
+                        );
+                        println!("{}", msg);
+                        return Some(msg);
                     }
                     break;
                 }
             }
-            if !self.output.gpu_buf.is_some() && cuda.can_safely_alloc(self.output.byte_len) {
-                if self.output.try_promote_to_gpu() {
-                    return Some("⚡ Dynamisk akselerasjon: forfremmet output-lag til GPU VRAM".to_string());
-                }
+            if self.output.gpu_buf.is_none()
+                && cuda.can_safely_alloc(self.output.byte_len)
+                && self.output.try_promote_to_gpu()
+            {
+                return Some(
+                    "⚡ Dynamisk akselerasjon: forfremmet output-lag til GPU VRAM".to_string(),
+                );
             }
         }
         None
@@ -2692,27 +4024,50 @@ impl StandardNativeEngine {
         }
     }
 
+    pub fn truncate_kv_cache(&mut self, keep_tokens: usize) {
+        let stride = self.n_kv_heads * self.head_dim;
+        let target_len = keep_tokens.saturating_mul(stride);
+        for blk in &mut self.blocks {
+            if blk.k_cache.len() > target_len {
+                blk.k_cache.truncate(target_len);
+                blk.v_cache.truncate(target_len);
+            }
+        }
+    }
+
     pub fn forward(
         &mut self,
         tokens: &[u32],
         start_pos: usize,
+        compute_logits: bool,
         cancel_flag: Option<&AtomicBool>,
     ) -> Result<Vec<f32>> {
         let seq_len = tokens.len();
-        let mut x = vec![0.0f32; seq_len * self.n_embd];
-        for (t_idx, &tok) in tokens.iter().enumerate() {
-            self.tok_embeddings.get_row_f32(
-                tok as usize,
-                &mut x[t_idx * self.n_embd..(t_idx + 1) * self.n_embd],
-            )?;
+        if seq_len == 0 {
+            bail!("Tom token-liste til StandardNativeEngine::forward");
         }
-
         let n_embd = self.n_embd;
         let n_heads = self.n_heads;
         let n_kv_heads = self.n_kv_heads;
         let head_dim = self.head_dim;
-        let half_dim = head_dim / 2;
+        let rope_dim = self.rope_dim;
         let rms_eps = self.rms_eps;
+        let embd_scale = if self.scale_embeddings {
+            (n_embd as f32).sqrt()
+        } else {
+            1.0f32
+        };
+
+        let mut x = vec![0.0f32; seq_len * n_embd];
+        for (t_idx, &tok) in tokens.iter().enumerate() {
+            let row = &mut x[t_idx * n_embd..(t_idx + 1) * n_embd];
+            self.tok_embeddings.get_row_f32(tok as usize, row)?;
+            if self.scale_embeddings {
+                for v in row.iter_mut() {
+                    *v *= embd_scale;
+                }
+            }
+        }
 
         for blk in &mut self.blocks {
             if let Some(flag) = cancel_flag {
@@ -2721,14 +4076,32 @@ impl StandardNativeEngine {
                 }
             }
             let normed = rms_norm_rows(&x, &blk.attn_norm, rms_eps);
-            let (mut q, mut k, mut v) = MmapWeight::matmul_triple_same_input(
-                &blk.attn_q,
-                &blk.attn_k,
-                &blk.attn_v,
-                &normed,
-                seq_len,
-                n_embd,
-            )?;
+            let (mut q, mut k, mut v) = if let Some(ref wqkv) = blk.attn_qkv {
+                let qkv = wqkv.matmul_batched(&normed, seq_len, n_embd)?;
+                let q_dim = n_heads * head_dim;
+                let kv_dim = n_kv_heads * head_dim;
+                let stride = q_dim + 2 * kv_dim;
+                let mut qb = vec![0.0f32; seq_len * q_dim];
+                let mut kb = vec![0.0f32; seq_len * kv_dim];
+                let mut vb = vec![0.0f32; seq_len * kv_dim];
+                for s in 0..seq_len {
+                    let src = &qkv[s * stride..(s + 1) * stride];
+                    qb[s * q_dim..(s + 1) * q_dim].copy_from_slice(&src[..q_dim]);
+                    kb[s * kv_dim..(s + 1) * kv_dim].copy_from_slice(&src[q_dim..q_dim + kv_dim]);
+                    vb[s * kv_dim..(s + 1) * kv_dim]
+                        .copy_from_slice(&src[q_dim + kv_dim..q_dim + 2 * kv_dim]);
+                }
+                (qb, kb, vb)
+            } else {
+                MmapWeight::matmul_triple_same_input(
+                    blk.attn_q.as_ref().unwrap(),
+                    blk.attn_k.as_ref().unwrap(),
+                    blk.attn_v.as_ref().unwrap(),
+                    &normed,
+                    seq_len,
+                    n_embd,
+                )?
+            };
 
             if let Some(b) = &blk.attn_q_bias {
                 for row in q.chunks_exact_mut(b.len()) {
@@ -2752,42 +4125,87 @@ impl StandardNativeEngine {
                 }
             }
 
+            if let Some(ref qn) = blk.attn_q_norm {
+                rms_norm_inplace(&mut q, qn, rms_eps);
+            }
+            if let Some(ref kn) = blk.attn_k_norm {
+                rms_norm_inplace(&mut k, kn, rms_eps);
+            }
+
+            let rope_base = if blk.is_swa {
+                self.rope_theta_swa
+            } else {
+                self.rope_theta
+            };
             for s in 0..seq_len {
-                let pos = (start_pos + s).min(8191);
-                let cos_row = &self.rope_cos[pos * half_dim..(pos + 1) * half_dim];
-                let sin_row = &self.rope_sin[pos * half_dim..(pos + 1) * half_dim];
+                let pos = start_pos + s;
                 for h in 0..n_heads {
                     let base = (s * n_heads + h) * head_dim;
-                    for j in 0..half_dim {
-                        let x0 = q[base + j];
-                        let x1 = q[base + half_dim + j];
-                        q[base + j] = x0 * cos_row[j] - x1 * sin_row[j];
-                        q[base + half_dim + j] = x1 * cos_row[j] + x0 * sin_row[j];
+                    if self.use_neox_rope {
+                        apply_rope_neox_single_row(
+                            &mut q[base..base + head_dim],
+                            pos,
+                            rope_dim,
+                            rope_base,
+                            None,
+                        );
+                    } else {
+                        apply_rope_norm_single_row(
+                            &mut q[base..base + head_dim],
+                            pos,
+                            rope_dim,
+                            rope_base,
+                            None,
+                        );
                     }
                 }
                 for kh in 0..n_kv_heads {
                     let base = (s * n_kv_heads + kh) * head_dim;
-                    for j in 0..half_dim {
-                        let x0 = k[base + j];
-                        let x1 = k[base + half_dim + j];
-                        k[base + j] = x0 * cos_row[j] - x1 * sin_row[j];
-                        k[base + half_dim + j] = x1 * cos_row[j] + x0 * sin_row[j];
+                    if self.use_neox_rope {
+                        apply_rope_neox_single_row(
+                            &mut k[base..base + head_dim],
+                            pos,
+                            rope_dim,
+                            rope_base,
+                            None,
+                        );
+                    } else {
+                        apply_rope_norm_single_row(
+                            &mut k[base..base + head_dim],
+                            pos,
+                            rope_dim,
+                            rope_base,
+                            None,
+                        );
                     }
                 }
             }
 
+            if blk.k_cache.capacity() == 0 {
+                let cap = 2048 * n_kv_heads * head_dim;
+                blk.k_cache.reserve(cap);
+                blk.v_cache.reserve(cap);
+            }
             blk.k_cache.extend_from_slice(&k);
             blk.v_cache.extend_from_slice(&v);
 
             let total_seq = blk.k_cache.len() / (n_kv_heads * head_dim);
-            let gqa_ratio = n_heads / n_kv_heads;
-            let scale = 1.0f32 / (head_dim as f32).sqrt();
+            let gqa_ratio = (n_heads / n_kv_heads).max(1);
+            let scale = self.attn_scale;
+            let attn_softcap = self.attn_logit_softcapping;
+            let swa_win = if blk.is_swa { self.sliding_window } else { 0 };
             let k_cache_ref = &blk.k_cache;
             let v_cache_ref = &blk.v_cache;
             let mut attn_out = vec![0.0f32; seq_len * n_heads * head_dim];
 
             for s in 0..seq_len {
-                let valid_t = (start_pos + s + 1).min(total_seq);
+                let end_t = (start_pos + s + 1).min(total_seq);
+                let start_t = if swa_win > 0 {
+                    end_t.saturating_sub(swa_win)
+                } else {
+                    0
+                };
+                let win_len = end_t.saturating_sub(start_t);
                 let q_s = &q[s * n_heads * head_dim..(s + 1) * n_heads * head_dim];
                 let out_s = &mut attn_out[s * n_heads * head_dim..(s + 1) * n_heads * head_dim];
 
@@ -2799,18 +4217,21 @@ impl StandardNativeEngine {
                         let q_h = &q_s[h * head_dim..(h + 1) * head_dim];
                         let mut stack_scores = [0.0f32; 2048];
                         let mut heap_scores;
-                        let scores: &mut [f32] = if valid_t <= 2048 {
-                            &mut stack_scores[..valid_t]
+                        let scores: &mut [f32] = if win_len <= 2048 {
+                            &mut stack_scores[..win_len]
                         } else {
-                            heap_scores = vec![0.0f32; valid_t];
+                            heap_scores = vec![0.0f32; win_len];
                             &mut heap_scores[..]
                         };
                         let mut max_score = f32::NEG_INFINITY;
-                        for t in 0..valid_t {
+                        for (idx, t) in (start_t..end_t).enumerate() {
                             let k_t = &k_cache_ref[(t * n_kv_heads + kh) * head_dim
                                 ..(t * n_kv_heads + kh + 1) * head_dim];
-                            let sc = unsafe { vec_dot_f32_avx2(q_h, k_t) } * scale;
-                            scores[t] = sc;
+                            let mut sc = unsafe { vec_dot_f32_avx2(q_h, k_t) } * scale;
+                            if attn_softcap > 0.0 {
+                                sc = attn_softcap * (sc / attn_softcap).tanh();
+                            }
+                            scores[idx] = sc;
                             if sc > max_score {
                                 max_score = sc;
                             }
@@ -2821,8 +4242,8 @@ impl StandardNativeEngine {
                             sum_exp += *sc;
                         }
                         let inv_sum = 1.0f32 / sum_exp.max(1e-12);
-                        for t in 0..valid_t {
-                            let att = scores[t] * inv_sum;
+                        for (idx, t) in (start_t..end_t).enumerate() {
+                            let att = scores[idx] * inv_sum;
                             let v_t = &v_cache_ref[(t * n_kv_heads + kh) * head_dim
                                 ..(t * n_kv_heads + kh + 1) * head_dim];
                             unsafe {
@@ -2832,30 +4253,58 @@ impl StandardNativeEngine {
                     });
             }
 
-            let proj = blk
+            let mut proj = blk
                 .attn_output
                 .matmul_batched(&attn_out, seq_len, n_heads * head_dim)?;
-            for i in 0..x.len() {
-                x[i] += proj[i];
+            if let Some(ref pnorm) = blk.attn_post_norm {
+                rms_norm_inplace(&mut proj, pnorm, rms_eps);
+            }
+            unsafe {
+                vec_add_f32_avx2(&mut x, &proj);
             }
 
             let ffn_in = rms_norm_rows(&x, &blk.ffn_norm, rms_eps);
-            let down = MmapWeight::ffn_swiglu_batched(
-                &blk.ffn_gate,
-                &blk.ffn_up,
-                &blk.ffn_down,
-                &ffn_in,
-                seq_len,
-                n_embd,
-            )?;
-            for i in 0..x.len() {
-                x[i] += down[i];
+            let mut down = if self.use_geglu {
+                MmapWeight::ffn_geglu_batched(
+                    &blk.ffn_gate,
+                    &blk.ffn_up,
+                    &blk.ffn_down,
+                    &ffn_in,
+                    seq_len,
+                    n_embd,
+                )?
+            } else {
+                MmapWeight::ffn_swiglu_batched(
+                    &blk.ffn_gate,
+                    &blk.ffn_up,
+                    &blk.ffn_down,
+                    &ffn_in,
+                    seq_len,
+                    n_embd,
+                )?
+            };
+            if let Some(ref fpn) = blk.ffn_post_norm {
+                rms_norm_inplace(&mut down, fpn, rms_eps);
             }
+            unsafe {
+                vec_add_f32_avx2(&mut x, &down);
+            }
+        }
+
+        if !compute_logits {
+            return Ok(Vec::new());
         }
 
         let last_hidden = &x[(seq_len - 1) * n_embd..seq_len * n_embd];
         let normed_last = rms_norm_rows(last_hidden, &self.output_norm, rms_eps);
-        let logits = self.output.matmul_batched(&normed_last, 1, n_embd)?;
+        let mut logits = self.output.matmul_batched(&normed_last, 1, n_embd)?;
+        if self.final_logit_softcapping > 0.0 {
+            let cap = self.final_logit_softcapping;
+            let inv_cap = 1.0f32 / cap;
+            for v in logits.iter_mut() {
+                *v = cap * (*v * inv_cap).tanh();
+            }
+        }
         Ok(logits)
     }
 }
@@ -2865,6 +4314,7 @@ impl StandardNativeEngine {
 // ============================================================================
 
 enum ActiveEngine {
+    Gemma4(Gemma4NativeEngine),
     Qwen35(Qwen35NativeEngine),
     Standard(StandardNativeEngine),
 }
@@ -2872,13 +4322,18 @@ enum ActiveEngine {
 impl ActiveEngine {
     pub fn get_hybrid_status(&self) -> HybridStatus {
         match self {
+            Self::Gemma4(m) => m.get_hybrid_status(),
             Self::Qwen35(m) => m.get_hybrid_status(),
             Self::Standard(m) => m.get_hybrid_status(),
         }
     }
 
-    pub fn dynamically_adjust_placement(&mut self, snap: &crate::hardware::ResourceSnapshot) -> Option<String> {
+    pub fn dynamically_adjust_placement(
+        &mut self,
+        snap: &crate::hardware::ResourceSnapshot,
+    ) -> Option<String> {
         match self {
+            Self::Gemma4(m) => m.dynamically_adjust_placement(snap),
             Self::Qwen35(m) => m.dynamically_adjust_placement(snap),
             Self::Standard(m) => m.dynamically_adjust_placement(snap),
         }
@@ -2886,8 +4341,28 @@ impl ActiveEngine {
 
     fn clear_state(&mut self) {
         match self {
+            Self::Gemma4(m) => m.clear_state(),
             Self::Qwen35(m) => m.clear_state(),
             Self::Standard(m) => m.clear_state(),
+        }
+    }
+
+    fn supports_kv_truncate(&self) -> bool {
+        matches!(self, Self::Gemma4(_) | Self::Standard(_))
+    }
+
+    fn truncate_kv_cache(&mut self, keep_tokens: usize) {
+        match self {
+            Self::Gemma4(m) => m.truncate_kv_cache(keep_tokens),
+            Self::Standard(m) => m.truncate_kv_cache(keep_tokens),
+            Self::Qwen35(_) => {}
+        }
+    }
+
+    fn variant_summary(&self) -> Option<&str> {
+        match self {
+            Self::Gemma4(m) => Some(m.variant_label.as_str()),
+            _ => None,
         }
     }
 
@@ -2895,11 +4370,13 @@ impl ActiveEngine {
         &mut self,
         tokens: &[u32],
         start_pos: usize,
+        compute_logits: bool,
         cancel_flag: Option<&AtomicBool>,
     ) -> Result<Vec<f32>> {
         match self {
-            Self::Qwen35(m) => m.forward(tokens, start_pos, cancel_flag),
-            Self::Standard(m) => m.forward(tokens, start_pos, cancel_flag),
+            Self::Gemma4(m) => m.forward(tokens, start_pos, compute_logits, cancel_flag),
+            Self::Qwen35(m) => m.forward(tokens, start_pos, compute_logits, cancel_flag),
+            Self::Standard(m) => m.forward(tokens, start_pos, compute_logits, cancel_flag),
         }
     }
 }
@@ -2910,10 +4387,19 @@ pub struct LocalLlm {
     sampler: SelfMadeSampler,
     pub architecture: String,
     pub model_name: String,
+    pub variant_info: String,
+    pub chat_style: ChatTemplateStyle,
+    pub default_temp: Option<f32>,
+    pub default_top_p: Option<f32>,
+    pub default_top_k: Option<usize>,
+    eos_ids: Vec<u32>,
+    gemma4_end_channel_id: Option<u32>,
     current_pos: usize,
+    cached_tokens: Vec<u32>,
     pending_token: Option<u32>,
     stopped_at_limit: bool,
     last_disable_thinking: bool,
+    pub last_stats: GenerationStats,
     governor: std::sync::Arc<crate::hardware::ResourceGovernor>,
     last_dynamic_adjust: std::time::Instant,
 }
@@ -2933,7 +4419,7 @@ fn looks_cut_off(text: &str) -> bool {
     let last_ch = trimmed.chars().last().unwrap_or('.');
     !matches!(
         last_ch,
-        '.' | '!' | '?' | ')' | ']' | '}' | '"' | '»' | '\'' | '`' | '…'
+        '.' | '!' | '?' | ')' | ']' | '}' | '"' | '»' | '\'' | '`' | '…' | ':'
     )
 }
 
@@ -2959,13 +4445,13 @@ fn has_excessive_repetition(tokens: &[u32]) -> bool {
     false
 }
 
-/// Lynrask inkrementell token-dekoder som erstatter O(N^2) full-sekvens re-dekoding.
-/// Holder styr på en glidende indeks og dekoder kun 1-3 tokens per steg, med automatisk
-/// håndtering av ufullstendige UTF-8 multi-byte tegn (f.eks. æ, ø, å og emojier).
+/// Optimalisert inkrementell token-dekoder (O(1) med 1 enkelt `decode`-kall per token i stedet for 2!).
+/// Håndterer ufullstendige UTF-8 multi-byte tegn (`æ`, `ø`, `å`, emojier) helt uten panikk.
 pub struct FastIncrementalDecoder {
     tokens: Vec<u32>,
     prev_index: usize,
     current_index: usize,
+    cached_prev_text: String,
 }
 
 impl FastIncrementalDecoder {
@@ -2974,51 +4460,50 @@ impl FastIncrementalDecoder {
             tokens: Vec::new(),
             prev_index: 0,
             current_index: 0,
+            cached_prev_text: String::new(),
         }
     }
 
-    pub fn push_token(&mut self, tokenizer: &tokenizers::Tokenizer, token: u32) -> Result<Option<String>> {
+    pub fn push_token(&mut self, tokenizer: &Tokenizer, token: u32) -> Result<Option<String>> {
         self.tokens.push(token);
-        let prev_text = if self.current_index > self.prev_index {
-            tokenizer
-                .decode(&self.tokens[self.prev_index..self.current_index], false)
-                .map_err(|e| anyhow!("{e}"))?
-        } else {
-            String::new()
-        };
-
         let cur_text = tokenizer
-            .decode(&self.tokens[self.prev_index..], false)
+            .decode(&self.tokens[self.prev_index..], true)
             .map_err(|e| anyhow!("{e}"))?;
 
-        if cur_text.len() > prev_text.len() && !cur_text.ends_with('\u{FFFD}') {
-            let delta = cur_text[prev_text.len()..].to_string();
+        if cur_text.len() > self.cached_prev_text.len()
+            && cur_text.is_char_boundary(self.cached_prev_text.len())
+            && !cur_text.ends_with('\u{FFFD}')
+        {
+            let delta = cur_text[self.cached_prev_text.len()..].to_string();
+            // Flytt vinduet fremover så vi bare dekoder maks 1-2 tokens neste gang!
             self.prev_index = self.current_index;
             self.current_index = self.tokens.len();
+            self.cached_prev_text = if self.current_index > self.prev_index {
+                tokenizer
+                    .decode(&self.tokens[self.prev_index..self.current_index], true)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             Ok(Some(delta))
         } else {
             Ok(None)
         }
     }
 
-    pub fn finish(&mut self, tokenizer: &tokenizers::Tokenizer) -> Result<Option<String>> {
+    pub fn finish(&mut self, tokenizer: &Tokenizer) -> Result<Option<String>> {
         if self.prev_index >= self.tokens.len() {
             return Ok(None);
         }
         let full = tokenizer
             .decode(&self.tokens[self.prev_index..], true)
             .map_err(|e| anyhow!("{e}"))?;
-        let prev_text = if self.current_index > self.prev_index {
-            tokenizer
-                .decode(&self.tokens[self.prev_index..self.current_index], true)
-                .map_err(|e| anyhow!("{e}"))?
-        } else {
-            String::new()
-        };
+        let prev_len = self.cached_prev_text.len();
         self.prev_index = self.tokens.len();
         self.current_index = self.tokens.len();
-        if full.len() > prev_text.len() {
-            Ok(Some(full[prev_text.len()..].to_string()))
+        self.cached_prev_text.clear();
+        if full.len() > prev_len && full.is_char_boundary(prev_len) {
+            Ok(Some(full[prev_len..].to_string()))
         } else {
             Ok(None)
         }
@@ -3085,12 +4570,29 @@ fn classify_eval_buffer(buf: &str) -> EvalDecision {
 }
 
 impl LocalLlm {
+    #[allow(dead_code)]
     pub fn load(model_path: &Path, tokenizer_path: &Path) -> Result<Self> {
+        Self::load_optional_tokenizer(model_path, Some(tokenizer_path))
+    }
+
+    /// Laster GGUF-modell med valgfri ekstern `tokenizer.json`.
+    /// Dersom ekstern tokenizer mangler eller har feil ordlistestørrelse (f.eks. fra en annen modell!),
+    /// bygges en nøyaktig in-memory tokenizer direkte fra GGUF-filens innebygde vokabular!
+    pub fn load_optional_tokenizer(
+        model_path: &Path,
+        tokenizer_path: Option<&Path>,
+    ) -> Result<Self> {
         println!(
             "Minnekartlegger GGUF-modell (zero-copy MapViewOfFile) fra {:?}...",
             model_path
         );
-        let gguf = GgufModelFile::open(model_path)?;
+
+        let mut gguf = GgufModelFile::open(model_path)?;
+        let expected_vocab = gguf
+            .tensors
+            .get("token_embd.weight")
+            .and_then(|t| t.dims.first().copied())
+            .unwrap_or(0);
 
         let architecture = gguf
             .metadata
@@ -3111,22 +4613,89 @@ impl LocalLlm {
             })
             .to_string();
 
-        println!(
-            "Bygger 100% egenutviklet Rust AVX2+FMA inferensmotor for '{}' (arkitektur: '{}')...",
-            model_name, architecture
-        );
+        // Last og valider tokenizer mot modellens faktiske ordlistestørrelse (stabilitetsvern!)
+        let mut loaded_tok: Option<Tokenizer> = None;
+        if let Some(tpath) = tokenizer_path {
+            if tpath.exists() {
+                match Tokenizer::from_file(tpath) {
+                    Ok(tok) => {
+                        let tok_vocab = tok.get_vocab_size(true);
+                        // Sjekk at tokenizer faktisk passer modellen (f.eks. Gemma 4 har 262144, ikke 151936!)
+                        let vocab_ok = expected_vocab == 0
+                            || (tok_vocab <= expected_vocab
+                                && (expected_vocab - tok_vocab) <= 8192)
+                            || (tok_vocab > expected_vocab
+                                && (tok_vocab - expected_vocab) <= 512);
+                        if vocab_ok {
+                            println!(
+                                "Lastet verifisert tokenizer fra {:?} (vocab: {} / modell: {})",
+                                tpath, tok_vocab, expected_vocab
+                            );
+                            loaded_tok = Some(tok);
+                        } else {
+                            println!(
+                                "Advarsel: Ekstern tokenizer {:?} har vocab={}, men modellen krever {}. Bruker innebygd GGUF-tokenizer!",
+                                tpath, tok_vocab, expected_vocab
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        println!(
+                            "Advarsel: Kunne ikke laste ekstern tokenizer ({}). Prøver innebygd GGUF-tokenizer...",
+                            e
+                        );
+                    }
+                }
+            }
+        }
 
-        let engine = if architecture == "qwen35" {
-            ActiveEngine::Qwen35(Qwen35NativeEngine::from_gguf(&gguf)?)
+        let tokenizer = if let Some(t) = loaded_tok {
+            t
         } else {
-            ActiveEngine::Standard(StandardNativeEngine::from_gguf(&gguf, &architecture)?)
+            println!("Bygger innebygd tokenizer direkte fra GGUF-metadata...");
+            gguf = GgufModelFile::open_with_tokenizer_meta(model_path)?;
+            build_tokenizer_from_gguf(&gguf)?
         };
 
-        println!("Laster tokenizer fra {:?}...", tokenizer_path);
-        let tokenizer = Tokenizer::from_file(tokenizer_path)
-            .map_err(|e| anyhow!("Kunne ikke laste tokenizer: {}", e))?;
+        let chat_style = ChatTemplateStyle::detect(&gguf, &tokenizer);
+        let eos_ids = resolve_eos_token_ids(&gguf, &tokenizer, chat_style);
+        let gemma4_end_channel_id = if chat_style == ChatTemplateStyle::Gemma4 {
+            tokenizer.token_to_id("<channel|>")
+        } else {
+            None
+        };
 
-        let sampler = SelfMadeSampler::new(299792458, 0.7, 0.9);
+        let default_temp = gguf.get_f32("general.sampling.temp").ok();
+        let default_top_p = gguf.get_f32("general.sampling.top_p").ok();
+        let default_top_k = gguf.get_usize("general.sampling.top_k").ok();
+
+        println!(
+            "Bygger hybrid CUDA PTX / AVX2+FMA inferensmotor for '{}' (arkitektur: '{}', chat-mal: {}, EOS: {:?})...",
+            model_name,
+            architecture,
+            chat_style.display_name(),
+            eos_ids
+        );
+
+        let engine = match architecture.as_str() {
+            "gemma4" => ActiveEngine::Gemma4(Gemma4NativeEngine::from_gguf(&gguf)?),
+            "qwen35" => ActiveEngine::Qwen35(Qwen35NativeEngine::from_gguf(&gguf)?),
+            _ => ActiveEngine::Standard(StandardNativeEngine::from_gguf(&gguf, &architecture)?),
+        };
+
+        let variant_info = engine
+            .variant_summary()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("{} ({})", architecture, chat_style.display_name()));
+
+        let mut sampler = SelfMadeSampler::new(
+            299792458,
+            default_temp.unwrap_or(0.7),
+            default_top_p.unwrap_or(0.92),
+        );
+        if let Some(k) = default_top_k {
+            sampler.top_k = k;
+        }
         let governor = std::sync::Arc::new(crate::hardware::ResourceGovernor::new());
 
         Ok(Self {
@@ -3135,16 +4704,41 @@ impl LocalLlm {
             sampler,
             architecture,
             model_name,
+            variant_info,
+            chat_style,
+            default_temp,
+            default_top_p,
+            default_top_k,
+            eos_ids,
+            gemma4_end_channel_id,
             current_pos: 0,
+            cached_tokens: Vec::new(),
             pending_token: None,
             stopped_at_limit: false,
             last_disable_thinking: true,
+            last_stats: GenerationStats::default(),
             governor,
             last_dynamic_adjust: std::time::Instant::now() - std::time::Duration::from_secs(10),
         })
     }
 
-    fn check_and_adjust_placement(&mut self, snap: &crate::hardware::ResourceSnapshot) -> Option<String> {
+    pub fn set_sampling_extras(&mut self, top_k: usize, repeat_penalty: f32) {
+        self.sampler.top_k = top_k;
+        self.sampler.repeat_penalty = repeat_penalty;
+    }
+
+    pub fn reset_conversation_cache(&mut self) {
+        self.engine.clear_state();
+        self.cached_tokens.clear();
+        self.current_pos = 0;
+        self.pending_token = None;
+        self.stopped_at_limit = false;
+    }
+
+    fn check_and_adjust_placement(
+        &mut self,
+        snap: &crate::hardware::ResourceSnapshot,
+    ) -> Option<String> {
         if self.last_dynamic_adjust.elapsed() >= std::time::Duration::from_secs(4) {
             let res = self.engine.dynamically_adjust_placement(snap);
             if res.is_some() {
@@ -3167,26 +4761,9 @@ impl LocalLlm {
         self.governor = governor;
     }
 
-    fn eos_token_ids(&self) -> Vec<u32> {
-        let mut eos_ids: Vec<u32> = vec![2, 151643, 151645, 128001, 128009, 248044, 248046];
-        for tok_str in [
-            "<|im_end|>",
-            "<|endoftext|>",
-            "</s>",
-            "<|eot_id|>",
-            "<|end_of_text|>",
-        ] {
-            if let Some(id) = self.tokenizer.token_to_id(tok_str) {
-                if !eos_ids.contains(&id) {
-                    eos_ids.push(id);
-                }
-            }
-        }
-        eos_ids
-    }
-
-    /// Prosesserer tokens i dynamiske del-batches tilpasset tilgjengelig RAM og CPU-last.
-    /// Dette eliminerer store midlertidige minneallokeringer og hindrer at maskinen fryser.
+    /// Prosesserer tokens i dynamiske del-batches tilpasset tilgjengelig RAM og GPU.
+    /// Sender `compute_logits = false` på mellomliggende chunks (slik at Gemma 4 hopper over
+    /// alle 20 delte KV-lag og alle modeller hopper over lm_head-matrisen på ikke-siste chunks!).
     fn prefill_tokens_chunked<S>(
         &mut self,
         tokens: &[u32],
@@ -3208,8 +4785,9 @@ impl LocalLlm {
             }
             let chunk_size = snap.prefill_chunk_size.max(1);
             let end = (offset + chunk_size).min(tokens.len());
+            let is_last_chunk = end == tokens.len();
 
-            if tokens.len() > 28 && offset > 0 {
+            if tokens.len() > 32 && offset > 0 {
                 on_status(&format!(
                     "Prosesserer kontekst ({}/{} tokens) – {}...",
                     offset,
@@ -3221,15 +4799,17 @@ impl LocalLlm {
             let slice = &tokens[offset..end];
             let pos = self.current_pos;
             let engine_ref = &mut self.engine;
-            last_logits = self
-                .governor
-                .run_in_optimal_pool(snap.level, || engine_ref.forward(slice, pos, cancel_flag))?;
+            last_logits = self.governor.run_in_optimal_pool(snap.level, || {
+                engine_ref.forward(slice, pos, is_last_chunk, cancel_flag)
+            })?;
             self.current_pos += slice.len();
+            self.cached_tokens.extend_from_slice(slice);
             offset = end;
         }
         Ok(last_logits)
     }
 
+    #[allow(dead_code)]
     pub fn generate(&mut self, prompt: &str, max_tokens: usize) -> Result<String> {
         self.generate_with_callback(
             "Du er en ekstremt kortfattet assistent. Svar kun med selve svaret på norsk i maksimalt 1–2 korte setninger uten innledning. Om ikke mulig, øk antall setninger med 1 inntil det gir mening.",
@@ -3261,10 +4841,14 @@ impl LocalLlm {
     where
         F: FnMut(&str) -> bool,
     {
-        self.generate_with_callback_and_status(
+        let msgs = vec![ChatMessage {
+            role: "user".to_string(),
+            content: prompt.to_string(),
+        }];
+        self.generate_messages_with_callback_and_status(
             system_prompt,
             disable_thinking,
-            prompt,
+            &msgs,
             max_tokens,
             temperature,
             top_p,
@@ -3274,11 +4858,14 @@ impl LocalLlm {
         )
     }
 
-    pub fn generate_with_callback_and_status<S, F>(
+    /// Moderne fler-turs generering med automatisk modellspesifikk chat-mal (Gemma 4, Gemma 2/3,
+    /// Llama 3, ChatML/Qwen, Phi-3/4, Mistral, DeepSeek), **Prefix KV-Cache Reuse**,
+    /// Gemma 4 tenkekanal-formatering og sanntids tok/s-telemetri!
+    pub fn generate_messages_with_callback_and_status<S, F>(
         &mut self,
         system_prompt: &str,
         disable_thinking: bool,
-        prompt: &str,
+        messages: &[ChatMessage],
         max_tokens: usize,
         temperature: f64,
         top_p: f64,
@@ -3293,8 +4880,6 @@ impl LocalLlm {
         crate::hardware::lower_current_thread_priority(false);
         self.sampler.temperature = temperature as f32;
         self.sampler.top_p = top_p as f32;
-        self.engine.clear_state();
-        self.current_pos = 0;
         self.pending_token = None;
         self.stopped_at_limit = false;
         self.last_disable_thinking = disable_thinking;
@@ -3305,21 +4890,18 @@ impl LocalLlm {
             system_prompt.trim()
         };
 
-        let formatted_prompt = if disable_thinking {
-            format!(
-                "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
-                sys_clean, prompt
-            )
-        } else {
-            format!(
-                "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
-                sys_clean, prompt
-            )
-        };
+        let formatted_prompt = format_conversation(
+            self.chat_style,
+            &self.architecture,
+            &self.model_name,
+            sys_clean,
+            messages,
+            disable_thinking,
+        );
 
         let tokens = self
             .tokenizer
-            .encode(formatted_prompt, true)
+            .encode(formatted_prompt, false)
             .map_err(|e| anyhow!("Tokeniseringsfeil: {}", e))?;
 
         let prompt_tokens = tokens.get_ids().to_vec();
@@ -3327,29 +4909,123 @@ impl LocalLlm {
             return Ok(String::new());
         }
 
-        let eos_ids = self.eos_token_ids();
-        let mut generated_tokens: Vec<u32> = Vec::new();
+        // Prefix KV-Cache Reuse! Sammenlign med tidligere cached_tokens:
+        // Hvis vi kan gjenbruke et prefiks, slipper vi å kjøre prefill på hele samtalehistorikken på nytt!
+        let mut reuse_prefix = 0usize;
+        if self.engine.supports_kv_truncate() && !self.cached_tokens.is_empty() {
+            let max_match = self.cached_tokens.len().min(prompt_tokens.len());
+            while reuse_prefix < max_match
+                && self.cached_tokens[reuse_prefix] == prompt_tokens[reuse_prefix]
+            {
+                reuse_prefix += 1;
+            }
+            // Vi må alltid kjøre minst 1 token i forward for å få ferske logits for neste token
+            if reuse_prefix == prompt_tokens.len() && reuse_prefix > 0 {
+                reuse_prefix -= 1;
+            }
+        }
+
+        if reuse_prefix > 0 {
+            self.engine.truncate_kv_cache(reuse_prefix);
+            self.cached_tokens.truncate(reuse_prefix);
+            self.current_pos = reuse_prefix;
+        } else {
+            self.engine.clear_state();
+            self.cached_tokens.clear();
+            self.current_pos = 0;
+        }
+
+        let delta_prompt = &prompt_tokens[reuse_prefix..];
+        let t_start = std::time::Instant::now();
+        let eos_ids = self.eos_ids.clone();
+        let gemma4_end_ch = self.gemma4_end_channel_id;
+        let mut in_gemma4_thought = self.chat_style == ChatTemplateStyle::Gemma4 && !disable_thinking;
+        let mut emitted_thought_header = false;
+
+        let mut generated_tokens: Vec<u32> = Vec::with_capacity(max_tokens.min(1024));
         let mut decoder = FastIncrementalDecoder::new();
 
-        // Dynamisk chunked prefill av promptet
-        let logits = self.prefill_tokens_chunked(&prompt_tokens, cancel_flag, &mut on_status)?;
-        let mut next_token = self.sampler.sample(&logits);
+        // Dynamisk chunked prefill av nye prompt-tokens
+        let logits = self.prefill_tokens_chunked(delta_prompt, cancel_flag, &mut on_status)?;
+        let ttft_dur = t_start.elapsed();
+        let ttft_ms = ttft_dur.as_secs_f64() * 1000.0;
+        let prefill_tok_s = if ttft_dur.as_secs_f64() > 1e-6 {
+            (delta_prompt.len() as f64) / ttft_dur.as_secs_f64()
+        } else {
+            0.0
+        };
 
+        self.last_stats = GenerationStats {
+            prompt_tokens: prompt_tokens.len(),
+            cached_prefix_tokens: reuse_prefix,
+            generated_tokens: 0,
+            ttft_ms,
+            prefill_tok_s,
+            decode_tok_s: 0.0,
+        };
+
+        let mut next_token = self.sampler.sample_with_history(&logits, &generated_tokens);
         if eos_ids.contains(&next_token) {
             return Ok(String::new());
         }
 
+        let t_decode_start = std::time::Instant::now();
+        let mut visible_text = String::new();
+
+        // Hjelpefunksjon for å håndtere Gemma 4 `<channel|>`-overgang fra tenking til endelig svar
+        let mut emit_token_piece = |tok: u32,
+                                    dec: &mut FastIncrementalDecoder,
+                                    tok_ref: &Tokenizer,
+                                    vis: &mut String,
+                                    cb: &mut F|
+         -> Result<bool> {
+            if Some(tok) == gemma4_end_ch && in_gemma4_thought {
+                if let Ok(Some(rest)) = dec.finish(tok_ref) {
+                    vis.push_str(&rest);
+                    if !cb(&rest) {
+                        return Ok(false);
+                    }
+                }
+                in_gemma4_thought = false;
+                if emitted_thought_header {
+                    let sep = "\n---\n";
+                    vis.push_str(sep);
+                    if !cb(sep) {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            if in_gemma4_thought && !emitted_thought_header {
+                let hdr = "💭 Tenker:\n";
+                emitted_thought_header = true;
+                vis.push_str(hdr);
+                if !cb(hdr) {
+                    return Ok(false);
+                }
+            }
+            if let Ok(Some(piece)) = dec.push_token(tok_ref, tok) {
+                vis.push_str(&piece);
+                if !cb(&piece) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+
         generated_tokens.push(next_token);
         self.pending_token = Some(next_token);
-
-        if let Ok(Some(piece)) = decoder.push_token(&self.tokenizer, next_token) {
-            if !on_token(&piece) {
-                return self
-                    .tokenizer
-                    .decode(&generated_tokens, true)
-                    .map_err(|e| anyhow!("Dekodingsfeil: {}", e));
-            }
+        if !emit_token_piece(
+            next_token,
+            &mut decoder,
+            &self.tokenizer,
+            &mut visible_text,
+            &mut on_token,
+        )? {
+            return Ok(visible_text);
         }
+
+        let mut last_speed_report = std::time::Instant::now();
 
         for _ in 0..max_tokens.saturating_sub(1) {
             let snap = self.governor.pace_and_recover(cancel_flag, &mut on_status)?;
@@ -3364,11 +5040,12 @@ impl LocalLlm {
             let pos = self.current_pos;
             let engine_ref = &mut self.engine;
             let logits = self.governor.run_in_optimal_pool(snap.level, || {
-                engine_ref.forward(&[tok_to_feed], pos, cancel_flag)
+                engine_ref.forward(&[tok_to_feed], pos, true, cancel_flag)
             })?;
             self.current_pos += 1;
+            self.cached_tokens.push(tok_to_feed);
 
-            next_token = self.sampler.sample(&logits);
+            next_token = self.sampler.sample_with_history(&logits, &generated_tokens);
             if eos_ids.contains(&next_token) {
                 self.pending_token = None;
                 break;
@@ -3381,31 +5058,49 @@ impl LocalLlm {
                 break;
             }
 
-            if let Ok(Some(piece)) = decoder.push_token(&self.tokenizer, next_token) {
-                if !on_token(&piece) {
-                    break;
+            if !emit_token_piece(
+                next_token,
+                &mut decoder,
+                &self.tokenizer,
+                &mut visible_text,
+                &mut on_token,
+            )? {
+                break;
+            }
+
+            let decode_secs = t_decode_start.elapsed().as_secs_f64();
+            let gen_n = generated_tokens.len();
+            if decode_secs > 0.05 {
+                self.last_stats.generated_tokens = gen_n;
+                self.last_stats.decode_tok_s = (gen_n as f64) / decode_secs;
+                if last_speed_report.elapsed() >= std::time::Duration::from_millis(250) {
+                    on_status(&format!(
+                        "Genererer svar... ({})",
+                        self.last_stats.format_badge()
+                    ));
+                    last_speed_report = std::time::Instant::now();
                 }
             }
         }
 
         if let Ok(Some(rest)) = decoder.finish(&self.tokenizer) {
+            visible_text.push_str(&rest);
             let _ = on_token(&rest);
         }
+
+        let decode_secs = t_decode_start.elapsed().as_secs_f64().max(1e-6);
+        self.last_stats.generated_tokens = generated_tokens.len();
+        self.last_stats.decode_tok_s = (generated_tokens.len() as f64) / decode_secs;
 
         if self.pending_token.is_some() {
             self.stopped_at_limit = true;
         }
 
-        println!();
-        let final_text = self
-            .tokenizer
-            .decode(&generated_tokens, true)
-            .map_err(|e| anyhow!("Dekodingsfeil: {}", e))?;
-        Ok(final_text)
+        Ok(visible_text)
     }
 
     /// Gjenbruker eksisterende KV-cache / SSM-tilstand for å raskt fullføre avkuttede setninger
-    /// og vurdere om svaret er godt nok uten å måtte prosessere hele samtalen på nytt.
+    /// og vurdere om svaret er godt nok – nå med støtte for ALLE chat-maler (inkl. Gemma 4)!
     pub fn evaluate_and_continue_with_callback<S, F>(
         &mut self,
         current_answer: &str,
@@ -3423,14 +5118,20 @@ impl LocalLlm {
         crate::hardware::lower_current_thread_priority(false);
         self.sampler.temperature = temperature as f32;
         self.sampler.top_p = top_p as f32;
-        let eos_ids = self.eos_token_ids();
+        let eos_ids = self.eos_ids.clone();
         let mut accumulated_answer = current_answer.to_string();
 
-        // Steg 1: Hvis modellen traff maks-tokens midt i en setning, la den først skrive ferdig
-        // den påbegynte tanken/setningen direkte fra eksisterende posisjon uten avbrudd.
+        // Hurtigutgang: Hvis modellen stoppet naturlig på EOS og svaret IKKE er avkuttet,
+        // unngå unødvendig ekstra genereringsrunde for raskest mulig svartid!
+        if !self.stopped_at_limit && !looks_cut_off(&accumulated_answer) {
+            return Ok(accumulated_answer);
+        }
+
+        // Steg 1: Hvis modellen traff maks-tokens midt i en setning, la den skrive ferdig
+        // den påbegynte setningen direkte fra eksisterende KV-posisjon uten avbrudd.
         if self.stopped_at_limit && looks_cut_off(&accumulated_answer) && self.pending_token.is_some()
         {
-            on_status("Fullfører påbegynt setning (gjenbruker hurtigbuffer)...");
+            on_status("Fullfører påbegynt setning (gjenbruker KV-cache)...");
             let mut tail_tokens: Vec<u32> = Vec::new();
             let mut tail_decoder = FastIncrementalDecoder::new();
             let extra_budget = (max_tokens / 2).clamp(80, 260);
@@ -3446,11 +5147,12 @@ impl LocalLlm {
                 let pos = self.current_pos;
                 let engine_ref = &mut self.engine;
                 let logits = self.governor.run_in_optimal_pool(snap.level, || {
-                    engine_ref.forward(&[tok_to_feed], pos, cancel_flag)
+                    engine_ref.forward(&[tok_to_feed], pos, true, cancel_flag)
                 })?;
                 self.current_pos += 1;
+                self.cached_tokens.push(tok_to_feed);
 
-                let next_token = self.sampler.sample(&logits);
+                let next_token = self.sampler.sample_with_history(&logits, &tail_tokens);
                 if eos_ids.contains(&next_token) {
                     self.pending_token = None;
                     break;
@@ -3480,41 +5182,22 @@ impl LocalLlm {
             }
         }
 
-        // Steg 2: Inntil 2 runder med lynrask tilstandsbasert egenvurdering / fortsettelse
-        for round in 0..2 {
-            if round > 0 && !looks_cut_off(&accumulated_answer) {
-                break;
-            }
-
-            let is_cut = looks_cut_off(&accumulated_answer);
-            on_status(if is_cut {
-                "Svaret ble kuttet – fortsetter direkte fra hurtigbuffer..."
-            } else {
-                "Vurderer om svaret er godt nok..."
-            });
-
-            let turn_prompt = if is_cut {
-                if self.last_disable_thinking {
-                    "<|im_end|>\n<|im_start|>user\nSvaret ovenfor ble avbrutt før det var ferdig. Fortsett direkte der det sluttet, uten innledning og uten å gjenta noe.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-                } else {
-                    "<|im_end|>\n<|im_start|>user\nSvaret ovenfor ble avbrutt før det var ferdig. Fortsett direkte der det sluttet, uten innledning og uten å gjenta noe.<|im_end|>\n<|im_start|>assistant\n"
-                }
-            } else if self.last_disable_thinking {
-                "<|im_end|>\n<|im_start|>user\nVurder svaret ditt ovenfor. Er spørsmålet godt nok og fullstendig besvart? Hvis det er godt nok, svar kun: GODT_NOK\nHvis noe viktig mangler, skriv kun selve fortsettelsen direkte på norsk uten å gjenta det som allerede er skrevet.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-            } else {
-                "<|im_end|>\n<|im_start|>user\nVurder svaret ditt ovenfor. Er spørsmålet godt nok og fullstendig besvart? Hvis det er godt nok, svar kun: GODT_NOK\nHvis noe viktig mangler, skriv kun selve fortsettelsen direkte på norsk uten å gjenta det som allerede er skrevet.<|im_end|>\n<|im_start|>assistant\n"
-            };
+        // Steg 2: Hvis svaret fortsatt er avkuttet, be modellen fortsette i sin egen chat-mal
+        if looks_cut_off(&accumulated_answer) {
+            on_status("Svaret ble kuttet – fortsetter direkte fra hurtigbuffer...");
+            let turn_prompt = format_followup_turn(
+                self.chat_style,
+                &self.architecture,
+                &self.model_name,
+                "Svaret ovenfor ble avbrutt før det var ferdig. Fortsett direkte der det sluttet, uten innledning og uten å gjenta noe.",
+                self.last_disable_thinking,
+            );
 
             let encoded = self
                 .tokenizer
-                .encode(turn_prompt, true)
+                .encode(turn_prompt, false)
                 .map_err(|e| anyhow!("Tokeniseringsfeil i vurdering: {}", e))?;
-            let mut turn_ids = encoded.get_ids().to_vec();
-            if let Some(im_end_id) = self.tokenizer.token_to_id("<|im_end|>") {
-                if turn_ids.len() >= 2 && turn_ids[0] != im_end_id && turn_ids[1] == im_end_id {
-                    turn_ids.remove(0);
-                }
-            }
+            let turn_ids = encoded.get_ids().to_vec();
 
             let mut delta_tokens: Vec<u32> = Vec::with_capacity(turn_ids.len() + 1);
             if let Some(unfed) = self.pending_token.take() {
@@ -3523,136 +5206,103 @@ impl LocalLlm {
             delta_tokens.extend_from_slice(&turn_ids);
 
             let logits = self.prefill_tokens_chunked(&delta_tokens, cancel_flag, &mut on_status)?;
-            let mut next_token = self.sampler.sample(&logits);
-            if eos_ids.contains(&next_token) {
-                self.pending_token = None;
-                break;
-            }
-
-            let mut round_tokens: Vec<u32> = vec![next_token];
-            self.pending_token = Some(next_token);
-            let mut eval_buffer = String::new();
-            let mut streaming_started = false;
-            let mut added_any_text = false;
-
-            let emit_separator = |acc: &mut String, cb: &mut F| -> bool {
-                if acc.is_empty() {
-                    return true;
-                }
-                let sep = if looks_cut_off(acc) {
-                    if acc.ends_with(char::is_whitespace) {
-                        ""
-                    } else {
-                        " "
-                    }
-                } else {
-                    "\n\n"
-                };
-                if !sep.is_empty() {
-                    acc.push_str(sep);
-                    return cb(sep);
-                }
-                true
-            };
-
-            let mut round_decoder = FastIncrementalDecoder::new();
-            if let Ok(Some(piece)) = round_decoder.push_token(&self.tokenizer, next_token) {
-                eval_buffer.push_str(&piece);
-            }
-
-            let round_budget = ((max_tokens * 3) / 4).max(160);
-            for _ in 0..round_budget.saturating_sub(1) {
-                if !streaming_started {
-                    match classify_eval_buffer(&eval_buffer) {
-                        EvalDecision::Complete => {
-                            self.pending_token = None;
-                            break;
-                        }
-                        EvalDecision::ContinueWith(cleaned) => {
-                            on_status("Utvider og fullfører svaret automatisk...");
-                            streaming_started = true;
-                            if !emit_separator(&mut accumulated_answer, &mut on_token) {
-                                return Ok(accumulated_answer);
-                            }
-                            accumulated_answer.push_str(&cleaned);
-                            added_any_text = true;
-                            if !on_token(&cleaned) {
-                                return Ok(accumulated_answer);
-                            }
-                        }
-                        EvalDecision::NeedMoreTokens => {}
-                    }
-                }
-
-                let snap = self.governor.pace_and_recover(cancel_flag, &mut on_status)?;
-                if eos_ids.contains(&next_token) {
-                    self.pending_token = None;
-                    break;
-                }
-
-                let tok_to_feed = self.pending_token.take().unwrap_or(next_token);
-                let pos = self.current_pos;
-                let engine_ref = &mut self.engine;
-                let logits = self.governor.run_in_optimal_pool(snap.level, || {
-                    engine_ref.forward(&[tok_to_feed], pos, cancel_flag)
-                })?;
-                self.current_pos += 1;
-
-                next_token = self.sampler.sample(&logits);
-                if eos_ids.contains(&next_token) {
-                    self.pending_token = None;
-                    break;
-                }
-
-                round_tokens.push(next_token);
+            let mut next_token = self.sampler.sample_with_history(&logits, &[]);
+            if !eos_ids.contains(&next_token) {
+                let mut round_tokens: Vec<u32> = vec![next_token];
                 self.pending_token = Some(next_token);
-
-                if has_excessive_repetition(&round_tokens) {
-                    break;
-                }
+                let mut eval_buffer = String::new();
+                let mut streaming_started = false;
+                let mut round_decoder = FastIncrementalDecoder::new();
 
                 if let Ok(Some(piece)) = round_decoder.push_token(&self.tokenizer, next_token) {
+                    eval_buffer.push_str(&piece);
+                }
+
+                let emit_separator = |acc: &mut String, cb: &mut F| -> bool {
+                    if acc.is_empty() || acc.ends_with(char::is_whitespace) {
+                        return true;
+                    }
+                    let sep = if looks_cut_off(acc) { " " } else { "\n\n" };
+                    acc.push_str(sep);
+                    cb(sep)
+                };
+
+                let round_budget = ((max_tokens * 3) / 4).max(160);
+                for _ in 0..round_budget.saturating_sub(1) {
+                    if !streaming_started {
+                        match classify_eval_buffer(&eval_buffer) {
+                            EvalDecision::Complete => {
+                                self.pending_token = None;
+                                break;
+                            }
+                            EvalDecision::ContinueWith(cleaned) => {
+                                streaming_started = true;
+                                if !emit_separator(&mut accumulated_answer, &mut on_token) {
+                                    return Ok(accumulated_answer);
+                                }
+                                accumulated_answer.push_str(&cleaned);
+                                if !on_token(&cleaned) {
+                                    return Ok(accumulated_answer);
+                                }
+                            }
+                            EvalDecision::NeedMoreTokens => {}
+                        }
+                    }
+
+                    let snap = self.governor.pace_and_recover(cancel_flag, &mut on_status)?;
+                    let tok_to_feed = self.pending_token.take().unwrap_or(next_token);
+                    let pos = self.current_pos;
+                    let engine_ref = &mut self.engine;
+                    let logits = self.governor.run_in_optimal_pool(snap.level, || {
+                        engine_ref.forward(&[tok_to_feed], pos, true, cancel_flag)
+                    })?;
+                    self.current_pos += 1;
+                    self.cached_tokens.push(tok_to_feed);
+
+                    next_token = self.sampler.sample_with_history(&logits, &round_tokens);
+                    if eos_ids.contains(&next_token) {
+                        self.pending_token = None;
+                        break;
+                    }
+                    round_tokens.push(next_token);
+                    self.pending_token = Some(next_token);
+
+                    if has_excessive_repetition(&round_tokens) {
+                        break;
+                    }
+
+                    if let Ok(Some(piece)) = round_decoder.push_token(&self.tokenizer, next_token) {
+                        if streaming_started {
+                            accumulated_answer.push_str(&piece);
+                            if !on_token(&piece) {
+                                return Ok(accumulated_answer);
+                            }
+                        } else {
+                            eval_buffer.push_str(&piece);
+                        }
+                    }
+                }
+
+                if let Ok(Some(rest)) = round_decoder.finish(&self.tokenizer) {
                     if streaming_started {
-                        accumulated_answer.push_str(&piece);
-                        added_any_text = true;
-                        if !on_token(&piece) {
-                            return Ok(accumulated_answer);
-                        }
+                        accumulated_answer.push_str(&rest);
+                        let _ = on_token(&rest);
                     } else {
-                        eval_buffer.push_str(&piece);
+                        eval_buffer.push_str(&rest);
                     }
                 }
-            }
 
-            if let Ok(Some(rest)) = round_decoder.finish(&self.tokenizer) {
-                if streaming_started {
-                    accumulated_answer.push_str(&rest);
-                    added_any_text = true;
-                    let _ = on_token(&rest);
-                } else {
-                    eval_buffer.push_str(&rest);
-                }
-            }
-
-            // Hvis runden ble ferdig før eval_buffer nådde terskelen (f.eks. en kort avsluttende setning),
-            // sørg for at vi tømmer bufferen til UI hvis det ikke var GODT_NOK!
-            if !streaming_started {
-                let cleaned = strip_continuation_prefix(&eval_buffer);
-                if !cleaned.is_empty() && ! matches!(classify_eval_buffer(&eval_buffer), EvalDecision::Complete) {
-                    let upper = cleaned.trim().to_uppercase();
-                    if !upper.starts_with("GODT_NOK") && !upper.starts_with("GODT NOK") {
-                        if !emit_separator(&mut accumulated_answer, &mut on_token) {
-                            return Ok(accumulated_answer);
+                if !streaming_started {
+                    let cleaned = strip_continuation_prefix(&eval_buffer);
+                    if !cleaned.is_empty()
+                        && !matches!(classify_eval_buffer(&eval_buffer), EvalDecision::Complete)
+                    {
+                        if emit_separator(&mut accumulated_answer, &mut on_token) {
+                            accumulated_answer.push_str(cleaned);
+                            let _ = on_token(cleaned);
                         }
-                        accumulated_answer.push_str(cleaned);
-                        added_any_text = true;
-                        let _ = on_token(cleaned);
                     }
                 }
-            }
-
-            if !added_any_text {
-                break;
             }
         }
 

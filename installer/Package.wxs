@@ -2,13 +2,16 @@
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package Name="Hugging Face Local Assistant"
            Manufacturer="Roblar"
-           Version="0.1.0"
+           Version="0.2.0"
            UpgradeCode="9B24D982-F02A-4B29-873E-2A4B8F3C5912"
            Scope="perMachine">
 
     <MajorUpgrade DowngradeErrorMessage="En nyere versjon av Hugging Face Local Assistant er allerede installert." />
 
     <MediaTemplate EmbedCab="yes" />
+
+    <Property Id="ARPCOMMENTS" Value="Lokal AI-assistent med støtte for Google Gemma 4, Qwen 3/3.5, Llama 3, Phi-4 og hybrid CUDA PTX / AVX2-akselerasjon." />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/roblar658/huggingface-Local-LLM-UI" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Hugging Face Local Assistant">
@@ -28,30 +31,27 @@
           <Shortcut Id="StartMenuShortcut"
                     Directory="ApplicationProgramsFolder"
                     Name="Hugging Face Local Assistant"
+                    Description="Start Hugging Face Local Assistant (Gemma 4 &amp; Hybrid CUDA/AVX2)"
                     WorkingDirectory="INSTALLFOLDER"
                     Advertise="yes" />
           <Shortcut Id="DesktopShortcut"
                     Directory="DesktopFolder"
                     Name="Hugging Face Local Assistant"
+                    Description="Start Hugging Face Local Assistant (Gemma 4 &amp; Hybrid CUDA/AVX2)"
                     WorkingDirectory="INSTALLFOLDER"
                     Advertise="yes" />
         </File>
+        <Shortcut Id="StartMenuCliShortcut"
+                  Directory="ApplicationProgramsFolder"
+                  Name="Hugging Face Local Assistant (CLI)"
+                  Description="Start Hugging Face Local Assistant i kommandolinjemodus"
+                  Target="[#HfLocalAssistantExe]"
+                  Arguments="--cli"
+                  WorkingDirectory="INSTALLFOLDER" />
       </Component>
 
       <Component Id="WinOcrExe" Guid="E641B2E3-6F47-497F-99F1-2B179428F102">
         <File Id="WinOcrExeFile" Source="..\target\release\win_ocr.exe" KeyPath="yes" />
-      </Component>
-
-      <Component Id="LibStdCpp" Guid="7291B743-A3B1-4E87-8C1B-824EF6715B80">
-        <File Id="LibStdCppDll" Source="..\target\release\libstdc++-6.dll" KeyPath="yes" />
-      </Component>
-
-      <Component Id="LibGcc" Guid="8C850E24-F423-4458-BB6A-23A53648B1E3">
-        <File Id="LibGccDll" Source="..\target\release\libgcc_s_seh-1.dll" KeyPath="yes" />
-      </Component>
-
-      <Component Id="LibWinPthread" Guid="C19519BC-25DE-4841-A89E-4BC3058D4DE4">
-        <File Id="LibWinPthreadDll" Source="..\target\release\libwinpthread-1.dll" KeyPath="yes" />
       </Component>
 
       <Component Id="LicenseFile" Guid="A781878B-8228-4DE3-A337-E682BE9DEE67">

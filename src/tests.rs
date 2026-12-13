@@ -1,0 +1,717 @@
+use crate::chat_template::{
+    format_conversation, resolve_eos_token_ids, strip_thinking_blocks, ChatMessage,
+    ChatTemplateStyle,
+};
+use crate::gemma4::Gemma4NativeEngine;
+use crate::gpu::CudaEngine;
+use crate::hardware::HardwareSpec;
+use crate::hf_client::HfPoliteClient;
+use crate::inference::{
+    dequantize_slice, gelu_tanh, matmul_cpu_raw, GgmlDType, GgufModelFile, LocalLlm,
+};
+use crate::recommender::{assess_model, FitLevel};
+use std::fs::File;
+use std::io::Write;
+use std::path::PathBuf;
+
+fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = (bits & 0x007fffff) >> 13;
+    if exp <= 0 {
+        sign
+    } else if exp >= 31 {
+        sign | 0x7c00
+    } else {
+        sign | ((exp as u16) << 10) | (mant as u16)
+    }
+}
+
+fn make_deterministic_quant_matrix(dtype: GgmlDType, n: usize, k: usize) -> Vec<u8> {
+    let bs = dtype.block_size();
+    let ts = dtype.type_size();
+    let nb_per_row = k / bs;
+    let mut bytes = vec![0u8; n * nb_per_row * ts];
+    let mut seed = 0x1234_5678_9abc_def0u64 ^ (ts as u64);
+    let mut next_u8 = || -> u8 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 24) as u8
+    };
+
+    let d_h = f32_to_f16_bits(0.05).to_le_bytes();
+    let dmin_h = f32_to_f16_bits(0.02).to_le_bytes();
+
+    for row in 0..n {
+        for blk in 0..nb_per_row {
+            let off = (row * nb_per_row + blk) * ts;
+            let b = &mut bytes[off..off + ts];
+            match dtype {
+                GgmlDType::F32 => {
+                    let v = (((next_u8() as i32) - 128) as f32) * 0.01;
+                    b.copy_from_slice(&v.to_le_bytes());
+                }
+                GgmlDType::F16 => {
+                    let v = (((next_u8() as i32) - 128) as f32) * 0.01;
+                    b.copy_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+                }
+                GgmlDType::BF16 => {
+                    let v = (((next_u8() as i32) - 128) as f32) * 0.01;
+                    let bf = (v.to_bits() >> 16) as u16;
+                    b.copy_from_slice(&bf.to_le_bytes());
+                }
+                GgmlDType::Q4K | GgmlDType::Q5K => {
+                    b[0..2].copy_from_slice(&d_h);
+                    b[2..4].copy_from_slice(&dmin_h);
+                    for x in &mut b[4..] {
+                        *x = next_u8();
+                    }
+                }
+                GgmlDType::Q6K => {
+                    for x in &mut b[0..208] {
+                        *x = next_u8();
+                    }
+                    b[208..210].copy_from_slice(&d_h);
+                }
+                GgmlDType::Q3K => {
+                    for x in &mut b[0..108] {
+                        *x = next_u8();
+                    }
+                    b[108..110].copy_from_slice(&d_h);
+                }
+                GgmlDType::Q2K => {
+                    for x in &mut b[0..80] {
+                        *x = next_u8();
+                    }
+                    b[80..82].copy_from_slice(&d_h);
+                    b[82..84].copy_from_slice(&dmin_h);
+                }
+                GgmlDType::IQ4XS => {
+                    b[0..2].copy_from_slice(&d_h);
+                    for x in &mut b[2..] {
+                        *x = next_u8();
+                    }
+                }
+                GgmlDType::Q8_0 | GgmlDType::Q4_0 | GgmlDType::Q5_0 | GgmlDType::IQ4NL => {
+                    b[0..2].copy_from_slice(&d_h);
+                    for x in &mut b[2..] {
+                        *x = next_u8();
+                    }
+                }
+                GgmlDType::Q4_1 | GgmlDType::Q5_1 => {
+                    b[0..2].copy_from_slice(&d_h);
+                    b[2..4].copy_from_slice(&dmin_h);
+                    for x in &mut b[4..] {
+                        *x = next_u8();
+                    }
+                }
+                GgmlDType::MXFP4 => {
+                    b[0] = 124; // exponent ~ 0.0625
+                    for x in &mut b[1..] {
+                        *x = next_u8();
+                    }
+                }
+                GgmlDType::Q8_1 | GgmlDType::Q8K => {}
+            }
+        }
+    }
+    bytes
+}
+
+fn reference_matmul_f64(w_bytes: &[u8], dtype: GgmlDType, x: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
+    let mut w_f32 = vec![0.0f32; n * k];
+    dequantize_slice(w_bytes, dtype, &mut w_f32).expect("dequantize");
+    let mut out = vec![0.0f32; m * n];
+    for mi in 0..m {
+        for ni in 0..n {
+            let mut acc = 0.0f64;
+            for ki in 0..k {
+                acc += (w_f32[ni * k + ki] as f64) * (x[mi * k + ki] as f64);
+            }
+            out[mi * n + ni] = acc as f32;
+        }
+    }
+    out
+}
+
+#[test]
+fn test_all_quant_formats_cpu_and_cuda_ptx() {
+    let all_dtypes = [
+        GgmlDType::F32,
+        GgmlDType::F16,
+        GgmlDType::BF16,
+        GgmlDType::Q4_0,
+        GgmlDType::Q4_1,
+        GgmlDType::Q5_0,
+        GgmlDType::Q5_1,
+        GgmlDType::Q8_0,
+        GgmlDType::Q2K,
+        GgmlDType::Q3K,
+        GgmlDType::Q4K,
+        GgmlDType::Q5K,
+        GgmlDType::Q6K,
+        GgmlDType::IQ4NL,
+        GgmlDType::IQ4XS,
+        GgmlDType::MXFP4,
+    ];
+
+    let n = 16usize;
+    let k = 512usize; // multiplum av 256 og 32
+    let x_m3: Vec<f32> = (0..3 * k)
+        .map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.02)
+        .collect();
+
+    let cuda = CudaEngine::global();
+    println!(
+        "CUDA GPU for test: {:?}",
+        cuda.as_ref().map(|c| c.device_name.as_str())
+    );
+
+    for dtype in all_dtypes {
+        let w_bytes = make_deterministic_quant_matrix(dtype, n, k);
+        for m in [1usize, 3usize] {
+            let x = &x_m3[..m * k];
+            let ref_out = reference_matmul_f64(&w_bytes, dtype, x, m, n, k);
+            let cpu_out = matmul_cpu_raw(&w_bytes, dtype, x, m, n, k).expect("cpu matmul");
+
+            // Q8-aktiveringskvantisering på CPU har typisk liten feil (~1-2% av norm)
+            let max_ref = ref_out.iter().map(|v| v.abs()).fold(1e-3f32, f32::max);
+            let max_cpu_err = ref_out
+                .iter()
+                .zip(cpu_out.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_cpu_err / max_ref < 0.05,
+                "CPU AVX2 avvik for {:?} (m={}): max_err={} max_ref={}",
+                dtype,
+                m,
+                max_cpu_err,
+                max_ref
+            );
+
+            // Verifiser eksakt CUDA PTX-kjerne på ekte RTX 4060 GPU!
+            if let Some(ref c) = cuda {
+                let buf = c
+                    .try_upload_weight(&w_bytes, dtype)
+                    .unwrap_or_else(|| panic!("CUDA opplasting feilet for {:?}", dtype));
+                let gpu_out = c
+                    .matmul_batched(&buf, x, m, n, k)
+                    .unwrap_or_else(|| panic!("CUDA matmul feilet for {:?}", dtype));
+                let max_gpu_err = ref_out
+                    .iter()
+                    .zip(gpu_out.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_gpu_err / max_ref < 1e-3,
+                    "CUDA PTX avvik for {:?} (m={}): max_err={} max_ref={}",
+                    dtype,
+                    m,
+                    max_gpu_err,
+                    max_ref
+                );
+            }
+        }
+    }
+
+    // Verifiser fusjonerte CUDA GeGLU og GeGLU-split kjerner på live GPU!
+    if let Some(ref c) = cuda {
+        let n_embd = 256usize;
+        let n_ff = 256usize;
+        let x: Vec<f32> = (0..n_embd).map(|i| ((i as f32) - 128.0) * 0.01).collect();
+        let wg = make_deterministic_quant_matrix(GgmlDType::F32, n_ff, n_embd);
+        let wu = make_deterministic_quant_matrix(GgmlDType::F32, n_ff, n_embd);
+        let wd = make_deterministic_quant_matrix(GgmlDType::F32, n_embd, n_ff);
+
+        let bg = c.try_upload_weight(&wg, GgmlDType::F32).unwrap();
+        let bu = c.try_upload_weight(&wu, GgmlDType::F32).unwrap();
+        let bd = c.try_upload_weight(&wd, GgmlDType::F32).unwrap();
+
+        let gpu_geglu = c
+            .ffn_geglu_fused(&bg, &bu, &bd, &x, 1, n_embd, n_ff)
+            .expect("GPU geglu fused");
+
+        let g_ref = reference_matmul_f64(&wg, GgmlDType::F32, &x, 1, n_ff, n_embd);
+        let u_ref = reference_matmul_f64(&wu, GgmlDType::F32, &x, 1, n_ff, n_embd);
+        let h_ref: Vec<f32> = g_ref
+            .iter()
+            .zip(u_ref.iter())
+            .map(|(&g, &u)| gelu_tanh(g) * u)
+            .collect();
+        let cpu_ref = reference_matmul_f64(&wd, GgmlDType::F32, &h_ref, 1, n_embd, n_ff);
+
+        let err = gpu_geglu
+            .iter()
+            .zip(cpu_ref.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(err < 1e-3, "CUDA geglu_f32 avvik: {}", err);
+
+        // Test også sammenslått `ffn_gate_up_exps` (`geglu_split_f32`)
+        let mut w_gu = Vec::with_capacity(wg.len() + wu.len());
+        w_gu.extend_from_slice(&wg);
+        w_gu.extend_from_slice(&wu);
+        let b_gu = c.try_upload_weight(&w_gu, GgmlDType::F32).unwrap();
+        let gpu_split = c
+            .ffn_geglu_merged_fused_offset(&b_gu, 0, &bd, 0, &x, 1, n_embd, n_ff)
+            .expect("GPU geglu_split");
+        let err_split = gpu_split
+            .iter()
+            .zip(cpu_ref.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(err_split < 1e-3, "CUDA geglu_split_f32 avvik: {}", err_split);
+    }
+}
+
+// ============================================================================
+// MINIMAL GGUF v3 BYGGER FOR ENDE-TIL-ENDE GEMMA 4 PLE/SWA/KV-DELING & MoE TEST
+// ============================================================================
+
+enum KvOut {
+    U32(u32),
+    F32(f32),
+    Bool(bool),
+    Str(String),
+    U32Arr(Vec<u32>),
+    BoolArr(Vec<bool>),
+    StrArr(Vec<String>),
+}
+
+struct MiniGgufBuilder {
+    kvs: Vec<(String, KvOut)>,
+    tensors: Vec<(String, Vec<u64>, Vec<f32>)>, // dims i GGML-rekkefølge [inner, outer..]
+}
+
+impl MiniGgufBuilder {
+    fn new() -> Self {
+        Self {
+            kvs: Vec::new(),
+            tensors: Vec::new(),
+        }
+    }
+    fn kv(&mut self, k: &str, v: KvOut) {
+        self.kvs.push((k.to_string(), v));
+    }
+    fn tensor_f32(&mut self, name: &str, ggml_dims: Vec<u64>, vals: Vec<f32>) {
+        let count: u64 = ggml_dims.iter().product();
+        assert_eq!(count as usize, vals.len(), "Tensor {} lengdefeil", name);
+        self.tensors.push((name.to_string(), ggml_dims, vals));
+    }
+    fn write_to(&self, path: &PathBuf) {
+        let mut buf: Vec<u8> = Vec::new();
+        let write_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(self.tensors.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&(self.kvs.len() as u64).to_le_bytes());
+
+        for (k, v) in &self.kvs {
+            write_str(&mut buf, k);
+            match v {
+                KvOut::U32(x) => {
+                    buf.extend_from_slice(&4u32.to_le_bytes());
+                    buf.extend_from_slice(&x.to_le_bytes());
+                }
+                KvOut::F32(x) => {
+                    buf.extend_from_slice(&6u32.to_le_bytes());
+                    buf.extend_from_slice(&x.to_le_bytes());
+                }
+                KvOut::Bool(x) => {
+                    buf.extend_from_slice(&7u32.to_le_bytes());
+                    buf.push(if *x { 1 } else { 0 });
+                }
+                KvOut::Str(s) => {
+                    buf.extend_from_slice(&8u32.to_le_bytes());
+                    write_str(&mut buf, s);
+                }
+                KvOut::U32Arr(arr) => {
+                    buf.extend_from_slice(&9u32.to_le_bytes());
+                    buf.extend_from_slice(&4u32.to_le_bytes());
+                    buf.extend_from_slice(&(arr.len() as u64).to_le_bytes());
+                    for x in arr {
+                        buf.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                KvOut::BoolArr(arr) => {
+                    buf.extend_from_slice(&9u32.to_le_bytes());
+                    buf.extend_from_slice(&7u32.to_le_bytes());
+                    buf.extend_from_slice(&(arr.len() as u64).to_le_bytes());
+                    for x in arr {
+                        buf.push(if *x { 1 } else { 0 });
+                    }
+                }
+                KvOut::StrArr(arr) => {
+                    buf.extend_from_slice(&9u32.to_le_bytes());
+                    buf.extend_from_slice(&8u32.to_le_bytes());
+                    buf.extend_from_slice(&(arr.len() as u64).to_le_bytes());
+                    for s in arr {
+                        write_str(&mut buf, s);
+                    }
+                }
+            }
+        }
+
+        let mut rel_offset = 0u64;
+        for (name, dims, vals) in &self.tensors {
+            write_str(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.extend_from_slice(&0u32.to_le_bytes()); // F32
+            buf.extend_from_slice(&rel_offset.to_le_bytes());
+            let sz = (vals.len() * 4) as u64;
+            let padded = (sz + 31) & !31;
+            rel_offset += padded;
+        }
+
+        // Align data section to 32 bytes
+        let pad = (32 - (buf.len() % 32)) % 32;
+        buf.resize(buf.len() + pad, 0);
+
+        for (_, _, vals) in &self.tensors {
+            for &v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            let sz = vals.len() * 4;
+            let pad_t = (32 - (sz % 32)) % 32;
+            buf.resize(buf.len() + pad_t, 0);
+        }
+
+        let mut f = File::create(path).expect("create temp gguf");
+        f.write_all(&buf).expect("write temp gguf");
+    }
+}
+
+fn pseudo_weights(n: usize, seed_init: u64, scale: f32) -> Vec<f32> {
+    let mut s = seed_init | 1;
+    (0..n)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (((s >> 40) as f32) / ((1u32 << 24) as f32) - 0.5) * 2.0 * scale
+        })
+        .collect()
+}
+
+#[test]
+fn test_gemma4_ple_swa_kv_shared_pruning_and_prefix_cache() {
+    let path = std::env::temp_dir().join("test_gemma4_ple_mini.gguf");
+    let mut b = MiniGgufBuilder::new();
+    let n_vocab = 16usize;
+    let n_embd = 32usize;
+    let n_ple = 16usize;
+    let n_layers = 4usize;
+
+    b.kv("general.architecture", KvOut::Str("gemma4".into()));
+    b.kv("general.name", KvOut::Str("Gemma-4-Mini-Test".into()));
+    b.kv("gemma4.block_count", KvOut::U32(n_layers as u32));
+    b.kv("gemma4.context_length", KvOut::U32(131072));
+    b.kv("gemma4.embedding_length", KvOut::U32(n_embd as u32));
+    // Double-wide MLP på delte lag!
+    b.kv("gemma4.feed_forward_length", KvOut::U32Arr(vec![32, 32, 64, 64]));
+    b.kv("gemma4.attention.head_count", KvOut::U32(2));
+    b.kv("gemma4.attention.head_count_kv", KvOut::U32(1));
+    b.kv("gemma4.attention.key_length", KvOut::U32(32));
+    b.kv("gemma4.attention.value_length", KvOut::U32(32));
+    b.kv("gemma4.attention.key_length_swa", KvOut::U32(16));
+    b.kv("gemma4.attention.value_length_swa", KvOut::U32(16));
+    b.kv("gemma4.rope.dimension_count", KvOut::U32(32));
+    b.kv("gemma4.rope.dimension_count_swa", KvOut::U32(16));
+    b.kv("gemma4.rope.freq_base", KvOut::F32(1_000_000.0));
+    b.kv("gemma4.rope.freq_base_swa", KvOut::F32(10_000.0));
+    b.kv("gemma4.attention.layer_norm_rms_epsilon", KvOut::F32(1e-6));
+    b.kv("gemma4.attention.sliding_window", KvOut::U32(3));
+    b.kv(
+        "gemma4.attention.sliding_window_pattern",
+        KvOut::BoolArr(vec![true, false, true, false]),
+    );
+    b.kv("gemma4.attention.shared_kv_layers", KvOut::U32(2));
+    b.kv("gemma4.embedding_length_per_layer_input", KvOut::U32(n_ple as u32));
+    b.kv("gemma4.final_logit_softcapping", KvOut::F32(30.0));
+
+    // Innebygd Gemma 4-tokenizer-metadata
+    let vocab_strs: Vec<String> = vec![
+        "<pad>", "<eos>", "<bos>", "<unk>", "<mask>", "<|turn>", "<turn|>", "<|think|>",
+        "<|channel>", "<channel|>", "Hei", "▁verden", "▁Gemma", "▁4", "!", "\n",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    b.kv("tokenizer.ggml.model", KvOut::Str("gemma4".into()));
+    b.kv("tokenizer.ggml.tokens", KvOut::StrArr(vocab_strs));
+    b.kv("tokenizer.ggml.token_type", KvOut::U32Arr(vec![3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 1, 1, 1, 1, 1]));
+    b.kv("tokenizer.ggml.merges", KvOut::StrArr(vec![]));
+    b.kv("tokenizer.ggml.bos_token_id", KvOut::U32(2));
+    b.kv("tokenizer.ggml.eos_token_id", KvOut::U32(6));
+    b.kv("tokenizer.ggml.add_space_prefix", KvOut::Bool(false));
+
+    // Globale tensorer
+    b.tensor_f32("token_embd.weight", vec![n_embd as u64, n_vocab as u64], pseudo_weights(n_embd * n_vocab, 11, 0.2));
+    b.tensor_f32("output_norm.weight", vec![n_embd as u64], vec![1.0; n_embd]);
+    b.tensor_f32("per_layer_token_embd.weight", vec![(n_ple * n_layers) as u64, n_vocab as u64], pseudo_weights(n_ple * n_layers * n_vocab, 22, 0.15));
+    b.tensor_f32("per_layer_model_proj.weight", vec![n_embd as u64, (n_ple * n_layers) as u64], pseudo_weights(n_embd * n_ple * n_layers, 33, 0.1));
+    b.tensor_f32("per_layer_proj_norm.weight", vec![n_ple as u64], vec![1.0; n_ple]);
+    // Proportional RoPE: halvparten 1.0, halvparten 1e30
+    let mut rope_f = vec![1.0f32; 16];
+    for v in &mut rope_f[8..] {
+        *v = 1e30;
+    }
+    b.tensor_f32("rope_freqs.weight", vec![16], rope_f);
+
+    for il in 0..n_layers {
+        let p = format!("blk.{}", il);
+        let is_swa = il % 2 == 0;
+        let hd = if is_swa { 16 } else { 32 };
+        let n_ff = if il < 2 { 32 } else { 64 };
+        let s = (il as u64 + 1) * 100;
+
+        b.tensor_f32(&format!("{}.attn_norm.weight", p), vec![n_embd as u64], vec![1.0; n_embd]);
+        b.tensor_f32(&format!("{}.attn_q.weight", p), vec![n_embd as u64, (2 * hd) as u64], pseudo_weights(n_embd * 2 * hd, s + 1, 0.15));
+        if il < 2 {
+            b.tensor_f32(&format!("{}.attn_k.weight", p), vec![n_embd as u64, hd as u64], pseudo_weights(n_embd * hd, s + 2, 0.15));
+            b.tensor_f32(&format!("{}.attn_v.weight", p), vec![n_embd as u64, hd as u64], pseudo_weights(n_embd * hd, s + 3, 0.15));
+            b.tensor_f32(&format!("{}.attn_k_norm.weight", p), vec![hd as u64], vec![1.0; hd]);
+        }
+        b.tensor_f32(&format!("{}.attn_q_norm.weight", p), vec![hd as u64], vec![1.0; hd]);
+        b.tensor_f32(&format!("{}.attn_output.weight", p), vec![(2 * hd) as u64, n_embd as u64], pseudo_weights(2 * hd * n_embd, s + 4, 0.15));
+        b.tensor_f32(&format!("{}.post_attention_norm.weight", p), vec![n_embd as u64], vec![1.0; n_embd]);
+        b.tensor_f32(&format!("{}.ffn_norm.weight", p), vec![n_embd as u64], vec![1.0; n_embd]);
+        b.tensor_f32(&format!("{}.ffn_gate.weight", p), vec![n_embd as u64, n_ff as u64], pseudo_weights(n_embd * n_ff, s + 5, 0.15));
+        b.tensor_f32(&format!("{}.ffn_up.weight", p), vec![n_embd as u64, n_ff as u64], pseudo_weights(n_embd * n_ff, s + 6, 0.15));
+        b.tensor_f32(&format!("{}.ffn_down.weight", p), vec![n_ff as u64, n_embd as u64], pseudo_weights(n_ff * n_embd, s + 7, 0.15));
+        b.tensor_f32(&format!("{}.post_ffw_norm.weight", p), vec![n_embd as u64], vec![1.0; n_embd]);
+        b.tensor_f32(&format!("{}.inp_gate.weight", p), vec![n_embd as u64, n_ple as u64], pseudo_weights(n_embd * n_ple, s + 8, 0.15));
+        b.tensor_f32(&format!("{}.proj.weight", p), vec![n_ple as u64, n_embd as u64], pseudo_weights(n_ple * n_embd, s + 9, 0.15));
+        b.tensor_f32(&format!("{}.post_norm.weight", p), vec![n_embd as u64], vec![1.0; n_embd]);
+        b.tensor_f32(&format!("{}.layer_output_scale.weight", p), vec![1], vec![0.85]);
+    }
+
+    b.write_to(&path);
+
+    let gguf = GgufModelFile::open(&path).expect("open mini gemma4 gguf");
+    let mut engine = Gemma4NativeEngine::from_gguf(&gguf).expect("load Gemma4NativeEngine");
+
+    let seq = [2u32, 10, 11, 12, 13];
+    // 1. Sekvensiell 1-og-1 token (referanse uten pruning)
+    let mut seq_logits = Vec::new();
+    for (pos, &tok) in seq.iter().enumerate() {
+        seq_logits = engine.forward(&[tok], pos, true, None).expect("seq forward");
+    }
+    assert_eq!(seq_logits.len(), n_vocab);
+    for &v in &seq_logits {
+        assert!(v.is_finite() && v.abs() < 30.0, "Logit softcap feilet: {}", v);
+    }
+
+    // 2. Batchet prefill med KV-shared pruning (chunk 0 compute_logits=false + chunk 1 compute_logits=true)
+    engine.clear_state();
+    let empty = engine.forward(&seq[0..2], 0, false, None).expect("chunk 0");
+    assert!(empty.is_empty());
+    let batch_logits = engine.forward(&seq[2..], 2, true, None).expect("chunk 1");
+
+    let max_diff = seq_logits
+        .iter()
+        .zip(batch_logits.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff < 1e-4,
+        "Gemma 4 KV-shared prefill pruning avvek fra sekvensiell referanse: {}",
+        max_diff
+    );
+
+    // 3. Verifiser Prefix KV-Cache truncate + fortsettelse!
+    engine.truncate_kv_cache(3);
+    let reused_logits = engine.forward(&seq[3..], 3, true, None).expect("prefix reuse");
+    let reuse_diff = seq_logits
+        .iter()
+        .zip(reused_logits.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        reuse_diff < 1e-4,
+        "Gemma 4 Prefix KV-cache gjenbruk avvek: {}",
+        reuse_diff
+    );
+
+    // 4. Verifiser LocalLlm med innebygd GGUF-tokenizer (offline!) + EOS-sikkerhet (<bos>=2 er IKKE EOS!)
+    let llm = LocalLlm::load_optional_tokenizer(&path, None).expect("load LocalLlm offline");
+    assert_eq!(llm.architecture, "gemma4");
+    assert_eq!(llm.chat_style, ChatTemplateStyle::Gemma4);
+
+    let gguf_tok = GgufModelFile::open_with_tokenizer_meta(&path).unwrap();
+    let tok = crate::chat_template::build_tokenizer_from_gguf(&gguf_tok).unwrap();
+    let eos_ids = resolve_eos_token_ids(&gguf_tok, &tok, ChatTemplateStyle::Gemma4);
+    assert!(!eos_ids.contains(&2), "<bos> (token 2) må ALDRI være i EOS-listen!");
+    assert!(eos_ids.contains(&6), "<turn|> (token 6) må være i EOS-listen!");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn test_gemma4_moe_and_alternative_attention_v_equals_k() {
+    let path = std::env::temp_dir().join("test_gemma4_moe_mini.gguf");
+    let mut b = MiniGgufBuilder::new();
+    let n_vocab = 16usize;
+    let n_embd = 32usize;
+    let n_ff = 32usize;
+    let n_ff_exp = 16usize;
+    let n_expert = 4usize;
+    let n_layers = 2usize;
+
+    b.kv("general.architecture", KvOut::Str("gemma4".into()));
+    b.kv("general.name", KvOut::Str("Gemma-4-26B-A4B-Mini".into()));
+    b.kv("gemma4.block_count", KvOut::U32(n_layers as u32));
+    b.kv("gemma4.context_length", KvOut::U32(262144));
+    b.kv("gemma4.embedding_length", KvOut::U32(n_embd as u32));
+    b.kv("gemma4.feed_forward_length", KvOut::U32(n_ff as u32));
+    b.kv("gemma4.attention.head_count", KvOut::U32(2));
+    b.kv("gemma4.attention.head_count_kv", KvOut::U32Arr(vec![2, 1]));
+    b.kv("gemma4.attention.key_length", KvOut::U32(32));
+    b.kv("gemma4.attention.value_length", KvOut::U32(32));
+    b.kv("gemma4.attention.key_length_swa", KvOut::U32(16));
+    b.kv("gemma4.attention.value_length_swa", KvOut::U32(16));
+    b.kv("gemma4.rope.dimension_count", KvOut::U32(32));
+    b.kv("gemma4.rope.dimension_count_swa", KvOut::U32(16));
+    b.kv("gemma4.rope.freq_base", KvOut::F32(1_000_000.0));
+    b.kv("gemma4.rope.freq_base_swa", KvOut::F32(10_000.0));
+    b.kv("gemma4.attention.layer_norm_rms_epsilon", KvOut::F32(1e-6));
+    b.kv("gemma4.attention.sliding_window", KvOut::U32(4));
+    b.kv("gemma4.attention.sliding_window_pattern", KvOut::BoolArr(vec![true, false]));
+    b.kv("gemma4.attention.shared_kv_layers", KvOut::U32(0));
+    b.kv("gemma4.embedding_length_per_layer_input", KvOut::U32(0));
+    b.kv("gemma4.expert_count", KvOut::U32(n_expert as u32));
+    b.kv("gemma4.expert_used_count", KvOut::U32(2));
+    b.kv("gemma4.expert_feed_forward_length", KvOut::U32(n_ff_exp as u32));
+    b.kv("gemma4.final_logit_softcapping", KvOut::F32(30.0));
+
+    b.tensor_f32("token_embd.weight", vec![n_embd as u64, n_vocab as u64], pseudo_weights(n_embd * n_vocab, 44, 0.2));
+    b.tensor_f32("output_norm.weight", vec![n_embd as u64], vec![1.0; n_embd]);
+    b.tensor_f32("rope_freqs.weight", vec![16], vec![1.0; 16]);
+
+    for il in 0..n_layers {
+        let p = format!("blk.{}", il);
+        let is_swa = il == 0;
+        let hd = if is_swa { 16 } else { 32 };
+        let n_kv = if is_swa { 2 } else { 1 };
+        let s = (il as u64 + 10) * 100;
+
+        b.tensor_f32(&format!("{}.attn_norm.weight", p), vec![n_embd as u64], vec![1.0; n_embd]);
+        b.tensor_f32(&format!("{}.attn_q.weight", p), vec![n_embd as u64, (2 * hd) as u64], pseudo_weights(n_embd * 2 * hd, s + 1, 0.15));
+        b.tensor_f32(&format!("{}.attn_k.weight", p), vec![n_embd as u64, (n_kv * hd) as u64], pseudo_weights(n_embd * n_kv * hd, s + 2, 0.15));
+        if is_swa {
+            b.tensor_f32(&format!("{}.attn_v.weight", p), vec![n_embd as u64, (n_kv * hd) as u64], pseudo_weights(n_embd * n_kv * hd, s + 3, 0.15));
+        }
+        // Lag 1 har BEVISST ingen attn_v.weight -> tester Gemma 4 alternative attention (V = K)!
+        b.tensor_f32(&format!("{}.attn_q_norm.weight", p), vec![hd as u64], vec![1.0; hd]);
+        b.tensor_f32(&format!("{}.attn_k_norm.weight", p), vec![hd as u64], vec![1.0; hd]);
+        b.tensor_f32(&format!("{}.attn_output.weight", p), vec![(2 * hd) as u64, n_embd as u64], pseudo_weights(2 * hd * n_embd, s + 4, 0.15));
+        b.tensor_f32(&format!("{}.post_attention_norm.weight", p), vec![n_embd as u64], vec![1.0; n_embd]);
+
+        b.tensor_f32(&format!("{}.ffn_norm.weight", p), vec![n_embd as u64], vec![1.0; n_embd]);
+        b.tensor_f32(&format!("{}.ffn_gate.weight", p), vec![n_embd as u64, n_ff as u64], pseudo_weights(n_embd * n_ff, s + 5, 0.15));
+        b.tensor_f32(&format!("{}.ffn_up.weight", p), vec![n_embd as u64, n_ff as u64], pseudo_weights(n_embd * n_ff, s + 6, 0.15));
+        b.tensor_f32(&format!("{}.ffn_down.weight", p), vec![n_ff as u64, n_embd as u64], pseudo_weights(n_ff * n_embd, s + 7, 0.15));
+        b.tensor_f32(&format!("{}.post_ffw_norm.weight", p), vec![n_embd as u64], vec![1.0; n_embd]);
+
+        // MoE-tensorer (matcher 26B-A4B exact layout!)
+        b.tensor_f32(&format!("{}.ffn_gate_inp.weight", p), vec![n_embd as u64, n_expert as u64], pseudo_weights(n_embd * n_expert, s + 8, 0.2));
+        b.tensor_f32(&format!("{}.ffn_gate_inp.scale", p), vec![n_embd as u64], vec![1.1; n_embd]);
+        b.tensor_f32(&format!("{}.pre_ffw_norm_2.weight", p), vec![n_embd as u64], vec![1.0; n_embd]);
+        b.tensor_f32(&format!("{}.post_ffw_norm_1.weight", p), vec![n_embd as u64], vec![1.0; n_embd]);
+        b.tensor_f32(&format!("{}.post_ffw_norm_2.weight", p), vec![n_embd as u64], vec![1.0; n_embd]);
+        b.tensor_f32(
+            &format!("{}.ffn_gate_up_exps.weight", p),
+            vec![n_embd as u64, (2 * n_ff_exp) as u64, n_expert as u64],
+            pseudo_weights(n_embd * 2 * n_ff_exp * n_expert, s + 9, 0.15),
+        );
+        b.tensor_f32(
+            &format!("{}.ffn_down_exps.weight", p),
+            vec![n_ff_exp as u64, n_embd as u64, n_expert as u64],
+            pseudo_weights(n_ff_exp * n_embd * n_expert, s + 10, 0.15),
+        );
+        b.tensor_f32(&format!("{}.ffn_down_exps.scale", p), vec![n_expert as u64], vec![0.9, 1.0, 1.1, 0.95]);
+        b.tensor_f32(&format!("{}.layer_output_scale.weight", p), vec![1], vec![0.9]);
+    }
+
+    b.write_to(&path);
+
+    let gguf = GgufModelFile::open(&path).expect("open mini gemma4 moe");
+    let mut engine = Gemma4NativeEngine::from_gguf(&gguf).expect("load Gemma4 MoE");
+
+    let seq = [2u32, 4, 7];
+    let mut seq_logits = Vec::new();
+    for (pos, &tok) in seq.iter().enumerate() {
+        seq_logits = engine.forward(&[tok], pos, true, None).expect("seq moe");
+    }
+    engine.clear_state();
+    let batch_logits = engine.forward(&seq, 0, true, None).expect("batch moe");
+
+    let diff = seq_logits
+        .iter()
+        .zip(batch_logits.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(diff < 1e-4, "Gemma 4 MoE batch vs seq avvik: {}", diff);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn test_gemma4_chat_template_and_recommender() {
+    let msgs = vec![ChatMessage {
+        role: "user".into(),
+        content: "Hva er 2+2?".into(),
+    }];
+    let fast = format_conversation(
+        ChatTemplateStyle::Gemma4,
+        "gemma4",
+        "Gemma-4-E4B-It",
+        "Svar kort.",
+        &msgs,
+        true,
+    );
+    assert!(fast.starts_with("<bos><|turn>system\nSvar kort.<turn|>\n"));
+    assert!(fast.ends_with("<|turn>model\n<|channel>thought\n<channel|>"));
+
+    let thinking = format_conversation(
+        ChatTemplateStyle::Gemma4,
+        "gemma4",
+        "Gemma-4-E4B-It",
+        "Svar kort.",
+        &msgs,
+        false,
+    );
+    assert!(thinking.starts_with("<bos><|turn>system\n<|think|>\nSvar kort.<turn|>\n"));
+    assert!(thinking.ends_with("<|turn>model\n<|channel>thought\n"));
+    assert_eq!(
+        strip_thinking_blocks("<|channel>thought\nTenker...<channel|>4"),
+        "4"
+    );
+
+    // Test recommender for 8 GB RTX 4060 + 32 GB RAM
+    let hw = HardwareSpec {
+        cpu_brand: "Test CPU".into(),
+        cpu_cores: 16,
+        total_ram_gb: 32.0,
+        available_ram_gb: 22.0,
+        gpu_name: "RTX 4060".into(),
+        dedicated_vram_gb: 8.0,
+    };
+    let curated = HfPoliteClient::curated_models();
+    let e2b = curated.iter().find(|m| m.id == "unsloth/gemma-4-E2B-it-GGUF").unwrap();
+    let e4b = curated.iter().find(|m| m.id == "unsloth/gemma-4-E4B-it-GGUF").unwrap();
+    let moe = curated.iter().find(|m| m.id == "unsloth/gemma-4-26B-A4B-it-GGUF").unwrap();
+
+    assert_eq!(assess_model(e2b, &hw).fit_level, FitLevel::FullGpuOffload);
+    assert_eq!(assess_model(e4b, &hw).fit_level, FitLevel::FullGpuOffload);
+    assert_eq!(assess_model(moe, &hw).fit_level, FitLevel::PartialGpuRam);
+}
