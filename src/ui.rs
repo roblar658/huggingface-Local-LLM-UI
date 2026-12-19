@@ -117,6 +117,7 @@ pub struct HfAssistantApp {
     use_context: bool,
     enable_ocr_paste: bool,
     ocr_mode: crate::ocr::OcrMode,
+    render_math: bool,
     auto_evaluate_and_continue: bool,
     attached_images: Vec<AttachedImage>,
     next_image_id: usize,
@@ -132,6 +133,7 @@ pub struct HfAssistantApp {
 impl HfAssistantApp {
     pub fn new(cc: &eframe::CreationContext<'_>, tokio_handle: tokio::runtime::Handle) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        crate::math_render::install_math_fonts(&cc.egui_ctx);
 
         let (event_tx, event_rx) = channel();
         let resource_governor = Arc::new(ResourceGovernor::new());
@@ -187,6 +189,7 @@ impl HfAssistantApp {
             use_context: true,
             enable_ocr_paste: true,
             ocr_mode: crate::ocr::OcrMode::AutoHybrid,
+            render_math: true,
             auto_evaluate_and_continue: true,
             attached_images: Vec::new(),
             next_image_id: 1,
@@ -1702,6 +1705,13 @@ impl HfAssistantApp {
                 )
                 .color(egui::Color32::from_gray(230)),
             );
+            ui.checkbox(
+                &mut self.render_math,
+                egui::RichText::new(
+                    "Mattevisning (∑): Vis LaTeX-formler ($$...$$, $...$, \\[...\\], \\(...\\)) som ekte matematiske symboler, brøker, integraler og røtter",
+                )
+                .color(egui::Color32::from_gray(230)),
+            );
         });
 
         ui.add_space(6.0);
@@ -1840,6 +1850,14 @@ impl HfAssistantApp {
             }
 
             ui.checkbox(
+                &mut self.render_math,
+                egui::RichText::new("∑ Mattevisning").color(egui::Color32::WHITE),
+            )
+            .on_hover_text(
+                "Viser LaTeX-formler ($$...$$, $...$, \\[...\\], \\(...\\)) som ekte matematiske symboler, brøker, integraler og røtter.\nSkru av for å se rå LaTeX-utskrift.",
+            );
+
+            ui.checkbox(
                 &mut self.auto_evaluate_and_continue,
                 egui::RichText::new("Fullfør avkutt").color(egui::Color32::WHITE),
             )
@@ -1939,21 +1957,19 @@ impl HfAssistantApp {
                                 egui::Color32::from_rgb(255, 215, 0),
                                 format!("{} Prosesserer kontekst og klargjør svar...", hourglass),
                             );
-                        } else if is_last && self.is_generating {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(format!("{} {}", msg, hourglass))
-                                        .color(egui::Color32::WHITE),
-                                )
-                                .wrap(),
-                            );
                         } else {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(msg).color(egui::Color32::WHITE),
-                                )
-                                .wrap()
-                                .selectable(true),
+                            let use_math = self.render_math && sender != "System";
+                            let stream_suf = if is_last && self.is_generating {
+                                Some(hourglass)
+                            } else {
+                                None
+                            };
+                            crate::math_render::render_chat_message(
+                                ui,
+                                msg,
+                                use_math,
+                                stream_suf,
+                                idx,
                             );
                         }
                     });

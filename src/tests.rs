@@ -1204,3 +1204,101 @@ fn test_ocr_2d_spatial_distance_preservation_and_box_fusion() {
         plines[0]
     );
 }
+
+#[test]
+fn test_latex_math_parser_blocks_and_2d_rendering() {
+    use crate::math_render::{
+        install_math_fonts, latex_to_unicode, needs_2d_rendering, parse_latex_math,
+        parse_message_blocks, render_chat_message, InlineSpan, MathNode, MessageBlock,
+    };
+
+    // 1. Brukerens nøyaktige eksempel: $$\int \frac{1}{x} \, dx = \ln|x| + C$$
+    let sample = "Den ubestemte integralen er:\n\n$$\\int \\frac{1}{x} \\, dx = \\ln|x| + C$$\n\nder $C \\in \\mathbb{R}$ er en konstant.";
+    let blocks = parse_message_blocks(sample);
+    assert_eq!(blocks.len(), 3, "Forventet 3 blokker (tekst, display-matte, tekst), fikk {:?}", blocks);
+    match &blocks[1] {
+        MessageBlock::DisplayMath { raw_latex } => {
+            assert_eq!(raw_latex, r"\int \frac{1}{x} \, dx = \ln|x| + C");
+            let ast = parse_latex_math(raw_latex);
+            assert!(needs_2d_rendering(&ast), "Integral + brøk skal tegnes i ekte 2D!");
+            if let MathNode::Row(ref items) = ast {
+                assert!(matches!(&items[0], MathNode::BigOp { symbol, .. } if symbol == "∫"));
+                assert!(matches!(&items[1], MathNode::Frac { draw_bar: true, .. }));
+            } else {
+                panic!("Forventet MathNode::Row, fikk {:?}", ast);
+            }
+            let uni = latex_to_unicode(raw_latex);
+            assert!(uni.contains('∫') && uni.contains("ln") && uni.contains("|x|") && uni.contains('C'));
+        }
+        other => panic!("Forventet DisplayMath, fikk {:?}", other),
+    }
+
+    // Inline matte i avsnitt 3
+    if let MessageBlock::Paragraph(ref spans) = blocks[2] {
+        assert!(spans.iter().any(|s| matches!(s, InlineSpan::InlineMath { raw_latex } if raw_latex == r"C \in \mathbb{R}")));
+    } else {
+        panic!("Forventet Paragraph i blokk 2");
+    }
+
+    // 2. Valuta ($50 og $100), kodeblokker (```) og uferdig strømming må IKKE ødelegges!
+    let currency = "Prisen er $50 eller $100, eller $5–$10 i rabatt.";
+    let c_blocks = parse_message_blocks(currency);
+    assert_eq!(c_blocks.len(), 1);
+    if let MessageBlock::Paragraph(ref spans) = c_blocks[0] {
+        assert!(!spans.iter().any(|s| matches!(s, InlineSpan::InlineMath { .. })), "Valuta ble feiltolket som matte: {:?}", spans);
+    }
+
+    let code_msg = "Her er bash:\n```bash\necho $$ $HOME\n```\nOg formelen \\[\\sum_{i=1}^{n} i = \\frac{n(n+1)}{2}\\]";
+    let cb = parse_message_blocks(code_msg);
+    assert!(cb.iter().any(|b| matches!(b, MessageBlock::CodeBlock { lang, code } if lang == "bash" && code.contains("$HOME"))));
+    assert!(cb.iter().any(|b| matches!(b, MessageBlock::DisplayMath { raw_latex } if raw_latex.contains(r"\sum_{i=1}^{n}"))));
+
+    let streaming_unclosed = "Utregning: $$\\int \\frac{1}{";
+    let st_blocks = parse_message_blocks(streaming_unclosed);
+    assert_eq!(st_blocks.len(), 1);
+    assert!(matches!(st_blocks[0], MessageBlock::Paragraph(_)));
+
+    // 3. Avanserte matteuttrykk (andregradsformel, sum, grenseverdi, matrise, cases, greske symboler)
+    let quad = parse_latex_math(r"x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}");
+    assert!(needs_2d_rendering(&quad));
+    let quad_u = latex_to_unicode(r"x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}");
+    assert!(quad_u.contains('±') && quad_u.contains('√') && quad_u.contains('²'));
+
+    let sum_ast = parse_latex_math(r"\sum_{i=1}^{n} i^2");
+    assert!(matches!(
+        sum_ast,
+        MathNode::Row(ref v) if matches!(v[0], MathNode::Scripts { limits_above_below: true, .. })
+    ));
+
+    let lim_ast = parse_latex_math(r"\lim_{x \to 0} \frac{\sin x}{x} = 1");
+    assert!(needs_2d_rendering(&lim_ast));
+    assert!(latex_to_unicode(r"\forall x \in \mathbb{R}, \alpha \le \beta \implies x^2 \ge 0")
+        .contains("∀"));
+    let mat_ast = parse_latex_math(r"f(x) = \begin{cases} x^2 & x \ge 0 \\ -x & x < 0 \end{cases}");
+    assert!(needs_2d_rendering(&mat_ast));
+
+    // 4. Headless egui 2D-paint røyktest (både render_math=true OG render_math=false!)
+    let ctx = eframe::egui::Context::default();
+    install_math_fonts(&ctx);
+    let rich_msg = "Her er en test:\n\n$$\\int \\frac{1}{x} \\, dx = \\ln|x| + C$$\n\nOg andregradsformelen $x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}$ samt enkel matte $\\alpha + \\beta \\le \\gamma$.\n\n\\[\\sum_{k=1}^{n} \\frac{1}{k^2} = \\frac{\\pi^2}{6}\\]\n\n$$f(x) = \\begin{cases} x^2 & x \\ge 0 \\\\ -x & x < 0 \\end{cases}$$";
+
+    let out_math = ctx.run(eframe::egui::RawInput::default(), |ctx| {
+        eframe::egui::CentralPanel::default().show(ctx, |ui| {
+            render_chat_message(ui, rich_msg, true, None, 1);
+        });
+    });
+    assert!(
+        !out_math.shapes.is_empty(),
+        "Forventet tegnede 2D matte-former når render_math=true"
+    );
+
+    let out_raw = ctx.run(eframe::egui::RawInput::default(), |ctx| {
+        eframe::egui::CentralPanel::default().show(ctx, |ui| {
+            render_chat_message(ui, rich_msg, false, None, 2);
+        });
+    });
+    assert!(
+        !out_raw.shapes.is_empty(),
+        "Forventet rå tekst-rendering når render_math=false"
+    );
+}

@@ -5,6 +5,7 @@ mod gpu;
 mod hardware;
 mod hf_client;
 mod inference;
+mod math_render;
 mod ocr;
 mod recommender;
 mod ui;
