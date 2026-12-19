@@ -20,25 +20,36 @@ use tokenizers::Tokenizer;
 #[cfg(windows)]
 mod mmap {
     use anyhow::{bail, Result};
+    use std::ffi::c_void;
     use std::fs::File;
     use std::os::windows::io::AsRawHandle;
+    use std::sync::OnceLock;
 
     const PAGE_READONLY: u32 = 0x02;
     const FILE_MAP_READ: u32 = 0x0004;
 
+    #[repr(C)]
+    struct Win32MemoryRangeEntry {
+        virtual_address: *const c_void,
+        number_of_bytes: usize,
+    }
+
+    type FnPrefetchVirtualMemory =
+        unsafe extern "system" fn(*mut c_void, usize, *const Win32MemoryRangeEntry, u32) -> i32;
+
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateFileMappingW(
-            hFile: *mut core::ffi::c_void,
-            lpFileMappingAttributes: *const core::ffi::c_void,
+            hFile: *mut c_void,
+            lpFileMappingAttributes: *const c_void,
             flProtect: u32,
             dwMaximumSizeHigh: u32,
             dwMaximumSizeLow: u32,
             lpName: *const u16,
-        ) -> *mut core::ffi::c_void;
+        ) -> *mut c_void;
 
         fn MapViewOfFile(
-            hFileMappingObject: *mut core::ffi::c_void,
+            hFileMappingObject: *mut c_void,
             dwDesiredAccess: u32,
             dwFileOffsetHigh: u32,
             dwFileOffsetLow: u32,
@@ -46,13 +57,33 @@ mod mmap {
         ) -> *const u8;
 
         fn UnmapViewOfFile(lpBaseAddress: *const u8) -> i32;
-        fn CloseHandle(hObject: *mut core::ffi::c_void) -> i32;
+        fn CloseHandle(hObject: *mut c_void) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetModuleHandleA(lpModuleName: *const u8) -> *mut c_void;
+        fn GetProcAddress(hModule: *mut c_void, lpProcName: *const u8) -> *mut c_void;
+    }
+
+    static PREFETCH_FN: OnceLock<Option<FnPrefetchVirtualMemory>> = OnceLock::new();
+
+    fn get_prefetch_fn() -> Option<FnPrefetchVirtualMemory> {
+        *PREFETCH_FN.get_or_init(|| unsafe {
+            let hmod = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
+            if hmod.is_null() {
+                return None;
+            }
+            let p = GetProcAddress(hmod, b"PrefetchVirtualMemory\0".as_ptr());
+            if p.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*mut c_void, FnPrefetchVirtualMemory>(p))
+            }
+        })
     }
 
     pub struct MmapFile {
         ptr: *const u8,
         len: usize,
-        mapping_handle: *mut core::ffi::c_void,
+        mapping_handle: *mut c_void,
         _file: File,
     }
 
@@ -66,7 +97,7 @@ mod mmap {
                 bail!("Kan ikke minnekartlegge en tom GGUF-fil");
             }
             unsafe {
-                let raw_handle = file.as_raw_handle() as *mut core::ffi::c_void;
+                let raw_handle = file.as_raw_handle() as *mut c_void;
                 let mapping = CreateFileMappingW(
                     raw_handle,
                     std::ptr::null(),
@@ -95,6 +126,24 @@ mod mmap {
         #[inline(always)]
         pub fn as_slice(&self) -> &[u8] {
             unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+
+        /// Sender ikke-blokkerende OS-hint om å forhåndslaste CPU-lagets sider i RAM
+        /// (ideelt mens GPU-lagene kjører, slik at CPU slipper page-faults ved overgangen!).
+        pub fn prefetch_range(&self, offset: usize, byte_len: usize) {
+            if byte_len == 0 || offset >= self.len {
+                return;
+            }
+            let clamped = byte_len.min(self.len - offset);
+            if let Some(prefetch) = get_prefetch_fn() {
+                unsafe {
+                    let entry = Win32MemoryRangeEntry {
+                        virtual_address: self.ptr.add(offset) as *const c_void,
+                        number_of_bytes: clamped,
+                    };
+                    let _ = prefetch(GetCurrentProcess(), 1, &entry, 0);
+                }
+            }
         }
     }
 
@@ -835,7 +884,298 @@ impl GenerationStats {
     }
 }
 
-/// Kjør CPU AVX2/FMA matmul på vilkårlig byte-slice av en kvantisert vektmatrise `[n, k]`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CpuQuantFamily {
+    Q8K,
+    Q8_0,
+    DirectF32,
+    FallbackDequant,
+}
+
+#[inline(always)]
+fn cpu_quant_family(dtype: GgmlDType) -> CpuQuantFamily {
+    match dtype {
+        GgmlDType::Q4K | GgmlDType::Q6K | GgmlDType::Q5K | GgmlDType::IQ4XS => CpuQuantFamily::Q8K,
+        GgmlDType::Q8_0
+        | GgmlDType::Q4_0
+        | GgmlDType::Q4_1
+        | GgmlDType::Q5_0
+        | GgmlDType::Q5_1
+        | GgmlDType::IQ4NL
+        | GgmlDType::MXFP4 => CpuQuantFamily::Q8_0,
+        GgmlDType::F16 | GgmlDType::BF16 | GgmlDType::F32 => CpuQuantFamily::DirectF32,
+        _ => CpuQuantFamily::FallbackDequant,
+    }
+}
+
+#[inline(always)]
+unsafe fn dot_row_q8k(dtype: GgmlDType, w_row: &[u8], x_row: &[BlockQ8K]) -> f32 {
+    match dtype {
+        GgmlDType::Q4K => vec_dot_q4k_q8k_avx2(w_row, x_row),
+        GgmlDType::Q6K => vec_dot_q6k_q8k_avx2(w_row, x_row),
+        GgmlDType::Q5K => vec_dot_q5k_q8k_avx2(w_row, x_row),
+        GgmlDType::IQ4XS => vec_dot_iq4xs_q8k_avx2(w_row, x_row),
+        _ => unreachable!(),
+    }
+}
+
+#[inline(always)]
+unsafe fn dot_2row_q8k(
+    dtype: GgmlDType,
+    w0: &[u8],
+    w1: &[u8],
+    x_row: &[BlockQ8K],
+) -> (f32, f32) {
+    match dtype {
+        GgmlDType::Q4K => vec_dot_q4k_q8k_2row_avx2(w0, w1, x_row),
+        GgmlDType::Q6K => vec_dot_q6k_q8k_2row_avx2(w0, w1, x_row),
+        GgmlDType::Q5K => vec_dot_q5k_q8k_2row_avx2(w0, w1, x_row),
+        GgmlDType::IQ4XS => vec_dot_iq4xs_q8k_2row_avx2(w0, w1, x_row),
+        _ => unreachable!(),
+    }
+}
+
+#[inline(always)]
+unsafe fn dot_row_q8_0(dtype: GgmlDType, w_row: &[u8], x_row: &[BlockQ8_0]) -> f32 {
+    match dtype {
+        GgmlDType::Q8_0 => vec_dot_q8_0_q8_0_avx2(w_row, x_row),
+        GgmlDType::Q4_0 => vec_dot_q4_0_q8_0_avx2(w_row, x_row),
+        GgmlDType::Q4_1 => vec_dot_q4_1_q8_0_avx2(w_row, x_row),
+        GgmlDType::Q5_0 => vec_dot_q5_0_q8_0_avx2(w_row, x_row),
+        GgmlDType::Q5_1 => vec_dot_q5_1_q8_0_avx2(w_row, x_row),
+        GgmlDType::IQ4NL => vec_dot_iq4nl_q8_0_avx2(w_row, x_row),
+        GgmlDType::MXFP4 => vec_dot_mxfp4_q8_0_avx2(w_row, x_row),
+        _ => unreachable!(),
+    }
+}
+
+#[inline(always)]
+unsafe fn dot_2row_q8_0(
+    dtype: GgmlDType,
+    w0: &[u8],
+    w1: &[u8],
+    x_row: &[BlockQ8_0],
+) -> (f32, f32) {
+    match dtype {
+        GgmlDType::Q8_0 => vec_dot_q8_0_q8_0_2row_avx2(w0, w1, x_row),
+        GgmlDType::Q4_0 => vec_dot_q4_0_q8_0_2row_avx2(w0, w1, x_row),
+        GgmlDType::Q5_1 => vec_dot_q5_1_q8_0_2row_avx2(w0, w1, x_row),
+        GgmlDType::IQ4NL => vec_dot_iq4nl_q8_0_2row_avx2(w0, w1, x_row),
+        GgmlDType::MXFP4 => vec_dot_mxfp4_q8_0_2row_avx2(w0, w1, x_row),
+        GgmlDType::Q4_1 => (
+            vec_dot_q4_1_q8_0_avx2(w0, x_row),
+            vec_dot_q4_1_q8_0_avx2(w1, x_row),
+        ),
+        GgmlDType::Q5_0 => (
+            vec_dot_q5_0_q8_0_avx2(w0, x_row),
+            vec_dot_q5_0_q8_0_avx2(w1, x_row),
+        ),
+        _ => unreachable!(),
+    }
+}
+
+#[inline(always)]
+unsafe fn dot_row_direct_f32(dtype: GgmlDType, w_row: &[u8], x_row: &[f32]) -> f32 {
+    match dtype {
+        GgmlDType::F16 => vec_dot_f16_f32_avx2(w_row, x_row),
+        GgmlDType::BF16 => vec_dot_bf16_f32_avx2(w_row, x_row),
+        GgmlDType::F32 => vec_dot_f32_bytes_avx2(w_row, x_row),
+        _ => unreachable!(),
+    }
+}
+
+/// Forhåndskvantisert input-cache (slik at Q/K/V, Gate/Up og 8 MoE-eksperter kun kvantiserer `x` ÉN gang!).
+struct PreQuantInput<'a> {
+    x_f32: &'a [f32],
+    x_q8k: Option<Vec<BlockQ8K>>,
+    x_q8_0: Option<Vec<BlockQ8_0>>,
+    k: usize,
+}
+
+impl<'a> PreQuantInput<'a> {
+    fn new(x_f32: &'a [f32], m: usize, k: usize, dtypes: &[GgmlDType]) -> Self {
+        let mut need_q8k = false;
+        let mut need_q8_0 = false;
+        for &dt in dtypes {
+            match cpu_quant_family(dt) {
+                CpuQuantFamily::Q8K => need_q8k = true,
+                CpuQuantFamily::Q8_0 => need_q8_0 = true,
+                _ => {}
+            }
+        }
+        let x_q8k = if need_q8k && k % 256 == 0 {
+            let nb = k / 256;
+            let mut buf = vec![BlockQ8K::zeroed(); m * nb];
+            for m_idx in 0..m {
+                quantize_row_q8_k(
+                    &x_f32[m_idx * k..(m_idx + 1) * k],
+                    &mut buf[m_idx * nb..(m_idx + 1) * nb],
+                );
+            }
+            Some(buf)
+        } else {
+            None
+        };
+        let x_q8_0 = if need_q8_0 && k % 32 == 0 {
+            let nb = k / 32;
+            let mut buf = vec![BlockQ8_0::zeroed(); m * nb];
+            for m_idx in 0..m {
+                quantize_row_q8_0(
+                    &x_f32[m_idx * k..(m_idx + 1) * k],
+                    &mut buf[m_idx * nb..(m_idx + 1) * nb],
+                );
+            }
+            Some(buf)
+        } else {
+            None
+        };
+        Self {
+            x_f32,
+            x_q8k,
+            x_q8_0,
+            k,
+        }
+    }
+
+    #[inline(always)]
+    fn dot_2rows_1tok(
+        &self,
+        w_bytes: &[u8],
+        dtype: GgmlDType,
+        row_bytes: usize,
+        col: usize,
+        dequant_buf: &mut Vec<f32>,
+    ) -> (f32, f32) {
+        let w0 = &w_bytes[col * row_bytes..(col + 1) * row_bytes];
+        let w1 = &w_bytes[(col + 1) * row_bytes..(col + 2) * row_bytes];
+        match cpu_quant_family(dtype) {
+            CpuQuantFamily::Q8K => {
+                if let Some(ref q8k) = self.x_q8k {
+                    return unsafe { dot_2row_q8k(dtype, w0, w1, q8k) };
+                }
+            }
+            CpuQuantFamily::Q8_0 => {
+                if let Some(ref q8_0) = self.x_q8_0 {
+                    return unsafe { dot_2row_q8_0(dtype, w0, w1, q8_0) };
+                }
+            }
+            CpuQuantFamily::DirectF32 => {
+                return unsafe {
+                    (
+                        dot_row_direct_f32(dtype, w0, self.x_f32),
+                        dot_row_direct_f32(dtype, w1, self.x_f32),
+                    )
+                };
+            }
+            CpuQuantFamily::FallbackDequant => {}
+        }
+        if dequant_buf.len() < self.k {
+            dequant_buf.resize(self.k, 0.0);
+        }
+        let _ = dequantize_slice(w0, dtype, &mut dequant_buf[..self.k]);
+        let r0 = unsafe { vec_dot_f32_avx2(&dequant_buf[..self.k], self.x_f32) };
+        let _ = dequantize_slice(w1, dtype, &mut dequant_buf[..self.k]);
+        let r1 = unsafe { vec_dot_f32_avx2(&dequant_buf[..self.k], self.x_f32) };
+        (r0, r1)
+    }
+
+    #[inline(always)]
+    fn dot_1row_1tok(
+        &self,
+        w_bytes: &[u8],
+        dtype: GgmlDType,
+        row_bytes: usize,
+        col: usize,
+        dequant_buf: &mut Vec<f32>,
+    ) -> f32 {
+        let w0 = &w_bytes[col * row_bytes..(col + 1) * row_bytes];
+        match cpu_quant_family(dtype) {
+            CpuQuantFamily::Q8K => {
+                if let Some(ref q8k) = self.x_q8k {
+                    return unsafe { dot_row_q8k(dtype, w0, q8k) };
+                }
+            }
+            CpuQuantFamily::Q8_0 => {
+                if let Some(ref q8_0) = self.x_q8_0 {
+                    return unsafe { dot_row_q8_0(dtype, w0, q8_0) };
+                }
+            }
+            CpuQuantFamily::DirectF32 => {
+                return unsafe { dot_row_direct_f32(dtype, w0, self.x_f32) };
+            }
+            CpuQuantFamily::FallbackDequant => {}
+        }
+        if dequant_buf.len() < self.k {
+            dequant_buf.resize(self.k, 0.0);
+        }
+        let _ = dequantize_slice(w0, dtype, &mut dequant_buf[..self.k]);
+        unsafe { vec_dot_f32_avx2(&dequant_buf[..self.k], self.x_f32) }
+    }
+}
+
+/// Kjører CPU AVX2+FMA+F16C matmul på pre-kvantisert 1-token `Q8_K`-vektor direkte inn i `out`.
+fn matmul_cpu_q8k_1tok_into(
+    w_bytes: &[u8],
+    dtype: GgmlDType,
+    x_q8k: &[BlockQ8K],
+    row_bytes: usize,
+    out: &mut [f32],
+) {
+    out.par_chunks_mut(64)
+        .enumerate()
+        .for_each(|(chunk_idx, out_chunk)| {
+            let base_col = chunk_idx * 64;
+            let len = out_chunk.len();
+            let mut i = 0;
+            while i + 1 < len {
+                let col = base_col + i;
+                let w0 = &w_bytes[col * row_bytes..(col + 1) * row_bytes];
+                let w1 = &w_bytes[(col + 1) * row_bytes..(col + 2) * row_bytes];
+                let (r0, r1) = unsafe { dot_2row_q8k(dtype, w0, w1, x_q8k) };
+                out_chunk[i] = r0;
+                out_chunk[i + 1] = r1;
+                i += 2;
+            }
+            if i < len {
+                let col = base_col + i;
+                let w0 = &w_bytes[col * row_bytes..(col + 1) * row_bytes];
+                out_chunk[i] = unsafe { dot_row_q8k(dtype, w0, x_q8k) };
+            }
+        });
+}
+
+/// Kjører CPU AVX2+FMA+F16C matmul på pre-kvantisert 1-token `Q8_0`-vektor direkte inn i `out`.
+fn matmul_cpu_q8_0_1tok_into(
+    w_bytes: &[u8],
+    dtype: GgmlDType,
+    x_q8_0: &[BlockQ8_0],
+    row_bytes: usize,
+    out: &mut [f32],
+) {
+    out.par_chunks_mut(64)
+        .enumerate()
+        .for_each(|(chunk_idx, out_chunk)| {
+            let base_col = chunk_idx * 64;
+            let len = out_chunk.len();
+            let mut i = 0;
+            while i + 1 < len {
+                let col = base_col + i;
+                let w0 = &w_bytes[col * row_bytes..(col + 1) * row_bytes];
+                let w1 = &w_bytes[(col + 1) * row_bytes..(col + 2) * row_bytes];
+                let (r0, r1) = unsafe { dot_2row_q8_0(dtype, w0, w1, x_q8_0) };
+                out_chunk[i] = r0;
+                out_chunk[i + 1] = r1;
+                i += 2;
+            }
+            if i < len {
+                let col = base_col + i;
+                let w0 = &w_bytes[col * row_bytes..(col + 1) * row_bytes];
+                out_chunk[i] = unsafe { dot_row_q8_0(dtype, w0, x_q8_0) };
+            }
+        });
+}
+
+/// Kjør CPU AVX2+FMA+F16C matmul på vilkårlig byte-slice av en kvantisert vektmatrise `[n, k]`.
 pub(crate) fn matmul_cpu_raw(
     w_bytes: &[u8],
     dtype: GgmlDType,
@@ -844,40 +1184,29 @@ pub(crate) fn matmul_cpu_raw(
     n: usize,
     k: usize,
 ) -> Result<Vec<f32>> {
-    let row_bytes = (k / dtype.block_size()) * dtype.type_size();
     let mut out = vec![0.0f32; m * n];
+    matmul_cpu_raw_into(w_bytes, dtype, x, m, n, k, &mut out)?;
+    Ok(out)
+}
 
-    match dtype {
-        GgmlDType::Q4K | GgmlDType::Q6K | GgmlDType::Q5K | GgmlDType::IQ4XS => {
+pub(crate) fn matmul_cpu_raw_into(
+    w_bytes: &[u8],
+    dtype: GgmlDType,
+    x: &[f32],
+    m: usize,
+    n: usize,
+    k: usize,
+    out: &mut [f32],
+) -> Result<()> {
+    let row_bytes = (k / dtype.block_size()) * dtype.type_size();
+    let pq = PreQuantInput::new(x, m, k, &[dtype]);
+
+    match cpu_quant_family(dtype) {
+        CpuQuantFamily::Q8K if pq.x_q8k.is_some() => {
+            let x_q8k = pq.x_q8k.as_ref().unwrap();
             let nb = k / 256;
-            let mut x_q8k = vec![BlockQ8K::zeroed(); m * nb];
-            for m_idx in 0..m {
-                quantize_row_q8_k(
-                    &x[m_idx * k..(m_idx + 1) * k],
-                    &mut x_q8k[m_idx * nb..(m_idx + 1) * nb],
-                );
-            }
-
             if m == 1 {
-                let x_row = &x_q8k[0..nb];
-                out.par_chunks_mut(64)
-                    .enumerate()
-                    .for_each(|(chunk_idx, out_chunk)| {
-                        let base_col = chunk_idx * 64;
-                        for (i, dst) in out_chunk.iter_mut().enumerate() {
-                            let col = base_col + i;
-                            let w_row = &w_bytes[col * row_bytes..(col + 1) * row_bytes];
-                            *dst = unsafe {
-                                match dtype {
-                                    GgmlDType::Q4K => vec_dot_q4k_q8k_avx2(w_row, x_row),
-                                    GgmlDType::Q6K => vec_dot_q6k_q8k_avx2(w_row, x_row),
-                                    GgmlDType::Q5K => vec_dot_q5k_q8k_avx2(w_row, x_row),
-                                    GgmlDType::IQ4XS => vec_dot_iq4xs_q8k_avx2(w_row, x_row),
-                                    _ => unreachable!(),
-                                }
-                            };
-                        }
-                    });
+                matmul_cpu_q8k_1tok_into(w_bytes, dtype, &x_q8k[0..nb], row_bytes, &mut out[..n]);
             } else {
                 let mut out_nm = vec![0.0f32; n * m];
                 out_nm
@@ -886,21 +1215,25 @@ pub(crate) fn matmul_cpu_raw(
                     .for_each(|(chunk_idx, chunk)| {
                         let base_col = chunk_idx * 32;
                         let cols_in_chunk = chunk.len() / m;
-                        for c in 0..cols_in_chunk {
+                        let mut c = 0;
+                        while c + 1 < cols_in_chunk {
                             let col = base_col + c;
-                            let w_row = &w_bytes[col * row_bytes..(col + 1) * row_bytes];
-                            let dst_col = &mut chunk[c * m..(c + 1) * m];
+                            let w0 = &w_bytes[col * row_bytes..(col + 1) * row_bytes];
+                            let w1 = &w_bytes[(col + 1) * row_bytes..(col + 2) * row_bytes];
                             for m_idx in 0..m {
                                 let x_row = &x_q8k[m_idx * nb..(m_idx + 1) * nb];
-                                dst_col[m_idx] = unsafe {
-                                    match dtype {
-                                        GgmlDType::Q4K => vec_dot_q4k_q8k_avx2(w_row, x_row),
-                                        GgmlDType::Q6K => vec_dot_q6k_q8k_avx2(w_row, x_row),
-                                        GgmlDType::Q5K => vec_dot_q5k_q8k_avx2(w_row, x_row),
-                                        GgmlDType::IQ4XS => vec_dot_iq4xs_q8k_avx2(w_row, x_row),
-                                        _ => unreachable!(),
-                                    }
-                                };
+                                let (r0, r1) = unsafe { dot_2row_q8k(dtype, w0, w1, x_row) };
+                                chunk[c * m + m_idx] = r0;
+                                chunk[(c + 1) * m + m_idx] = r1;
+                            }
+                            c += 2;
+                        }
+                        if c < cols_in_chunk {
+                            let col = base_col + c;
+                            let w0 = &w_bytes[col * row_bytes..(col + 1) * row_bytes];
+                            for m_idx in 0..m {
+                                let x_row = &x_q8k[m_idx * nb..(m_idx + 1) * nb];
+                                chunk[c * m + m_idx] = unsafe { dot_row_q8k(dtype, w0, x_row) };
                             }
                         }
                     });
@@ -912,42 +1245,61 @@ pub(crate) fn matmul_cpu_raw(
                 }
             }
         }
-        GgmlDType::Q8_0
-        | GgmlDType::Q4_0
-        | GgmlDType::Q4_1
-        | GgmlDType::Q5_0
-        | GgmlDType::Q5_1
-        | GgmlDType::IQ4NL
-        | GgmlDType::MXFP4 => {
+        CpuQuantFamily::Q8_0 if pq.x_q8_0.is_some() => {
+            let x_q8_0 = pq.x_q8_0.as_ref().unwrap();
             let nb = k / 32;
-            let mut x_q8_0 = vec![BlockQ8_0::zeroed(); m * nb];
-            for m_idx in 0..m {
-                quantize_row_q8_0(
-                    &x[m_idx * k..(m_idx + 1) * k],
-                    &mut x_q8_0[m_idx * nb..(m_idx + 1) * nb],
-                );
-            }
             if m == 1 {
-                let x_row = &x_q8_0[0..nb];
-                out.par_chunks_mut(64)
+                matmul_cpu_q8_0_1tok_into(w_bytes, dtype, &x_q8_0[0..nb], row_bytes, &mut out[..n]);
+            } else {
+                let mut out_nm = vec![0.0f32; n * m];
+                out_nm
+                    .par_chunks_mut(m * 32)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        let base_col = chunk_idx * 32;
+                        let cols_in_chunk = chunk.len() / m;
+                        let mut c = 0;
+                        while c + 1 < cols_in_chunk {
+                            let col = base_col + c;
+                            let w0 = &w_bytes[col * row_bytes..(col + 1) * row_bytes];
+                            let w1 = &w_bytes[(col + 1) * row_bytes..(col + 2) * row_bytes];
+                            for m_idx in 0..m {
+                                let x_row = &x_q8_0[m_idx * nb..(m_idx + 1) * nb];
+                                let (r0, r1) = unsafe { dot_2row_q8_0(dtype, w0, w1, x_row) };
+                                chunk[c * m + m_idx] = r0;
+                                chunk[(c + 1) * m + m_idx] = r1;
+                            }
+                            c += 2;
+                        }
+                        if c < cols_in_chunk {
+                            let col = base_col + c;
+                            let w0 = &w_bytes[col * row_bytes..(col + 1) * row_bytes];
+                            for m_idx in 0..m {
+                                let x_row = &x_q8_0[m_idx * nb..(m_idx + 1) * nb];
+                                chunk[c * m + m_idx] = unsafe { dot_row_q8_0(dtype, w0, x_row) };
+                            }
+                        }
+                    });
+                for m_idx in 0..m {
+                    let dst_row = &mut out[m_idx * n..(m_idx + 1) * n];
+                    for col in 0..n {
+                        dst_row[col] = out_nm[col * m + m_idx];
+                    }
+                }
+            }
+        }
+        CpuQuantFamily::DirectF32 => {
+            if m == 1 {
+                let x_row = &x[0..k];
+                out[..n]
+                    .par_chunks_mut(64)
                     .enumerate()
                     .for_each(|(chunk_idx, out_chunk)| {
                         let base_col = chunk_idx * 64;
                         for (i, dst) in out_chunk.iter_mut().enumerate() {
                             let col = base_col + i;
                             let w_row = &w_bytes[col * row_bytes..(col + 1) * row_bytes];
-                            *dst = unsafe {
-                                match dtype {
-                                    GgmlDType::Q8_0 => vec_dot_q8_0_q8_0_avx2(w_row, x_row),
-                                    GgmlDType::Q4_0 => vec_dot_q4_0_q8_0_avx2(w_row, x_row),
-                                    GgmlDType::Q4_1 => vec_dot_q4_1_q8_0_avx2(w_row, x_row),
-                                    GgmlDType::Q5_0 => vec_dot_q5_0_q8_0_avx2(w_row, x_row),
-                                    GgmlDType::Q5_1 => vec_dot_q5_1_q8_0_avx2(w_row, x_row),
-                                    GgmlDType::IQ4NL => vec_dot_iq4nl_q8_0_avx2(w_row, x_row),
-                                    GgmlDType::MXFP4 => vec_dot_mxfp4_q8_0_avx2(w_row, x_row),
-                                    _ => unreachable!(),
-                                }
-                            };
+                            *dst = unsafe { dot_row_direct_f32(dtype, w_row, x_row) };
                         }
                     });
             } else {
@@ -963,19 +1315,8 @@ pub(crate) fn matmul_cpu_raw(
                             let w_row = &w_bytes[col * row_bytes..(col + 1) * row_bytes];
                             let dst_col = &mut chunk[c * m..(c + 1) * m];
                             for m_idx in 0..m {
-                                let x_row = &x_q8_0[m_idx * nb..(m_idx + 1) * nb];
-                                dst_col[m_idx] = unsafe {
-                                    match dtype {
-                                        GgmlDType::Q8_0 => vec_dot_q8_0_q8_0_avx2(w_row, x_row),
-                                        GgmlDType::Q4_0 => vec_dot_q4_0_q8_0_avx2(w_row, x_row),
-                                        GgmlDType::Q4_1 => vec_dot_q4_1_q8_0_avx2(w_row, x_row),
-                                        GgmlDType::Q5_0 => vec_dot_q5_0_q8_0_avx2(w_row, x_row),
-                                        GgmlDType::Q5_1 => vec_dot_q5_1_q8_0_avx2(w_row, x_row),
-                                        GgmlDType::IQ4NL => vec_dot_iq4nl_q8_0_avx2(w_row, x_row),
-                                        GgmlDType::MXFP4 => vec_dot_mxfp4_q8_0_avx2(w_row, x_row),
-                                        _ => unreachable!(),
-                                    }
-                                };
+                                let x_row = &x[m_idx * k..(m_idx + 1) * k];
+                                dst_col[m_idx] = unsafe { dot_row_direct_f32(dtype, w_row, x_row) };
                             }
                         }
                     });
@@ -990,7 +1331,8 @@ pub(crate) fn matmul_cpu_raw(
         _ => {
             if m == 1 {
                 let x_row = &x[0..k];
-                out.par_chunks_mut(64)
+                out[..n]
+                    .par_chunks_mut(64)
                     .enumerate()
                     .for_each(|(chunk_idx, out_chunk)| {
                         let base_col = chunk_idx * 64;
@@ -1032,6 +1374,363 @@ pub(crate) fn matmul_cpu_raw(
         }
     }
 
+    Ok(())
+}
+
+/// Kjører flere CPU-matriser som deler samme input `x` i ÉN samlet Rayon-pass og kun ÉN kvantisering av `x`!
+fn matmul_group_cpu_same_input(
+    weights: &[&MmapWeight],
+    x: &[f32],
+    m: usize,
+    k: usize,
+) -> Result<Vec<Vec<f32>>> {
+    if weights.is_empty() {
+        return Ok(Vec::new());
+    }
+    if weights.len() == 1 {
+        let w = weights[0];
+        return Ok(vec![matmul_cpu_raw(w.bytes(), w.dtype, x, m, w.dims[0], k)?]);
+    }
+
+    let dtypes: Vec<GgmlDType> = weights.iter().map(|w| w.dtype).collect();
+    let pq = PreQuantInput::new(x, m, k, &dtypes);
+
+    if m == 1 {
+        // Én samlet Rayon-barriere på tvers av alle matriser (f.eks. Q + K + V)
+        // Gir langt bedre lastbalansering for små GQA K/V-matriser og kutter barriere-overhead med 3x!
+        let mut ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(weights.len());
+        let mut total_rows = 0usize;
+        for w in weights {
+            let n = w.dims[0];
+            let rb = (k / w.dtype.block_size()) * w.dtype.type_size();
+            ranges.push((total_rows, n, rb));
+            total_rows += n;
+        }
+        let mut flat = vec![0.0f32; total_rows];
+        flat.par_chunks_mut(64)
+            .enumerate()
+            .for_each(|(chunk_idx, out_chunk)| {
+                let mut global_row = chunk_idx * 64;
+                let mut local_i = 0usize;
+                let chunk_len = out_chunk.len();
+                let mut deq_buf = Vec::new();
+                while local_i < chunk_len {
+                    // Finn hvilken vektmatrise `global_row` tilhører
+                    let mut m_idx = 0usize;
+                    while m_idx + 1 < ranges.len()
+                        && global_row >= ranges[m_idx].0 + ranges[m_idx].1
+                    {
+                        m_idx += 1;
+                    }
+                    let (start, n, rb) = ranges[m_idx];
+                    let w = weights[m_idx];
+                    let w_bytes = w.bytes();
+                    let w_row_idx = global_row - start;
+                    let avail = (n - w_row_idx).min(chunk_len - local_i);
+                    let mut j = 0usize;
+                    while j + 1 < avail {
+                        let (r0, r1) =
+                            pq.dot_2rows_1tok(w_bytes, w.dtype, rb, w_row_idx + j, &mut deq_buf);
+                        out_chunk[local_i + j] = r0;
+                        out_chunk[local_i + j + 1] = r1;
+                        j += 2;
+                    }
+                    if j < avail {
+                        out_chunk[local_i + j] =
+                            pq.dot_1row_1tok(w_bytes, w.dtype, rb, w_row_idx + j, &mut deq_buf);
+                    }
+                    local_i += avail;
+                    global_row += avail;
+                }
+            });
+
+        let mut results = Vec::with_capacity(weights.len());
+        for (start, n, _) in ranges {
+            results.push(flat[start..start + n].to_vec());
+        }
+        Ok(results)
+    } else {
+        // Multi-token prefill: gjenbruk pre-kvantisert `pq` for alle matriser uten å re-kvantisere `x`!
+        let mut results = Vec::with_capacity(weights.len());
+        for w in weights {
+            let n = w.dims[0];
+            let rb = (k / w.dtype.block_size()) * w.dtype.type_size();
+            let w_bytes = w.bytes();
+            let mut out = vec![0.0f32; m * n];
+            let mut out_nm = vec![0.0f32; n * m];
+            match cpu_quant_family(w.dtype) {
+                CpuQuantFamily::Q8K if pq.x_q8k.is_some() => {
+                    let x_q8k = pq.x_q8k.as_ref().unwrap();
+                    let nb = k / 256;
+                    out_nm.par_chunks_mut(m * 32).enumerate().for_each(|(ci, ch)| {
+                        let base_col = ci * 32;
+                        let cols = ch.len() / m;
+                        let mut c = 0;
+                        while c + 1 < cols {
+                            let col = base_col + c;
+                            let w0 = &w_bytes[col * rb..(col + 1) * rb];
+                            let w1 = &w_bytes[(col + 1) * rb..(col + 2) * rb];
+                            for mi in 0..m {
+                                let xr = &x_q8k[mi * nb..(mi + 1) * nb];
+                                let (r0, r1) = unsafe { dot_2row_q8k(w.dtype, w0, w1, xr) };
+                                ch[c * m + mi] = r0;
+                                ch[(c + 1) * m + mi] = r1;
+                            }
+                            c += 2;
+                        }
+                        if c < cols {
+                            let col = base_col + c;
+                            let w0 = &w_bytes[col * rb..(col + 1) * rb];
+                            for mi in 0..m {
+                                let xr = &x_q8k[mi * nb..(mi + 1) * nb];
+                                ch[c * m + mi] = unsafe { dot_row_q8k(w.dtype, w0, xr) };
+                            }
+                        }
+                    });
+                }
+                CpuQuantFamily::Q8_0 if pq.x_q8_0.is_some() => {
+                    let x_q8_0 = pq.x_q8_0.as_ref().unwrap();
+                    let nb = k / 32;
+                    out_nm.par_chunks_mut(m * 32).enumerate().for_each(|(ci, ch)| {
+                        let base_col = ci * 32;
+                        let cols = ch.len() / m;
+                        let mut c = 0;
+                        while c + 1 < cols {
+                            let col = base_col + c;
+                            let w0 = &w_bytes[col * rb..(col + 1) * rb];
+                            let w1 = &w_bytes[(col + 1) * rb..(col + 2) * rb];
+                            for mi in 0..m {
+                                let xr = &x_q8_0[mi * nb..(mi + 1) * nb];
+                                let (r0, r1) = unsafe { dot_2row_q8_0(w.dtype, w0, w1, xr) };
+                                ch[c * m + mi] = r0;
+                                ch[(c + 1) * m + mi] = r1;
+                            }
+                            c += 2;
+                        }
+                        if c < cols {
+                            let col = base_col + c;
+                            let w0 = &w_bytes[col * rb..(col + 1) * rb];
+                            for mi in 0..m {
+                                let xr = &x_q8_0[mi * nb..(mi + 1) * nb];
+                                ch[c * m + mi] = unsafe { dot_row_q8_0(w.dtype, w0, xr) };
+                            }
+                        }
+                    });
+                }
+                _ => {
+                    matmul_cpu_raw_into(w_bytes, w.dtype, x, m, n, k, &mut out)?;
+                    results.push(out);
+                    continue;
+                }
+            }
+            for mi in 0..m {
+                let dst = &mut out[mi * n..(mi + 1) * n];
+                for col in 0..n {
+                    dst[col] = out_nm[col * m + mi];
+                }
+            }
+            results.push(out);
+        }
+        Ok(results)
+    }
+}
+
+/// Felles hybrid dispatcher for N matriser med samme input `x`:
+/// - Alle på GPU -> 1 samlet PCIe-batch (`matmul_group_same_input`)
+/// - Delt GPU + CPU (grenselag!) -> asynkron GPU-kjøring overlappet 100 % med CPU-kjøring!
+/// - Alle på CPU -> 1 kvantisering + 1 samlet Rayon-pass!
+fn matmul_group_hybrid(
+    weights: &[&MmapWeight],
+    x: &[f32],
+    m: usize,
+    k: usize,
+) -> Result<Vec<Vec<f32>>> {
+    let mut gpu_indices: Vec<usize> = Vec::with_capacity(weights.len());
+    let mut cpu_indices: Vec<usize> = Vec::with_capacity(weights.len());
+    for (i, w) in weights.iter().enumerate() {
+        if w.gpu_buf.is_some() {
+            gpu_indices.push(i);
+        } else {
+            cpu_indices.push(i);
+        }
+    }
+
+    if cpu_indices.is_empty() {
+        if let Some(cuda) = crate::gpu::CudaEngine::global() {
+            let targets: Vec<(&crate::gpu::CudaWeightBuffer, usize)> = weights
+                .iter()
+                .map(|w| (w.gpu_buf.as_ref().unwrap().as_ref(), w.dims[0]))
+                .collect();
+            if let Some(res) = cuda.matmul_group_same_input(&targets, x, m, k) {
+                if res.len() == weights.len() {
+                    return Ok(res);
+                }
+            }
+        }
+        return matmul_group_cpu_same_input(weights, x, m, k);
+    }
+
+    if gpu_indices.is_empty() {
+        return matmul_group_cpu_same_input(weights, x, m, k);
+    }
+
+    // EKTE GPU+CPU-OVERLAPP på delte grenselag!
+    if let Some(cuda) = crate::gpu::CudaEngine::global() {
+        let targets: Vec<(&crate::gpu::CudaWeightBuffer, usize)> = gpu_indices
+            .iter()
+            .map(|&i| (weights[i].gpu_buf.as_ref().unwrap().as_ref(), weights[i].dims[0]))
+            .collect();
+        let cpu_weights: Vec<&MmapWeight> = cpu_indices.iter().map(|&i| weights[i]).collect();
+
+        if let Some(gpu_job) = cuda.begin_matmul_group_async(&targets, x, m, k) {
+            // CPU kjører mens GPU jobber i bakgrunnen!
+            let cpu_res = matmul_group_cpu_same_input(&cpu_weights, x, m, k)?;
+            if let Some(gpu_flat) = gpu_job.finish() {
+                let mut out: Vec<Option<Vec<f32>>> = vec![None; weights.len()];
+                let mut off = 0usize;
+                for &gi in &gpu_indices {
+                    let cnt = m * weights[gi].dims[0];
+                    out[gi] = Some(gpu_flat[off..off + cnt].to_vec());
+                    off += cnt;
+                }
+                for (&ci, v) in cpu_indices.iter().zip(cpu_res.into_iter()) {
+                    out[ci] = Some(v);
+                }
+                return Ok(out.into_iter().map(|o| o.unwrap()).collect());
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(weights.len());
+    for w in weights {
+        out.push(w.matmul_batched(x, m, k)?);
+    }
+    Ok(out)
+}
+
+/// L1-fusjonert CPU FFN (`GeGLU` / `SwiGLU`) for 1-token dekoding:
+/// - Kvantiserer `ffn_in` kun ÉN gang (i stedet for to!)
+/// - Beregner `gate` + `up` + parallell `gelu_tanh`/`silu` + parallell L1-kvantisering av mellomvektoren
+///   i ÉN Rayon-barriere (0 mellomliggende `gate`/`up` Vec-allokeringer!)
+/// - Kjører rett inn i `w_down` med 2-raders AVX2+F16C-kjerne!
+fn ffn_gated_cpu_1tok(
+    w_gate: &MmapWeight,
+    w_up: &MmapWeight,
+    w_down: &MmapWeight,
+    ffn_in: &[f32],
+    n_embd: usize,
+    use_gelu: bool,
+) -> Result<Vec<f32>> {
+    let ffn_inter = w_gate.dims[0];
+    let g_bytes = w_gate.bytes();
+    let u_bytes = w_up.bytes();
+    let d_bytes = w_down.bytes();
+    let g_rb = (n_embd / w_gate.dtype.block_size()) * w_gate.dtype.type_size();
+    let u_rb = (n_embd / w_up.dtype.block_size()) * w_up.dtype.type_size();
+    let d_rb = (ffn_inter / w_down.dtype.block_size()) * w_down.dtype.type_size();
+    let pq = PreQuantInput::new(ffn_in, 1, n_embd, &[w_gate.dtype, w_up.dtype]);
+
+    let mut out = vec![0.0f32; n_embd];
+
+    match cpu_quant_family(w_down.dtype) {
+        CpuQuantFamily::Q8K if ffn_inter % 256 == 0 => {
+            let nb_down = ffn_inter / 256;
+            let mut inter_q8k = vec![BlockQ8K::zeroed(); nb_down];
+            inter_q8k
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(blk_idx, q_blk)| {
+                    let base = blk_idx * 256;
+                    let mut act = [0.0f32; 256];
+                    let mut deq = Vec::new();
+                    let mut r = 0;
+                    while r < 256 {
+                        let (g0, g1) =
+                            pq.dot_2rows_1tok(g_bytes, w_gate.dtype, g_rb, base + r, &mut deq);
+                        let (u0, u1) =
+                            pq.dot_2rows_1tok(u_bytes, w_up.dtype, u_rb, base + r, &mut deq);
+                        if use_gelu {
+                            act[r] = gelu_tanh(g0) * u0;
+                            act[r + 1] = gelu_tanh(g1) * u1;
+                        } else {
+                            act[r] = silu(g0) * u0;
+                            act[r + 1] = silu(g1) * u1;
+                        }
+                        r += 2;
+                    }
+                    quantize_row_q8_k(&act, std::slice::from_mut(q_blk));
+                });
+            matmul_cpu_q8k_1tok_into(d_bytes, w_down.dtype, &inter_q8k, d_rb, &mut out);
+        }
+        CpuQuantFamily::Q8_0 if ffn_inter % 32 == 0 => {
+            let nb_down = ffn_inter / 32;
+            let mut inter_q8_0 = vec![BlockQ8_0::zeroed(); nb_down];
+            inter_q8_0
+                .par_chunks_mut(8)
+                .enumerate()
+                .for_each(|(chunk_idx, q_chunk)| {
+                    let chunk_base = chunk_idx * 256;
+                    let mut deq = Vec::new();
+                    for (sub, q_blk) in q_chunk.iter_mut().enumerate() {
+                        let base = chunk_base + sub * 32;
+                        let mut act = [0.0f32; 32];
+                        let mut r = 0;
+                        while r < 32 {
+                            let (g0, g1) =
+                                pq.dot_2rows_1tok(g_bytes, w_gate.dtype, g_rb, base + r, &mut deq);
+                            let (u0, u1) =
+                                pq.dot_2rows_1tok(u_bytes, w_up.dtype, u_rb, base + r, &mut deq);
+                            if use_gelu {
+                                act[r] = gelu_tanh(g0) * u0;
+                                act[r + 1] = gelu_tanh(g1) * u1;
+                            } else {
+                                act[r] = silu(g0) * u0;
+                                act[r + 1] = silu(g1) * u1;
+                            }
+                            r += 2;
+                        }
+                        quantize_row_q8_0(&act, std::slice::from_mut(q_blk));
+                    }
+                });
+            matmul_cpu_q8_0_1tok_into(d_bytes, w_down.dtype, &inter_q8_0, d_rb, &mut out);
+        }
+        _ => {
+            let mut inter = vec![0.0f32; ffn_inter];
+            inter
+                .par_chunks_mut(64)
+                .enumerate()
+                .for_each(|(ci, chunk)| {
+                    let base = ci * 64;
+                    let mut deq = Vec::new();
+                    let mut r = 0;
+                    while r + 1 < chunk.len() {
+                        let (g0, g1) =
+                            pq.dot_2rows_1tok(g_bytes, w_gate.dtype, g_rb, base + r, &mut deq);
+                        let (u0, u1) =
+                            pq.dot_2rows_1tok(u_bytes, w_up.dtype, u_rb, base + r, &mut deq);
+                        if use_gelu {
+                            chunk[r] = gelu_tanh(g0) * u0;
+                            chunk[r + 1] = gelu_tanh(g1) * u1;
+                        } else {
+                            chunk[r] = silu(g0) * u0;
+                            chunk[r + 1] = silu(g1) * u1;
+                        }
+                        r += 2;
+                    }
+                    if r < chunk.len() {
+                        let g0 = pq.dot_1row_1tok(g_bytes, w_gate.dtype, g_rb, base + r, &mut deq);
+                        let u0 = pq.dot_1row_1tok(u_bytes, w_up.dtype, u_rb, base + r, &mut deq);
+                        chunk[r] = if use_gelu {
+                            gelu_tanh(g0) * u0
+                        } else {
+                            silu(g0) * u0
+                        };
+                    }
+                });
+            matmul_cpu_raw_into(d_bytes, w_down.dtype, &inter, 1, n_embd, ffn_inter, &mut out)?;
+        }
+    }
+
     Ok(out)
 }
 
@@ -1054,8 +1753,45 @@ impl MmapWeight {
         }
     }
 
+    /// Laster opp kun et sammenhengende prefiks `0..prefix_bytes` til GPU VRAM
+    /// (brukes til delvis ekspert-offloading på grenselag i Gemma 4 26B-A4B MoE!).
+    pub fn try_promote_prefix_to_gpu(&mut self, prefix_bytes: usize) -> bool {
+        if prefix_bytes == 0 || prefix_bytes > self.byte_len {
+            return false;
+        }
+        let Some(cuda) = crate::gpu::CudaEngine::global() else {
+            return false;
+        };
+        if !cuda.supports_dtype(self.dtype) || !cuda.can_safely_alloc(prefix_bytes) {
+            return false;
+        }
+        if let Some(buf) = cuda.try_upload_weight(&self.bytes()[..prefix_bytes], self.dtype) {
+            self.gpu_buf = Some(buf);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn evict_from_gpu(&mut self) {
         self.gpu_buf = None;
+    }
+
+    /// Sender ikke-blokkerende Windows `PrefetchVirtualMemory`-hint hvis vekten ligger på CPU.
+    #[inline]
+    pub fn prefetch_to_ram(&self) {
+        if self.gpu_buf.is_none() {
+            self.mmap.prefetch_range(self.abs_offset, self.byte_len);
+        }
+    }
+
+    /// Prefetcher en spesifikk byte-del av en 3D MoE-eksperttensor på CPU (f.eks. eksperter >= gpu_expert_count).
+    #[inline]
+    pub fn prefetch_subrange_to_ram(&self, rel_offset: usize, byte_len: usize) {
+        if byte_len > 0 && rel_offset < self.byte_len {
+            let clamped = byte_len.min(self.byte_len - rel_offset);
+            self.mmap.prefetch_range(self.abs_offset + rel_offset, clamped);
+        }
     }
 
     #[inline(always)]
@@ -1101,6 +1837,34 @@ impl MmapWeight {
         matmul_cpu_raw(self.bytes(), self.dtype, x, m, n, k)
     }
 
+    #[allow(dead_code)]
+    pub fn matmul_batched_into(
+        &self,
+        x: &[f32],
+        m: usize,
+        k: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
+        let n = self.dims[0];
+        let w_k = self.dims[1];
+        if k != w_k {
+            bail!(
+                "Dimensjonsfeil i matmul_batched_into: X har k={}, men W har [{}, {}]",
+                k,
+                n,
+                w_k
+            );
+        }
+        if let Some(ref gpu_buf) = self.gpu_buf {
+            if let Some(cuda) = crate::gpu::CudaEngine::global() {
+                if cuda.matmul_batched_offset_into(gpu_buf, 0, x, out, m, n, k) {
+                    return Ok(());
+                }
+            }
+        }
+        matmul_cpu_raw_into(self.bytes(), self.dtype, x, m, n, k, out)
+    }
+
     pub fn matmul_pair_same_input(
         w1: &Self,
         w2: &Self,
@@ -1108,19 +1872,10 @@ impl MmapWeight {
         m: usize,
         k: usize,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
-        if let (Some(ref b1), Some(ref b2)) = (&w1.gpu_buf, &w2.gpu_buf) {
-            if let Some(cuda) = crate::gpu::CudaEngine::global() {
-                let targets = [(b1.as_ref(), w1.dims[0]), (b2.as_ref(), w2.dims[0])];
-                if let Some(mut res) = cuda.matmul_group_same_input(&targets, x, m, k) {
-                    if res.len() == 2 {
-                        let r2 = res.pop().unwrap();
-                        let r1 = res.pop().unwrap();
-                        return Ok((r1, r2));
-                    }
-                }
-            }
-        }
-        Ok((w1.matmul_batched(x, m, k)?, w2.matmul_batched(x, m, k)?))
+        let mut res = matmul_group_hybrid(&[w1, w2], x, m, k)?;
+        let r2 = res.pop().unwrap();
+        let r1 = res.pop().unwrap();
+        Ok((r1, r2))
     }
 
     pub fn matmul_triple_same_input(
@@ -1131,29 +1886,11 @@ impl MmapWeight {
         m: usize,
         k: usize,
     ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
-        if let (Some(ref b1), Some(ref b2), Some(ref b3)) = (&w1.gpu_buf, &w2.gpu_buf, &w3.gpu_buf)
-        {
-            if let Some(cuda) = crate::gpu::CudaEngine::global() {
-                let targets = [
-                    (b1.as_ref(), w1.dims[0]),
-                    (b2.as_ref(), w2.dims[0]),
-                    (b3.as_ref(), w3.dims[0]),
-                ];
-                if let Some(mut res) = cuda.matmul_group_same_input(&targets, x, m, k) {
-                    if res.len() == 3 {
-                        let r3 = res.pop().unwrap();
-                        let r2 = res.pop().unwrap();
-                        let r1 = res.pop().unwrap();
-                        return Ok((r1, r2, r3));
-                    }
-                }
-            }
-        }
-        Ok((
-            w1.matmul_batched(x, m, k)?,
-            w2.matmul_batched(x, m, k)?,
-            w3.matmul_batched(x, m, k)?,
-        ))
+        let mut res = matmul_group_hybrid(&[w1, w2, w3], x, m, k)?;
+        let r3 = res.pop().unwrap();
+        let r2 = res.pop().unwrap();
+        let r1 = res.pop().unwrap();
+        Ok((r1, r2, r3))
     }
 
     pub fn matmul_quad_same_input(
@@ -1165,33 +1902,12 @@ impl MmapWeight {
         m: usize,
         k: usize,
     ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> {
-        if let (Some(ref b1), Some(ref b2), Some(ref b3), Some(ref b4)) =
-            (&w1.gpu_buf, &w2.gpu_buf, &w3.gpu_buf, &w4.gpu_buf)
-        {
-            if let Some(cuda) = crate::gpu::CudaEngine::global() {
-                let targets = [
-                    (b1.as_ref(), w1.dims[0]),
-                    (b2.as_ref(), w2.dims[0]),
-                    (b3.as_ref(), w3.dims[0]),
-                    (b4.as_ref(), w4.dims[0]),
-                ];
-                if let Some(mut res) = cuda.matmul_group_same_input(&targets, x, m, k) {
-                    if res.len() == 4 {
-                        let r4 = res.pop().unwrap();
-                        let r3 = res.pop().unwrap();
-                        let r2 = res.pop().unwrap();
-                        let r1 = res.pop().unwrap();
-                        return Ok((r1, r2, r3, r4));
-                    }
-                }
-            }
-        }
-        Ok((
-            w1.matmul_batched(x, m, k)?,
-            w2.matmul_batched(x, m, k)?,
-            w3.matmul_batched(x, m, k)?,
-            w4.matmul_batched(x, m, k)?,
-        ))
+        let mut res = matmul_group_hybrid(&[w1, w2, w3, w4], x, m, k)?;
+        let r4 = res.pop().unwrap();
+        let r3 = res.pop().unwrap();
+        let r2 = res.pop().unwrap();
+        let r1 = res.pop().unwrap();
+        Ok((r1, r2, r3, r4))
     }
 
     pub fn ffn_swiglu_batched(
@@ -1214,17 +1930,27 @@ impl MmapWeight {
                 }
             }
         }
-        let mut gate = w_gate.matmul_batched(ffn_in, m, n_embd)?;
-        let up = w_up.matmul_batched(ffn_in, m, n_embd)?;
-        let ffn_inter = gate.len() / m;
-        for i in 0..gate.len() {
-            gate[i] = silu(gate[i]) * up[i];
+        if m == 1 && w_gate.gpu_buf.is_none() && w_up.gpu_buf.is_none() && w_down.gpu_buf.is_none()
+        {
+            return ffn_gated_cpu_1tok(w_gate, w_up, w_down, ffn_in, n_embd, false);
         }
+        // Grenselag (delt GPU+CPU) eller m > 1: kjør gate & up sammen (med ekte GPU+CPU-overlapp eller 1x kvantisering!)
+        let (mut gate, up) = Self::matmul_pair_same_input(w_gate, w_up, ffn_in, m, n_embd)?;
+        let ffn_inter = gate.len() / m;
+        gate.par_chunks_mut(1024)
+            .zip(up.par_chunks(1024))
+            .for_each(|(g_ch, u_ch)| {
+                for i in 0..g_ch.len() {
+                    g_ch[i] = silu(g_ch[i]) * u_ch[i];
+                }
+            });
         w_down.matmul_batched(&gate, m, ffn_inter)
     }
 
     /// Fusjonert GeGLU Feed-Forward Network (Gemma 2 / Gemma 3 / Gemma 4):
-    /// `down(gelu_tanh(gate(x)) * up(x))` med dedikert `geglu_f32` CUDA PTX-kjerne på GPU!
+    /// - Full GPU -> dedikert `geglu_f32` CUDA PTX-kjerne
+    /// - Full CPU (m=1) -> 1x kvantisering, L1-fusjonert parallell GeGLU + kvantisering, 2-raders AVX2+F16C!
+    /// - Grenselag (delt GPU+CPU) -> ekte asynkron GPU+CPU-overlapp mellom gate & up!
     pub fn ffn_geglu_batched(
         w_gate: &Self,
         w_up: &Self,
@@ -1245,16 +1971,274 @@ impl MmapWeight {
                 }
             }
         }
-        let mut gate = w_gate.matmul_batched(ffn_in, m, n_embd)?;
-        let up = w_up.matmul_batched(ffn_in, m, n_embd)?;
-        let ffn_inter = gate.len() / m;
-        for i in 0..gate.len() {
-            gate[i] = gelu_tanh(gate[i]) * up[i];
+        if m == 1 && w_gate.gpu_buf.is_none() && w_up.gpu_buf.is_none() && w_down.gpu_buf.is_none()
+        {
+            return ffn_gated_cpu_1tok(w_gate, w_up, w_down, ffn_in, n_embd, true);
         }
+        let (mut gate, up) = Self::matmul_pair_same_input(w_gate, w_up, ffn_in, m, n_embd)?;
+        let ffn_inter = gate.len() / m;
+        gate.par_chunks_mut(1024)
+            .zip(up.par_chunks(1024))
+            .for_each(|(g_ch, u_ch)| {
+                for i in 0..g_ch.len() {
+                    g_ch[i] = gelu_tanh(g_ch[i]) * u_ch[i];
+                }
+            });
         w_down.matmul_batched(&gate, m, ffn_inter)
     }
 
+    /// FUSJONERT multi-ekspert CPU-motor for Gemma 4 26B-A4B MoE (1-token dekoding):
+    /// Kjører ALLE CPU-bosatte valgte eksperter (f.eks. top-8) i kun **2 Rayon-barrierer totalt**
+    /// (i stedet for 16!), med **1x kvantisering av `x_1tok`** (i stedet for 8x!), 0 per-ekspert
+    /// heap-vektorer, og akkumulerer vektet sum direkte inn i `dst_out`!
+    /// Kjøres 100 % parallelt mens GPU samtidig regner Shared Dense MLP + evt. GPU-eksperter!
+    pub fn ffn_geglu_moe_experts_cpu_1tok(
+        gate_up_exps: Option<&Self>,
+        gate_exps: Option<&Self>,
+        up_exps: Option<&Self>,
+        down_exps: &Self,
+        experts: &[(usize, f32)],
+        n_ff_exp: usize,
+        n_embd: usize,
+        x_1tok: &[f32],
+        dst_out: &mut [f32],
+    ) -> Result<()> {
+        let k_cpu = experts.len();
+        if k_cpu == 0 {
+            return Ok(());
+        }
+
+        let is_merged = gate_up_exps.is_some();
+        let (gu_bytes, gu_dtype, gu_rb, gu_exp_bytes, g_bytes, g_dtype, g_rb, g_exp_bytes, u_bytes, u_dtype, u_rb, u_exp_bytes) =
+            if let Some(gu) = gate_up_exps {
+                let rb = (n_embd / gu.dtype.block_size()) * gu.dtype.type_size();
+                let eb = (2 * n_ff_exp) * rb;
+                (
+                    gu.bytes(),
+                    gu.dtype,
+                    rb,
+                    eb,
+                    &[][..],
+                    gu.dtype,
+                    0,
+                    0,
+                    &[][..],
+                    gu.dtype,
+                    0,
+                    0,
+                )
+            } else {
+                let ge = gate_exps.ok_or_else(|| anyhow!("Mangler gate_exps"))?;
+                let ue = up_exps.ok_or_else(|| anyhow!("Mangler up_exps"))?;
+                let g_rb = (n_embd / ge.dtype.block_size()) * ge.dtype.type_size();
+                let u_rb = (n_embd / ue.dtype.block_size()) * ue.dtype.type_size();
+                (
+                    &[][..],
+                    ge.dtype,
+                    0,
+                    0,
+                    ge.bytes(),
+                    ge.dtype,
+                    g_rb,
+                    n_ff_exp * g_rb,
+                    ue.bytes(),
+                    ue.dtype,
+                    u_rb,
+                    n_ff_exp * u_rb,
+                )
+            };
+
+        let d_bytes = down_exps.bytes();
+        let d_dtype = down_exps.dtype;
+        let d_rb = (n_ff_exp / d_dtype.block_size()) * d_dtype.type_size();
+        let d_exp_bytes = n_embd * d_rb;
+
+        // 1. Kvantiser `x_1tok` KUN ÉN GANG for alle aktive eksperter!
+        let in_dtypes = if is_merged {
+            vec![gu_dtype]
+        } else {
+            vec![g_dtype, u_dtype]
+        };
+        let pq = PreQuantInput::new(x_1tok, 1, n_embd, &in_dtypes);
+
+        let compute_geglu_block = |exp_id: usize, base_row: usize, dst_act: &mut [f32], deq: &mut Vec<f32>| {
+            let len = dst_act.len();
+            if is_merged {
+                let slice = &gu_bytes[exp_id * gu_exp_bytes..(exp_id + 1) * gu_exp_bytes];
+                let mut r = 0;
+                while r + 1 < len {
+                    let (g0, g1) =
+                        pq.dot_2rows_1tok(slice, gu_dtype, gu_rb, base_row + r, deq);
+                    let (u0, u1) = pq.dot_2rows_1tok(
+                        slice,
+                        gu_dtype,
+                        gu_rb,
+                        n_ff_exp + base_row + r,
+                        deq,
+                    );
+                    dst_act[r] = gelu_tanh(g0) * u0;
+                    dst_act[r + 1] = gelu_tanh(g1) * u1;
+                    r += 2;
+                }
+                if r < len {
+                    let g0 = pq.dot_1row_1tok(slice, gu_dtype, gu_rb, base_row + r, deq);
+                    let u0 =
+                        pq.dot_1row_1tok(slice, gu_dtype, gu_rb, n_ff_exp + base_row + r, deq);
+                    dst_act[r] = gelu_tanh(g0) * u0;
+                }
+            } else {
+                let gs = &g_bytes[exp_id * g_exp_bytes..(exp_id + 1) * g_exp_bytes];
+                let us = &u_bytes[exp_id * u_exp_bytes..(exp_id + 1) * u_exp_bytes];
+                let mut r = 0;
+                while r + 1 < len {
+                    let (g0, g1) = pq.dot_2rows_1tok(gs, g_dtype, g_rb, base_row + r, deq);
+                    let (u0, u1) = pq.dot_2rows_1tok(us, u_dtype, u_rb, base_row + r, deq);
+                    dst_act[r] = gelu_tanh(g0) * u0;
+                    dst_act[r + 1] = gelu_tanh(g1) * u1;
+                    r += 2;
+                }
+                if r < len {
+                    let g0 = pq.dot_1row_1tok(gs, g_dtype, g_rb, base_row + r, deq);
+                    let u0 = pq.dot_1row_1tok(us, u_dtype, u_rb, base_row + r, deq);
+                    dst_act[r] = gelu_tanh(g0) * u0;
+                }
+            }
+        };
+
+        // 2. Sweep 1 + Sweep 2 (2 Rayon-barrierer totalt for ALLE aktive CPU-eksperter!)
+        match cpu_quant_family(d_dtype) {
+            CpuQuantFamily::Q8_0 if n_ff_exp % 32 == 0 => {
+                // Hovedsporet for Gemma 4 26B-A4B (`n_ff_exp = 704 = 22 * 32`, `Q5_1`/`Q4_0`/`Q8_0`/`MXFP4`)!
+                let nb_down = n_ff_exp / 32;
+                let mut h_q8_0 = vec![BlockQ8_0::zeroed(); k_cpu * nb_down];
+                h_q8_0
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(task_idx, dst_blk)| {
+                        let ei = task_idx / nb_down;
+                        let blk32 = task_idx % nb_down;
+                        let exp_id = experts[ei].0;
+                        let mut act = [0.0f32; 32];
+                        let mut deq = Vec::new();
+                        compute_geglu_block(exp_id, blk32 * 32, &mut act, &mut deq);
+                        quantize_row_q8_0(&act, std::slice::from_mut(dst_blk));
+                    });
+
+                dst_out[..n_embd]
+                    .par_chunks_mut(64)
+                    .enumerate()
+                    .for_each(|(ci, out_chunk)| {
+                        let base_col = ci * 64;
+                        let len = out_chunk.len();
+                        for (ei, &(exp_id, w_comb)) in experts.iter().enumerate() {
+                            let h_exp = &h_q8_0[ei * nb_down..(ei + 1) * nb_down];
+                            let d_slice =
+                                &d_bytes[exp_id * d_exp_bytes..(exp_id + 1) * d_exp_bytes];
+                            let mut i = 0;
+                            while i + 1 < len {
+                                let col = base_col + i;
+                                let w0 = &d_slice[col * d_rb..(col + 1) * d_rb];
+                                let w1 = &d_slice[(col + 1) * d_rb..(col + 2) * d_rb];
+                                let (r0, r1) = unsafe { dot_2row_q8_0(d_dtype, w0, w1, h_exp) };
+                                out_chunk[i] += w_comb * r0;
+                                out_chunk[i + 1] += w_comb * r1;
+                                i += 2;
+                            }
+                            if i < len {
+                                let col = base_col + i;
+                                let w0 = &d_slice[col * d_rb..(col + 1) * d_rb];
+                                out_chunk[i] += w_comb * unsafe { dot_row_q8_0(d_dtype, w0, h_exp) };
+                            }
+                        }
+                    });
+            }
+            CpuQuantFamily::Q8K if n_ff_exp % 256 == 0 => {
+                let nb_down = n_ff_exp / 256;
+                let mut h_q8k = vec![BlockQ8K::zeroed(); k_cpu * nb_down];
+                h_q8k
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(task_idx, dst_blk)| {
+                        let ei = task_idx / nb_down;
+                        let blk256 = task_idx % nb_down;
+                        let exp_id = experts[ei].0;
+                        let mut act = [0.0f32; 256];
+                        let mut deq = Vec::new();
+                        compute_geglu_block(exp_id, blk256 * 256, &mut act, &mut deq);
+                        quantize_row_q8_k(&act, std::slice::from_mut(dst_blk));
+                    });
+
+                dst_out[..n_embd]
+                    .par_chunks_mut(64)
+                    .enumerate()
+                    .for_each(|(ci, out_chunk)| {
+                        let base_col = ci * 64;
+                        let len = out_chunk.len();
+                        for (ei, &(exp_id, w_comb)) in experts.iter().enumerate() {
+                            let h_exp = &h_q8k[ei * nb_down..(ei + 1) * nb_down];
+                            let d_slice =
+                                &d_bytes[exp_id * d_exp_bytes..(exp_id + 1) * d_exp_bytes];
+                            let mut i = 0;
+                            while i + 1 < len {
+                                let col = base_col + i;
+                                let w0 = &d_slice[col * d_rb..(col + 1) * d_rb];
+                                let w1 = &d_slice[(col + 1) * d_rb..(col + 2) * d_rb];
+                                let (r0, r1) = unsafe { dot_2row_q8k(d_dtype, w0, w1, h_exp) };
+                                out_chunk[i] += w_comb * r0;
+                                out_chunk[i + 1] += w_comb * r1;
+                                i += 2;
+                            }
+                            if i < len {
+                                let col = base_col + i;
+                                let w0 = &d_slice[col * d_rb..(col + 1) * d_rb];
+                                out_chunk[i] += w_comb * unsafe { dot_row_q8k(d_dtype, w0, h_exp) };
+                            }
+                        }
+                    });
+            }
+            _ => {
+                let mut h_f32 = vec![0.0f32; k_cpu * n_ff_exp];
+                h_f32
+                    .par_chunks_mut(n_ff_exp)
+                    .enumerate()
+                    .for_each(|(ei, h_slice)| {
+                        let exp_id = experts[ei].0;
+                        let mut deq = Vec::new();
+                        compute_geglu_block(exp_id, 0, h_slice, &mut deq);
+                    });
+                let direct = cpu_quant_family(d_dtype) == CpuQuantFamily::DirectF32;
+                dst_out[..n_embd]
+                    .par_chunks_mut(64)
+                    .enumerate()
+                    .for_each(|(ci, out_chunk)| {
+                        let base_col = ci * 64;
+                        let len = out_chunk.len();
+                        let mut w_f32 = if direct { Vec::new() } else { vec![0.0f32; n_ff_exp] };
+                        for (ei, &(exp_id, w_comb)) in experts.iter().enumerate() {
+                            let h_exp = &h_f32[ei * n_ff_exp..(ei + 1) * n_ff_exp];
+                            let d_slice =
+                                &d_bytes[exp_id * d_exp_bytes..(exp_id + 1) * d_exp_bytes];
+                            for i in 0..len {
+                                let col = base_col + i;
+                                let w0 = &d_slice[col * d_rb..(col + 1) * d_rb];
+                                let val = if direct {
+                                    unsafe { dot_row_direct_f32(d_dtype, w0, h_exp) }
+                                } else {
+                                    let _ = dequantize_slice(w0, d_dtype, &mut w_f32);
+                                    unsafe { vec_dot_f32_avx2(&w_f32, h_exp) }
+                                };
+                                out_chunk[i] += w_comb * val;
+                            }
+                        }
+                    });
+            }
+        }
+
+        Ok(())
+    }
+
     /// Kjører én valgt Gemma 4 MoE-ekspert fra sammenslått 3D `ffn_gate_up_exps` + `ffn_down_exps`.
+    #[allow(dead_code)]
     pub fn ffn_geglu_merged_expert_1tok(
         gate_up_exps: &Self,
         down_exps: &Self,
@@ -1272,33 +2256,41 @@ impl MmapWeight {
         let dn_off = expert_id * dn_exp_bytes;
 
         if let (Some(ref b_gu), Some(ref b_dn)) = (&gate_up_exps.gpu_buf, &down_exps.gpu_buf) {
-            if let Some(cuda) = crate::gpu::CudaEngine::global() {
-                if let Some(out) = cuda.ffn_geglu_merged_fused_offset(
-                    b_gu,
-                    gu_off,
-                    b_dn,
-                    dn_off,
-                    x_1tok,
-                    1,
-                    n_embd,
-                    n_ff_exp,
-                ) {
-                    return Ok(out);
+            if gu_off + gu_exp_bytes <= b_gu.byte_len && dn_off + dn_exp_bytes <= b_dn.byte_len {
+                if let Some(cuda) = crate::gpu::CudaEngine::global() {
+                    if let Some(out) = cuda.ffn_geglu_merged_fused_offset(
+                        b_gu,
+                        gu_off,
+                        b_dn,
+                        dn_off,
+                        x_1tok,
+                        1,
+                        n_embd,
+                        n_ff_exp,
+                    ) {
+                        return Ok(out);
+                    }
                 }
             }
         }
 
-        let gu_slice = &gate_up_exps.bytes()[gu_off..gu_off + gu_exp_bytes];
-        let gu_out = matmul_cpu_raw(gu_slice, gate_up_exps.dtype, x_1tok, 1, 2 * n_ff_exp, n_embd)?;
-        let mut h = vec![0.0f32; n_ff_exp];
-        for i in 0..n_ff_exp {
-            h[i] = gelu_tanh(gu_out[i]) * gu_out[n_ff_exp + i];
-        }
-        let dn_slice = &down_exps.bytes()[dn_off..dn_off + dn_exp_bytes];
-        matmul_cpu_raw(dn_slice, down_exps.dtype, &h, 1, n_embd, n_ff_exp)
+        let mut out = vec![0.0f32; n_embd];
+        Self::ffn_geglu_moe_experts_cpu_1tok(
+            Some(gate_up_exps),
+            None,
+            None,
+            down_exps,
+            &[(expert_id, 1.0f32)],
+            n_ff_exp,
+            n_embd,
+            x_1tok,
+            &mut out,
+        )?;
+        Ok(out)
     }
 
     /// Kjører én valgt Gemma 4 MoE-ekspert fra separate 3D `ffn_gate_exps`, `ffn_up_exps`, `ffn_down_exps`.
+    #[allow(dead_code)]
     pub fn ffn_geglu_separate_expert_1tok(
         gate_exps: &Self,
         up_exps: &Self,
@@ -1321,51 +2313,42 @@ impl MmapWeight {
         if let (Some(ref bg), Some(ref bu), Some(ref bd)) =
             (&gate_exps.gpu_buf, &up_exps.gpu_buf, &down_exps.gpu_buf)
         {
-            if let Some(cuda) = crate::gpu::CudaEngine::global() {
-                if let Some(out) = cuda.ffn_geglu_fused_offset(
-                    bg,
-                    g_off,
-                    bu,
-                    u_off,
-                    bd,
-                    d_off,
-                    x_1tok,
-                    1,
-                    n_embd,
-                    n_ff_exp,
-                ) {
-                    return Ok(out);
+            if g_off + g_exp_bytes <= bg.byte_len
+                && u_off + u_exp_bytes <= bu.byte_len
+                && d_off + d_exp_bytes <= bd.byte_len
+            {
+                if let Some(cuda) = crate::gpu::CudaEngine::global() {
+                    if let Some(out) = cuda.ffn_geglu_fused_offset(
+                        bg,
+                        g_off,
+                        bu,
+                        u_off,
+                        bd,
+                        d_off,
+                        x_1tok,
+                        1,
+                        n_embd,
+                        n_ff_exp,
+                    ) {
+                        return Ok(out);
+                    }
                 }
             }
         }
 
-        let mut g = matmul_cpu_raw(
-            &gate_exps.bytes()[g_off..g_off + g_exp_bytes],
-            gate_exps.dtype,
+        let mut out = vec![0.0f32; n_embd];
+        Self::ffn_geglu_moe_experts_cpu_1tok(
+            None,
+            Some(gate_exps),
+            Some(up_exps),
+            down_exps,
+            &[(expert_id, 1.0f32)],
+            n_ff_exp,
+            n_embd,
             x_1tok,
-            1,
-            n_ff_exp,
-            n_embd,
+            &mut out,
         )?;
-        let u = matmul_cpu_raw(
-            &up_exps.bytes()[u_off..u_off + u_exp_bytes],
-            up_exps.dtype,
-            x_1tok,
-            1,
-            n_ff_exp,
-            n_embd,
-        )?;
-        for i in 0..n_ff_exp {
-            g[i] = gelu_tanh(g[i]) * u[i];
-        }
-        matmul_cpu_raw(
-            &down_exps.bytes()[d_off..d_off + d_exp_bytes],
-            down_exps.dtype,
-            &g,
-            1,
-            n_embd,
-            n_ff_exp,
-        )
+        Ok(out)
     }
 }
 
@@ -1442,7 +2425,8 @@ impl BlockQ8K {
 #[repr(C)]
 struct BlockQ8_0 {
     d: f32,
-    s: f32, // sum(x) for fast Q4_1 / Q5_1 offset term!
+    s: f32,    // sum(x_f32) for Q4_1 / Q5_1 offset term
+    bsum: i32, // eksakt sum(qs) for lynrask null-abs Q4_0 / Q5_0 offset term!
     qs: [i8; 32],
 }
 
@@ -1452,64 +2436,271 @@ impl BlockQ8_0 {
         Self {
             d: 0.0,
             s: 0.0,
+            bsum: 0,
             qs: [0i8; 32],
         }
     }
 }
 
-fn quantize_row_q8_k(x: &[f32], out: &mut [BlockQ8K]) {
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn quantize_row_q8_k_avx2(x: &[f32], out: &mut [BlockQ8K]) {
+    use std::arch::x86_64::*;
+    let sign_mask = _mm256_set1_ps(-0.0f32);
+    let vmin = _mm256_set1_ps(-127.0f32);
+    let vmax = _mm256_set1_ps(127.0f32);
+
     for (blk_idx, blk) in out.iter_mut().enumerate() {
-        let src = &x[blk_idx * 256..(blk_idx + 1) * 256];
-        let mut max_abs = 0.0f32;
-        let mut max_val = 0.0f32;
-        for &v in src {
-            let a = v.abs();
-            if a > max_abs {
-                max_abs = a;
-                max_val = v;
-            }
+        let src = x.as_ptr().add(blk_idx * 256);
+        let mut max_v0 = _mm256_setzero_ps();
+        let mut max_v1 = _mm256_setzero_ps();
+        for i in (0..256).step_by(16) {
+            let v0 = _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(src.add(i)));
+            let v1 = _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(src.add(i + 8)));
+            max_v0 = _mm256_max_ps(max_v0, v0);
+            max_v1 = _mm256_max_ps(max_v1, v1);
         }
+        let max_v = _mm256_max_ps(max_v0, max_v1);
+        let hi128 = _mm256_extractf128_ps(max_v, 1);
+        let lo128 = _mm256_castps256_ps128(max_v);
+        let m128 = _mm_max_ps(lo128, hi128);
+        let m64 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+        let max_abs = _mm_cvtss_f32(_mm_max_ss(m64, _mm_shuffle_ps(m64, m64, 1)));
+
         if max_abs == 0.0 {
             *blk = BlockQ8K::zeroed();
             continue;
         }
-        let iscale = -127.0f32 / max_val;
-        blk.d = 1.0f32 / iscale;
-        for j in 0..16 {
-            let mut bsum = 0i16;
-            let base = j * 16;
-            for l in 0..16 {
-                let q = (src[base + l] * iscale).round().clamp(-127.0, 127.0) as i8;
-                blk.qs[base + l] = q;
-                bsum += q as i16;
-            }
-            blk.bsums[j] = bsum;
+        let d = max_abs / 127.0f32;
+        let iscale = 127.0f32 / max_abs;
+        blk.d = d;
+        let vscale = _mm256_set1_ps(iscale);
+        let qs_ptr = blk.qs.as_mut_ptr();
+
+        for g in 0..8 {
+            let base = g * 32;
+            let f0 = _mm256_min_ps(
+                _mm256_max_ps(
+                    _mm256_round_ps(
+                        _mm256_mul_ps(_mm256_loadu_ps(src.add(base)), vscale),
+                        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC,
+                    ),
+                    vmin,
+                ),
+                vmax,
+            );
+            let f1 = _mm256_min_ps(
+                _mm256_max_ps(
+                    _mm256_round_ps(
+                        _mm256_mul_ps(_mm256_loadu_ps(src.add(base + 8)), vscale),
+                        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC,
+                    ),
+                    vmin,
+                ),
+                vmax,
+            );
+            let f2 = _mm256_min_ps(
+                _mm256_max_ps(
+                    _mm256_round_ps(
+                        _mm256_mul_ps(_mm256_loadu_ps(src.add(base + 16)), vscale),
+                        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC,
+                    ),
+                    vmin,
+                ),
+                vmax,
+            );
+            let f3 = _mm256_min_ps(
+                _mm256_max_ps(
+                    _mm256_round_ps(
+                        _mm256_mul_ps(_mm256_loadu_ps(src.add(base + 24)), vscale),
+                        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC,
+                    ),
+                    vmin,
+                ),
+                vmax,
+            );
+
+            let i0 = _mm256_cvtps_epi32(f0);
+            let i1 = _mm256_cvtps_epi32(f1);
+            let i2 = _mm256_cvtps_epi32(f2);
+            let i3 = _mm256_cvtps_epi32(f3);
+
+            blk.bsums[g * 2] = hsum_epi32_avx2(_mm256_add_epi32(i0, i1)) as i16;
+            blk.bsums[g * 2 + 1] = hsum_epi32_avx2(_mm256_add_epi32(i2, i3)) as i16;
+
+            let p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
+            let p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i2, i3), 0xD8);
+            let b32 = _mm256_permute4x64_epi64(_mm256_packs_epi16(p01, p23), 0xD8);
+            _mm256_storeu_si256(qs_ptr.add(base) as *mut __m256i, b32);
         }
     }
 }
 
-fn quantize_row_q8_0(x: &[f32], out: &mut [BlockQ8_0]) {
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn quantize_row_q8_0_avx2(x: &[f32], out: &mut [BlockQ8_0]) {
+    use std::arch::x86_64::*;
+    let sign_mask = _mm256_set1_ps(-0.0f32);
+    let vmin = _mm256_set1_ps(-127.0f32);
+    let vmax = _mm256_set1_ps(127.0f32);
+
     for (blk_idx, blk) in out.iter_mut().enumerate() {
-        let src = &x[blk_idx * 32..(blk_idx + 1) * 32];
-        let mut max_abs = 0.0f32;
-        let mut sum_x = 0.0f32;
-        for &v in src {
-            sum_x += v;
-            let a = v.abs();
-            if a > max_abs {
-                max_abs = a;
-            }
-        }
+        let src = x.as_ptr().add(blk_idx * 32);
+        let x0 = _mm256_loadu_ps(src);
+        let x1 = _mm256_loadu_ps(src.add(8));
+        let x2 = _mm256_loadu_ps(src.add(16));
+        let x3 = _mm256_loadu_ps(src.add(24));
+
+        let sum_v = _mm256_add_ps(_mm256_add_ps(x0, x1), _mm256_add_ps(x2, x3));
+        let max_v = _mm256_max_ps(
+            _mm256_max_ps(
+                _mm256_andnot_ps(sign_mask, x0),
+                _mm256_andnot_ps(sign_mask, x1),
+            ),
+            _mm256_max_ps(
+                _mm256_andnot_ps(sign_mask, x2),
+                _mm256_andnot_ps(sign_mask, x3),
+            ),
+        );
+        let hi128 = _mm256_extractf128_ps(max_v, 1);
+        let lo128 = _mm256_castps256_ps128(max_v);
+        let m128 = _mm_max_ps(lo128, hi128);
+        let m64 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+        let max_abs = _mm_cvtss_f32(_mm_max_ss(m64, _mm_shuffle_ps(m64, m64, 1)));
+
         if max_abs == 0.0 {
             *blk = BlockQ8_0::zeroed();
             continue;
         }
         let d = max_abs / 127.0f32;
-        let id = 1.0f32 / d;
+        let id = 127.0f32 / max_abs;
         blk.d = d;
-        blk.s = sum_x;
-        for i in 0..32 {
-            blk.qs[i] = (src[i] * id).round().clamp(-127.0, 127.0) as i8;
+        blk.s = hsum_ps_avx2(sum_v);
+        let vid = _mm256_set1_ps(id);
+
+        let i0 = _mm256_cvtps_epi32(_mm256_min_ps(
+            _mm256_max_ps(
+                _mm256_round_ps(
+                    _mm256_mul_ps(x0, vid),
+                    _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC,
+                ),
+                vmin,
+            ),
+            vmax,
+        ));
+        let i1 = _mm256_cvtps_epi32(_mm256_min_ps(
+            _mm256_max_ps(
+                _mm256_round_ps(
+                    _mm256_mul_ps(x1, vid),
+                    _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC,
+                ),
+                vmin,
+            ),
+            vmax,
+        ));
+        let i2 = _mm256_cvtps_epi32(_mm256_min_ps(
+            _mm256_max_ps(
+                _mm256_round_ps(
+                    _mm256_mul_ps(x2, vid),
+                    _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC,
+                ),
+                vmin,
+            ),
+            vmax,
+        ));
+        let i3 = _mm256_cvtps_epi32(_mm256_min_ps(
+            _mm256_max_ps(
+                _mm256_round_ps(
+                    _mm256_mul_ps(x3, vid),
+                    _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC,
+                ),
+                vmin,
+            ),
+            vmax,
+        ));
+
+        blk.bsum = hsum_epi32_avx2(_mm256_add_epi32(
+            _mm256_add_epi32(i0, i1),
+            _mm256_add_epi32(i2, i3),
+        ));
+        let p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
+        let p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i2, i3), 0xD8);
+        let b32 = _mm256_permute4x64_epi64(_mm256_packs_epi16(p01, p23), 0xD8);
+        _mm256_storeu_si256(blk.qs.as_mut_ptr() as *mut __m256i, b32);
+    }
+}
+
+#[inline(always)]
+fn quantize_row_q8_k(x: &[f32], out: &mut [BlockQ8K]) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        quantize_row_q8_k_avx2(x, out);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        for (blk_idx, blk) in out.iter_mut().enumerate() {
+            let src = &x[blk_idx * 256..(blk_idx + 1) * 256];
+            let mut max_abs = 0.0f32;
+            for &v in src {
+                let a = v.abs();
+                if a > max_abs {
+                    max_abs = a;
+                }
+            }
+            if max_abs == 0.0 {
+                *blk = BlockQ8K::zeroed();
+                continue;
+            }
+            let iscale = 127.0f32 / max_abs;
+            blk.d = max_abs / 127.0f32;
+            for j in 0..16 {
+                let mut bsum = 0i16;
+                let base = j * 16;
+                for l in 0..16 {
+                    let q = (src[base + l] * iscale).round().clamp(-127.0, 127.0) as i8;
+                    blk.qs[base + l] = q;
+                    bsum += q as i16;
+                }
+                blk.bsums[j] = bsum;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn quantize_row_q8_0(x: &[f32], out: &mut [BlockQ8_0]) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        quantize_row_q8_0_avx2(x, out);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        for (blk_idx, blk) in out.iter_mut().enumerate() {
+            let src = &x[blk_idx * 32..(blk_idx + 1) * 32];
+            let mut max_abs = 0.0f32;
+            let mut sum_x = 0.0f32;
+            for &v in src {
+                sum_x += v;
+                let a = v.abs();
+                if a > max_abs {
+                    max_abs = a;
+                }
+            }
+            if max_abs == 0.0 {
+                *blk = BlockQ8_0::zeroed();
+                continue;
+            }
+            let d = max_abs / 127.0f32;
+            let id = 127.0f32 / max_abs;
+            blk.d = d;
+            blk.s = sum_x;
+            let mut bsum = 0i32;
+            for i in 0..32 {
+                let q = (src[i] * id).round().clamp(-127.0, 127.0) as i8;
+                blk.qs[i] = q;
+                bsum += q as i32;
+            }
+            blk.bsum = bsum;
         }
     }
 }
@@ -1527,6 +2718,14 @@ fn decode_q4k_scales(scales: &[u8]) -> ([u8; 8], [u8; 8]) {
         m[j] = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4);
     }
     (sc, m)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn f16_to_f32_hw(h: u16) -> f32 {
+    use std::arch::x86_64::*;
+    _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h as i32)))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1555,27 +2754,34 @@ unsafe fn hsum_ps_avx2(v: std::arch::x86_64::__m256) -> f32 {
     _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
 }
 
-/// AVX2 + FMA prikkprodukt mellom `Q4_K`-rad (144 bytes per 256 vekter) og `BlockQ8K`.
+/// AVX2 + FMA + F16C prikkprodukt for `Q4_K` (0 indre horisontale reduksjoner + prefetch!).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn vec_dot_q4k_q8k_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
     use std::arch::x86_64::*;
     let mask_0f = _mm256_set1_epi8(0x0F);
-    let ones_16 = _mm256_set1_epi16(1);
-    let mut total_sum = 0.0f32;
+    let mut acc = _mm256_setzero_ps();
+    let mut sum_min = 0.0f32;
+    let w_base = w_bytes.as_ptr();
+    let nb = x_blocks.len();
 
-    for (blk_idx, x_blk) in x_blocks.iter().enumerate() {
+    for blk_idx in 0..nb {
+        let x_blk = x_blocks.get_unchecked(blk_idx);
         if x_blk.d == 0.0 {
             continue;
         }
-        let b = &w_bytes[blk_idx * 144..(blk_idx + 1) * 144];
-        let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * x_blk.d;
-        let dmin = f16_to_f32(u16::from_le_bytes([b[2], b[3]])) * x_blk.d;
-        let (sc, m) = decode_q4k_scales(&b[4..16]);
-        let qs_ptr = b.as_ptr().add(16);
+        let b = w_base.add(blk_idx * 144);
+        if blk_idx + 1 < nb {
+            _mm_prefetch(b.add(144) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b.add(208) as *const i8, _MM_HINT_T0);
+        }
+        let d = f16_to_f32_hw(u16::from_le_bytes([*b, *b.add(1)])) * x_blk.d;
+        let dmin = f16_to_f32_hw(u16::from_le_bytes([*b.add(2), *b.add(3)])) * x_blk.d;
+        let (sc, m) = decode_q4k_scales(std::slice::from_raw_parts(b.add(4), 12));
+        let qs_ptr = b.add(16);
         let x_ptr = x_blk.qs.as_ptr();
 
-        let mut isum = 0i32;
+        let mut sumi = _mm256_setzero_si256();
         let mut msum = 0i32;
 
         for chunk in 0..4 {
@@ -1587,13 +2793,15 @@ unsafe fn vec_dot_q4k_q8k_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
             let x_lo = _mm256_loadu_si256(x_ptr.add(chunk * 64) as *const __m256i);
             let x_hi = _mm256_loadu_si256(x_ptr.add(chunk * 64 + 32) as *const __m256i);
 
-            let prod_lo_16 = _mm256_maddubs_epi16(q_lo, x_lo);
-            let prod_hi_16 = _mm256_maddubs_epi16(q_hi, x_hi);
-
-            let sum_lo_32 = hsum_epi32_avx2(_mm256_madd_epi16(prod_lo_16, ones_16));
-            let sum_hi_32 = hsum_epi32_avx2(_mm256_madd_epi16(prod_hi_16, ones_16));
-
-            isum += sum_lo_32 * (sc[is] as i32) + sum_hi_32 * (sc[is + 1] as i32);
+            let p_lo = _mm256_madd_epi16(
+                _mm256_maddubs_epi16(q_lo, x_lo),
+                _mm256_set1_epi16(sc[is] as i16),
+            );
+            let p_hi = _mm256_madd_epi16(
+                _mm256_maddubs_epi16(q_hi, x_hi),
+                _mm256_set1_epi16(sc[is + 1] as i16),
+            );
+            sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p_lo, p_hi));
 
             let bsum_lo = (x_blk.bsums[chunk * 4] as i32) + (x_blk.bsums[chunk * 4 + 1] as i32);
             let bsum_hi =
@@ -1601,42 +2809,140 @@ unsafe fn vec_dot_q4k_q8k_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
             msum += bsum_lo * (m[is] as i32) + bsum_hi * (m[is + 1] as i32);
         }
 
-        total_sum += d * (isum as f32) - dmin * (msum as f32);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc);
+        sum_min += dmin * (msum as f32);
     }
 
-    total_sum
+    hsum_ps_avx2(acc) - sum_min
 }
 
-/// AVX2 + FMA prikkprodukt mellom `Q6_K`-rad (210 bytes per 256 vekter) og `BlockQ8K`.
+/// 2-raders register-blokkert AVX2 + FMA + F16C `Q4_K`-kjerne (halverer `x`-last og dobler FMA-IPC!).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn vec_dot_q4k_q8k_2row_avx2(
+    w0_bytes: &[u8],
+    w1_bytes: &[u8],
+    x_blocks: &[BlockQ8K],
+) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let mask_0f = _mm256_set1_epi8(0x0F);
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut sum_min0 = 0.0f32;
+    let mut sum_min1 = 0.0f32;
+    let w0_base = w0_bytes.as_ptr();
+    let w1_base = w1_bytes.as_ptr();
+    let nb = x_blocks.len();
+
+    for blk_idx in 0..nb {
+        let x_blk = x_blocks.get_unchecked(blk_idx);
+        if x_blk.d == 0.0 {
+            continue;
+        }
+        let b0 = w0_base.add(blk_idx * 144);
+        let b1 = w1_base.add(blk_idx * 144);
+        if blk_idx + 1 < nb {
+            _mm_prefetch(b0.add(144) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b0.add(208) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b1.add(144) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b1.add(208) as *const i8, _MM_HINT_T0);
+        }
+
+        let d0 = f16_to_f32_hw(u16::from_le_bytes([*b0, *b0.add(1)])) * x_blk.d;
+        let dmin0 = f16_to_f32_hw(u16::from_le_bytes([*b0.add(2), *b0.add(3)])) * x_blk.d;
+        let (sc0, m0) = decode_q4k_scales(std::slice::from_raw_parts(b0.add(4), 12));
+
+        let d1 = f16_to_f32_hw(u16::from_le_bytes([*b1, *b1.add(1)])) * x_blk.d;
+        let dmin1 = f16_to_f32_hw(u16::from_le_bytes([*b1.add(2), *b1.add(3)])) * x_blk.d;
+        let (sc1, m1) = decode_q4k_scales(std::slice::from_raw_parts(b1.add(4), 12));
+
+        let qs0 = b0.add(16);
+        let qs1 = b1.add(16);
+        let x_ptr = x_blk.qs.as_ptr();
+
+        let mut sumi0 = _mm256_setzero_si256();
+        let mut sumi1 = _mm256_setzero_si256();
+        let mut msum0 = 0i32;
+        let mut msum1 = 0i32;
+
+        for chunk in 0..4 {
+            let is = chunk * 2;
+            let x_lo = _mm256_loadu_si256(x_ptr.add(chunk * 64) as *const __m256i);
+            let x_hi = _mm256_loadu_si256(x_ptr.add(chunk * 64 + 32) as *const __m256i);
+
+            let q0 = _mm256_loadu_si256(qs0.add(chunk * 32) as *const __m256i);
+            let q0_lo = _mm256_and_si256(q0, mask_0f);
+            let q0_hi = _mm256_and_si256(_mm256_srli_epi16(q0, 4), mask_0f);
+            let p0_lo = _mm256_madd_epi16(
+                _mm256_maddubs_epi16(q0_lo, x_lo),
+                _mm256_set1_epi16(sc0[is] as i16),
+            );
+            let p0_hi = _mm256_madd_epi16(
+                _mm256_maddubs_epi16(q0_hi, x_hi),
+                _mm256_set1_epi16(sc0[is + 1] as i16),
+            );
+            sumi0 = _mm256_add_epi32(sumi0, _mm256_add_epi32(p0_lo, p0_hi));
+
+            let q1 = _mm256_loadu_si256(qs1.add(chunk * 32) as *const __m256i);
+            let q1_lo = _mm256_and_si256(q1, mask_0f);
+            let q1_hi = _mm256_and_si256(_mm256_srli_epi16(q1, 4), mask_0f);
+            let p1_lo = _mm256_madd_epi16(
+                _mm256_maddubs_epi16(q1_lo, x_lo),
+                _mm256_set1_epi16(sc1[is] as i16),
+            );
+            let p1_hi = _mm256_madd_epi16(
+                _mm256_maddubs_epi16(q1_hi, x_hi),
+                _mm256_set1_epi16(sc1[is + 1] as i16),
+            );
+            sumi1 = _mm256_add_epi32(sumi1, _mm256_add_epi32(p1_lo, p1_hi));
+
+            let bsum_lo = (x_blk.bsums[chunk * 4] as i32) + (x_blk.bsums[chunk * 4 + 1] as i32);
+            let bsum_hi =
+                (x_blk.bsums[chunk * 4 + 2] as i32) + (x_blk.bsums[chunk * 4 + 3] as i32);
+            msum0 += bsum_lo * (m0[is] as i32) + bsum_hi * (m0[is + 1] as i32);
+            msum1 += bsum_lo * (m1[is] as i32) + bsum_hi * (m1[is + 1] as i32);
+        }
+
+        acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d0), _mm256_cvtepi32_ps(sumi0), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d1), _mm256_cvtepi32_ps(sumi1), acc1);
+        sum_min0 += dmin0 * (msum0 as f32);
+        sum_min1 += dmin1 * (msum1 as f32);
+    }
+
+    (hsum_ps_avx2(acc0) - sum_min0, hsum_ps_avx2(acc1) - sum_min1)
+}
+
+/// AVX2 + FMA + F16C prikkprodukt for `Q6_K` (fjerner alle 16 indre hsum-reduksjoner per blokk!).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn vec_dot_q6k_q8k_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
     use std::arch::x86_64::*;
     let mask_0f = _mm256_set1_epi8(0x0F);
     let mask_30 = _mm256_set1_epi8(0x30);
-    let ones_16 = _mm256_set1_epi16(1);
-    let mut total_sum = 0.0f32;
+    let mut acc = _mm256_setzero_ps();
+    let mut sum_bias = 0.0f32;
+    let w_base = w_bytes.as_ptr();
+    let nb = x_blocks.len();
 
-    #[inline(always)]
-    unsafe fn hsum_128_epi32(v: __m128i) -> i32 {
-        let hi64 = _mm_unpackhi_epi64(v, v);
-        let sum64 = _mm_add_epi32(v, hi64);
-        let hi32 = _mm_shuffle_epi32(sum64, 0b01_01_01_01);
-        _mm_cvtsi128_si32(_mm_add_epi32(sum64, hi32))
-    }
-
-    for (blk_idx, x_blk) in x_blocks.iter().enumerate() {
+    for blk_idx in 0..nb {
+        let x_blk = x_blocks.get_unchecked(blk_idx);
         if x_blk.d == 0.0 {
             continue;
         }
-        let b = &w_bytes[blk_idx * 210..(blk_idx + 1) * 210];
-        let ql_ptr = b.as_ptr();
-        let qh_ptr = b.as_ptr().add(128);
-        let sc_ptr = b.as_ptr().add(192) as *const i8;
-        let d = f16_to_f32(u16::from_le_bytes([b[208], b[209]])) * x_blk.d;
+        let b = w_base.add(blk_idx * 210);
+        if blk_idx + 1 < nb {
+            _mm_prefetch(b.add(210) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b.add(274) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b.add(338) as *const i8, _MM_HINT_T0);
+        }
+        let ql_ptr = b;
+        let qh_ptr = b.add(128);
+        let sc_ptr = b.add(192) as *const i8;
+        let d = f16_to_f32_hw(u16::from_le_bytes([*b.add(208), *b.add(209)])) * x_blk.d;
         let x_ptr = x_blk.qs.as_ptr();
 
-        let mut isum = 0i32;
+        let mut sumi = _mm256_setzero_si256();
+        let mut bsum_acc = 0i32;
 
         for half in 0..2 {
             let ql0 = _mm256_loadu_si256(ql_ptr.add(half * 64) as *const __m256i);
@@ -1665,86 +2971,262 @@ unsafe fn vec_dot_q6k_q8k_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
             let x3 = _mm256_loadu_si256(x_ptr.add(half * 128 + 64) as *const __m256i);
             let x4 = _mm256_loadu_si256(x_ptr.add(half * 128 + 96) as *const __m256i);
 
-            let p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(q1_u, x1), ones_16);
-            let p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(q2_u, x2), ones_16);
-            let p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(q3_u, x3), ones_16);
-            let p4 = _mm256_madd_epi16(_mm256_maddubs_epi16(q4_u, x4), ones_16);
+            let g = half * 8;
+            let s0 = *sc_ptr.add(g) as i16;
+            let s1 = *sc_ptr.add(g + 1) as i16;
+            let s2 = *sc_ptr.add(g + 2) as i16;
+            let s3 = *sc_ptr.add(g + 3) as i16;
+            let s4 = *sc_ptr.add(g + 4) as i16;
+            let s5 = *sc_ptr.add(g + 5) as i16;
+            let s6 = *sc_ptr.add(g + 6) as i16;
+            let s7 = *sc_ptr.add(g + 7) as i16;
 
-            let g_base = half * 8;
-            let s0 = *sc_ptr.add(g_base) as i32;
-            let s1 = *sc_ptr.add(g_base + 1) as i32;
-            let s2 = *sc_ptr.add(g_base + 2) as i32;
-            let s3 = *sc_ptr.add(g_base + 3) as i32;
-            let s4 = *sc_ptr.add(g_base + 4) as i32;
-            let s5 = *sc_ptr.add(g_base + 5) as i32;
-            let s6 = *sc_ptr.add(g_base + 6) as i32;
-            let s7 = *sc_ptr.add(g_base + 7) as i32;
+            let sc01 = _mm256_set_m128i(_mm_set1_epi16(s1), _mm_set1_epi16(s0));
+            let sc23 = _mm256_set_m128i(_mm_set1_epi16(s3), _mm_set1_epi16(s2));
+            let sc45 = _mm256_set_m128i(_mm_set1_epi16(s5), _mm_set1_epi16(s4));
+            let sc67 = _mm256_set_m128i(_mm_set1_epi16(s7), _mm_set1_epi16(s6));
 
-            let d0 = hsum_128_epi32(_mm256_castsi256_si128(p1))
-                - 32 * (x_blk.bsums[g_base] as i32);
-            let d1 = hsum_128_epi32(_mm256_extracti128_si256(p1, 1))
-                - 32 * (x_blk.bsums[g_base + 1] as i32);
-            let d2 = hsum_128_epi32(_mm256_castsi256_si128(p2))
-                - 32 * (x_blk.bsums[g_base + 2] as i32);
-            let d3 = hsum_128_epi32(_mm256_extracti128_si256(p2, 1))
-                - 32 * (x_blk.bsums[g_base + 3] as i32);
-            let d4 = hsum_128_epi32(_mm256_castsi256_si128(p3))
-                - 32 * (x_blk.bsums[g_base + 4] as i32);
-            let d5 = hsum_128_epi32(_mm256_extracti128_si256(p3, 1))
-                - 32 * (x_blk.bsums[g_base + 5] as i32);
-            let d6 = hsum_128_epi32(_mm256_castsi256_si128(p4))
-                - 32 * (x_blk.bsums[g_base + 6] as i32);
-            let d7 = hsum_128_epi32(_mm256_extracti128_si256(p4, 1))
-                - 32 * (x_blk.bsums[g_base + 7] as i32);
+            let p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(q1_u, x1), sc01);
+            let p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(q2_u, x2), sc23);
+            let p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(q3_u, x3), sc45);
+            let p4 = _mm256_madd_epi16(_mm256_maddubs_epi16(q4_u, x4), sc67);
 
-            isum += d0 * s0
-                + d1 * s1
-                + d2 * s2
-                + d3 * s3
-                + d4 * s4
-                + d5 * s5
-                + d6 * s6
-                + d7 * s7;
+            sumi = _mm256_add_epi32(
+                sumi,
+                _mm256_add_epi32(_mm256_add_epi32(p1, p2), _mm256_add_epi32(p3, p4)),
+            );
+
+            bsum_acc += (x_blk.bsums[g] as i32) * (s0 as i32)
+                + (x_blk.bsums[g + 1] as i32) * (s1 as i32)
+                + (x_blk.bsums[g + 2] as i32) * (s2 as i32)
+                + (x_blk.bsums[g + 3] as i32) * (s3 as i32)
+                + (x_blk.bsums[g + 4] as i32) * (s4 as i32)
+                + (x_blk.bsums[g + 5] as i32) * (s5 as i32)
+                + (x_blk.bsums[g + 6] as i32) * (s6 as i32)
+                + (x_blk.bsums[g + 7] as i32) * (s7 as i32);
         }
 
-        total_sum += d * (isum as f32);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc);
+        sum_bias += d * (-32.0f32 * (bsum_acc as f32));
     }
 
-    total_sum
+    hsum_ps_avx2(acc) + sum_bias
 }
 
-/// EKTE AVX2 + FMA prikkprodukt mellom `Q5_K`-rad (176 bytes per 256 vekter) og `BlockQ8K` (5x raskere enn skalar!).
+/// 2-raders AVX2 + FMA + F16C `Q6_K`-kjerne (kritisk for Gemma 4 `output.weight` / `ffn_down`!).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn vec_dot_q6k_q8k_2row_avx2(
+    w0_bytes: &[u8],
+    w1_bytes: &[u8],
+    x_blocks: &[BlockQ8K],
+) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let mask_0f = _mm256_set1_epi8(0x0F);
+    let mask_30 = _mm256_set1_epi8(0x30);
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut bias0 = 0.0f32;
+    let mut bias1 = 0.0f32;
+    let w0_base = w0_bytes.as_ptr();
+    let w1_base = w1_bytes.as_ptr();
+    let nb = x_blocks.len();
+
+    for blk_idx in 0..nb {
+        let x_blk = x_blocks.get_unchecked(blk_idx);
+        if x_blk.d == 0.0 {
+            continue;
+        }
+        let b0 = w0_base.add(blk_idx * 210);
+        let b1 = w1_base.add(blk_idx * 210);
+        if blk_idx + 1 < nb {
+            _mm_prefetch(b0.add(210) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b0.add(274) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b1.add(210) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b1.add(274) as *const i8, _MM_HINT_T0);
+        }
+        let d0 = f16_to_f32_hw(u16::from_le_bytes([*b0.add(208), *b0.add(209)])) * x_blk.d;
+        let d1 = f16_to_f32_hw(u16::from_le_bytes([*b1.add(208), *b1.add(209)])) * x_blk.d;
+        let sc0_ptr = b0.add(192) as *const i8;
+        let sc1_ptr = b1.add(192) as *const i8;
+        let x_ptr = x_blk.qs.as_ptr();
+
+        let mut sumi0 = _mm256_setzero_si256();
+        let mut sumi1 = _mm256_setzero_si256();
+        let mut bsum0 = 0i32;
+        let mut bsum1 = 0i32;
+
+        for half in 0..2 {
+            let x1 = _mm256_loadu_si256(x_ptr.add(half * 128) as *const __m256i);
+            let x2 = _mm256_loadu_si256(x_ptr.add(half * 128 + 32) as *const __m256i);
+            let x3 = _mm256_loadu_si256(x_ptr.add(half * 128 + 64) as *const __m256i);
+            let x4 = _mm256_loadu_si256(x_ptr.add(half * 128 + 96) as *const __m256i);
+            let g = half * 8;
+
+            // Rad 0
+            {
+                let ql0 = _mm256_loadu_si256(b0.add(half * 64) as *const __m256i);
+                let ql1 = _mm256_loadu_si256(b0.add(half * 64 + 32) as *const __m256i);
+                let qh0 = _mm256_loadu_si256(b0.add(128 + half * 32) as *const __m256i);
+                let q1_u = _mm256_or_si256(
+                    _mm256_and_si256(ql0, mask_0f),
+                    _mm256_and_si256(_mm256_slli_epi16(qh0, 4), mask_30),
+                );
+                let q2_u = _mm256_or_si256(
+                    _mm256_and_si256(ql1, mask_0f),
+                    _mm256_and_si256(_mm256_slli_epi16(qh0, 2), mask_30),
+                );
+                let q3_u = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16(ql0, 4), mask_0f),
+                    _mm256_and_si256(qh0, mask_30),
+                );
+                let q4_u = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16(ql1, 4), mask_0f),
+                    _mm256_and_si256(_mm256_srli_epi16(qh0, 2), mask_30),
+                );
+                let s0 = *sc0_ptr.add(g) as i16;
+                let s1 = *sc0_ptr.add(g + 1) as i16;
+                let s2 = *sc0_ptr.add(g + 2) as i16;
+                let s3 = *sc0_ptr.add(g + 3) as i16;
+                let s4 = *sc0_ptr.add(g + 4) as i16;
+                let s5 = *sc0_ptr.add(g + 5) as i16;
+                let s6 = *sc0_ptr.add(g + 6) as i16;
+                let s7 = *sc0_ptr.add(g + 7) as i16;
+                let p1 = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(q1_u, x1),
+                    _mm256_set_m128i(_mm_set1_epi16(s1), _mm_set1_epi16(s0)),
+                );
+                let p2 = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(q2_u, x2),
+                    _mm256_set_m128i(_mm_set1_epi16(s3), _mm_set1_epi16(s2)),
+                );
+                let p3 = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(q3_u, x3),
+                    _mm256_set_m128i(_mm_set1_epi16(s5), _mm_set1_epi16(s4)),
+                );
+                let p4 = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(q4_u, x4),
+                    _mm256_set_m128i(_mm_set1_epi16(s7), _mm_set1_epi16(s6)),
+                );
+                sumi0 = _mm256_add_epi32(
+                    sumi0,
+                    _mm256_add_epi32(_mm256_add_epi32(p1, p2), _mm256_add_epi32(p3, p4)),
+                );
+                bsum0 += (x_blk.bsums[g] as i32) * (s0 as i32)
+                    + (x_blk.bsums[g + 1] as i32) * (s1 as i32)
+                    + (x_blk.bsums[g + 2] as i32) * (s2 as i32)
+                    + (x_blk.bsums[g + 3] as i32) * (s3 as i32)
+                    + (x_blk.bsums[g + 4] as i32) * (s4 as i32)
+                    + (x_blk.bsums[g + 5] as i32) * (s5 as i32)
+                    + (x_blk.bsums[g + 6] as i32) * (s6 as i32)
+                    + (x_blk.bsums[g + 7] as i32) * (s7 as i32);
+            }
+
+            // Rad 1
+            {
+                let ql0 = _mm256_loadu_si256(b1.add(half * 64) as *const __m256i);
+                let ql1 = _mm256_loadu_si256(b1.add(half * 64 + 32) as *const __m256i);
+                let qh0 = _mm256_loadu_si256(b1.add(128 + half * 32) as *const __m256i);
+                let q1_u = _mm256_or_si256(
+                    _mm256_and_si256(ql0, mask_0f),
+                    _mm256_and_si256(_mm256_slli_epi16(qh0, 4), mask_30),
+                );
+                let q2_u = _mm256_or_si256(
+                    _mm256_and_si256(ql1, mask_0f),
+                    _mm256_and_si256(_mm256_slli_epi16(qh0, 2), mask_30),
+                );
+                let q3_u = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16(ql0, 4), mask_0f),
+                    _mm256_and_si256(qh0, mask_30),
+                );
+                let q4_u = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16(ql1, 4), mask_0f),
+                    _mm256_and_si256(_mm256_srli_epi16(qh0, 2), mask_30),
+                );
+                let s0 = *sc1_ptr.add(g) as i16;
+                let s1 = *sc1_ptr.add(g + 1) as i16;
+                let s2 = *sc1_ptr.add(g + 2) as i16;
+                let s3 = *sc1_ptr.add(g + 3) as i16;
+                let s4 = *sc1_ptr.add(g + 4) as i16;
+                let s5 = *sc1_ptr.add(g + 5) as i16;
+                let s6 = *sc1_ptr.add(g + 6) as i16;
+                let s7 = *sc1_ptr.add(g + 7) as i16;
+                let p1 = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(q1_u, x1),
+                    _mm256_set_m128i(_mm_set1_epi16(s1), _mm_set1_epi16(s0)),
+                );
+                let p2 = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(q2_u, x2),
+                    _mm256_set_m128i(_mm_set1_epi16(s3), _mm_set1_epi16(s2)),
+                );
+                let p3 = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(q3_u, x3),
+                    _mm256_set_m128i(_mm_set1_epi16(s5), _mm_set1_epi16(s4)),
+                );
+                let p4 = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(q4_u, x4),
+                    _mm256_set_m128i(_mm_set1_epi16(s7), _mm_set1_epi16(s6)),
+                );
+                sumi1 = _mm256_add_epi32(
+                    sumi1,
+                    _mm256_add_epi32(_mm256_add_epi32(p1, p2), _mm256_add_epi32(p3, p4)),
+                );
+                bsum1 += (x_blk.bsums[g] as i32) * (s0 as i32)
+                    + (x_blk.bsums[g + 1] as i32) * (s1 as i32)
+                    + (x_blk.bsums[g + 2] as i32) * (s2 as i32)
+                    + (x_blk.bsums[g + 3] as i32) * (s3 as i32)
+                    + (x_blk.bsums[g + 4] as i32) * (s4 as i32)
+                    + (x_blk.bsums[g + 5] as i32) * (s5 as i32)
+                    + (x_blk.bsums[g + 6] as i32) * (s6 as i32)
+                    + (x_blk.bsums[g + 7] as i32) * (s7 as i32);
+            }
+        }
+
+        acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d0), _mm256_cvtepi32_ps(sumi0), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d1), _mm256_cvtepi32_ps(sumi1), acc1);
+        bias0 += d0 * (-32.0f32 * (bsum0 as f32));
+        bias1 += d1 * (-32.0f32 * (bsum1 as f32));
+    }
+
+    (hsum_ps_avx2(acc0) + bias0, hsum_ps_avx2(acc1) + bias1)
+}
+
+/// AVX2 + FMA + F16C prikkprodukt for `Q5_K` (0 indre horisontale reduksjoner!).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn vec_dot_q5k_q8k_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
     use std::arch::x86_64::*;
     let mask_0f = _mm256_set1_epi8(0x0F);
     let mask_10 = _mm256_set1_epi8(0x10);
-    let ones_16 = _mm256_set1_epi16(1);
-    let mut total_sum = 0.0f32;
+    let mut acc = _mm256_setzero_ps();
+    let mut sum_min = 0.0f32;
+    let w_base = w_bytes.as_ptr();
+    let nb = x_blocks.len();
 
-    for (blk_idx, x_blk) in x_blocks.iter().enumerate() {
+    for blk_idx in 0..nb {
+        let x_blk = x_blocks.get_unchecked(blk_idx);
         if x_blk.d == 0.0 {
             continue;
         }
-        let b = &w_bytes[blk_idx * 176..(blk_idx + 1) * 176];
-        let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * x_blk.d;
-        let dmin = f16_to_f32(u16::from_le_bytes([b[2], b[3]])) * x_blk.d;
-        let (sc, m) = decode_q4k_scales(&b[4..16]);
-        let qh_vec = _mm256_loadu_si256(b.as_ptr().add(16) as *const __m256i);
-        let qs_ptr = b.as_ptr().add(48);
+        let b = w_base.add(blk_idx * 176);
+        if blk_idx + 1 < nb {
+            _mm_prefetch(b.add(176) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b.add(240) as *const i8, _MM_HINT_T0);
+        }
+        let d = f16_to_f32_hw(u16::from_le_bytes([*b, *b.add(1)])) * x_blk.d;
+        let dmin = f16_to_f32_hw(u16::from_le_bytes([*b.add(2), *b.add(3)])) * x_blk.d;
+        let (sc, m) = decode_q4k_scales(std::slice::from_raw_parts(b.add(4), 12));
+        let mut qh_cur = _mm256_loadu_si256(b.add(16) as *const __m256i);
+        let qs_ptr = b.add(48);
         let x_ptr = x_blk.qs.as_ptr();
 
-        let mut isum = 0i32;
+        let mut sumi = _mm256_setzero_si256();
         let mut msum = 0i32;
 
-        // Chunk 0..4: bruker bit (chunk*2) og bit (chunk*2 + 1) fra qh_vec!
-        let mut qh_cur = qh_vec;
         for chunk in 0..4 {
             let is = chunk * 2;
             let q_bytes = _mm256_loadu_si256(qs_ptr.add(chunk * 32) as *const __m256i);
 
-            // Bit 0 -> bit 4 (0x10); bit 1 -> bit 4 (0x10)
             let h0 = _mm256_and_si256(_mm256_slli_epi16(qh_cur, 4), mask_10);
             let h1 = _mm256_and_si256(_mm256_slli_epi16(qh_cur, 3), mask_10);
             qh_cur = _mm256_srli_epi16(qh_cur, 2);
@@ -1758,16 +3240,15 @@ unsafe fn vec_dot_q5k_q8k_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
             let x_lo = _mm256_loadu_si256(x_ptr.add(chunk * 64) as *const __m256i);
             let x_hi = _mm256_loadu_si256(x_ptr.add(chunk * 64 + 32) as *const __m256i);
 
-            let sum_lo = hsum_epi32_avx2(_mm256_madd_epi16(
+            let p_lo = _mm256_madd_epi16(
                 _mm256_maddubs_epi16(q_lo, x_lo),
-                ones_16,
-            ));
-            let sum_hi = hsum_epi32_avx2(_mm256_madd_epi16(
+                _mm256_set1_epi16(sc[is] as i16),
+            );
+            let p_hi = _mm256_madd_epi16(
                 _mm256_maddubs_epi16(q_hi, x_hi),
-                ones_16,
-            ));
-
-            isum += sum_lo * (sc[is] as i32) + sum_hi * (sc[is + 1] as i32);
+                _mm256_set1_epi16(sc[is + 1] as i16),
+            );
+            sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p_lo, p_hi));
 
             let bsum_lo = (x_blk.bsums[chunk * 4] as i32) + (x_blk.bsums[chunk * 4 + 1] as i32);
             let bsum_hi =
@@ -1775,240 +3256,746 @@ unsafe fn vec_dot_q5k_q8k_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
             msum += bsum_lo * (m[is] as i32) + bsum_hi * (m[is + 1] as i32);
         }
 
-        total_sum += d * (isum as f32) - dmin * (msum as f32);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc);
+        sum_min += dmin * (msum as f32);
     }
-    total_sum
+
+    hsum_ps_avx2(acc) - sum_min
 }
 
-/// AVX2 + FMA prikkprodukt for `IQ4_XS` (136 bytes per 256 vekter) mot `BlockQ8K`.
+/// 2-raders AVX2 + FMA + F16C `Q5_K`-kjerne.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn vec_dot_q5k_q8k_2row_avx2(
+    w0_bytes: &[u8],
+    w1_bytes: &[u8],
+    x_blocks: &[BlockQ8K],
+) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let mask_0f = _mm256_set1_epi8(0x0F);
+    let mask_10 = _mm256_set1_epi8(0x10);
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut sum_min0 = 0.0f32;
+    let mut sum_min1 = 0.0f32;
+    let w0_base = w0_bytes.as_ptr();
+    let w1_base = w1_bytes.as_ptr();
+    let nb = x_blocks.len();
+
+    for blk_idx in 0..nb {
+        let x_blk = x_blocks.get_unchecked(blk_idx);
+        if x_blk.d == 0.0 {
+            continue;
+        }
+        let b0 = w0_base.add(blk_idx * 176);
+        let b1 = w1_base.add(blk_idx * 176);
+        if blk_idx + 1 < nb {
+            _mm_prefetch(b0.add(176) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b1.add(176) as *const i8, _MM_HINT_T0);
+        }
+        let d0 = f16_to_f32_hw(u16::from_le_bytes([*b0, *b0.add(1)])) * x_blk.d;
+        let dmin0 = f16_to_f32_hw(u16::from_le_bytes([*b0.add(2), *b0.add(3)])) * x_blk.d;
+        let (sc0, m0) = decode_q4k_scales(std::slice::from_raw_parts(b0.add(4), 12));
+        let mut qh0 = _mm256_loadu_si256(b0.add(16) as *const __m256i);
+
+        let d1 = f16_to_f32_hw(u16::from_le_bytes([*b1, *b1.add(1)])) * x_blk.d;
+        let dmin1 = f16_to_f32_hw(u16::from_le_bytes([*b1.add(2), *b1.add(3)])) * x_blk.d;
+        let (sc1, m1) = decode_q4k_scales(std::slice::from_raw_parts(b1.add(4), 12));
+        let mut qh1 = _mm256_loadu_si256(b1.add(16) as *const __m256i);
+
+        let qs0 = b0.add(48);
+        let qs1 = b1.add(48);
+        let x_ptr = x_blk.qs.as_ptr();
+
+        let mut sumi0 = _mm256_setzero_si256();
+        let mut sumi1 = _mm256_setzero_si256();
+        let mut msum0 = 0i32;
+        let mut msum1 = 0i32;
+
+        for chunk in 0..4 {
+            let is = chunk * 2;
+            let x_lo = _mm256_loadu_si256(x_ptr.add(chunk * 64) as *const __m256i);
+            let x_hi = _mm256_loadu_si256(x_ptr.add(chunk * 64 + 32) as *const __m256i);
+
+            let q0_b = _mm256_loadu_si256(qs0.add(chunk * 32) as *const __m256i);
+            let h00 = _mm256_and_si256(_mm256_slli_epi16(qh0, 4), mask_10);
+            let h01 = _mm256_and_si256(_mm256_slli_epi16(qh0, 3), mask_10);
+            qh0 = _mm256_srli_epi16(qh0, 2);
+            let q0_lo = _mm256_or_si256(_mm256_and_si256(q0_b, mask_0f), h00);
+            let q0_hi = _mm256_or_si256(
+                _mm256_and_si256(_mm256_srli_epi16(q0_b, 4), mask_0f),
+                h01,
+            );
+            sumi0 = _mm256_add_epi32(
+                sumi0,
+                _mm256_add_epi32(
+                    _mm256_madd_epi16(
+                        _mm256_maddubs_epi16(q0_lo, x_lo),
+                        _mm256_set1_epi16(sc0[is] as i16),
+                    ),
+                    _mm256_madd_epi16(
+                        _mm256_maddubs_epi16(q0_hi, x_hi),
+                        _mm256_set1_epi16(sc0[is + 1] as i16),
+                    ),
+                ),
+            );
+
+            let q1_b = _mm256_loadu_si256(qs1.add(chunk * 32) as *const __m256i);
+            let h10 = _mm256_and_si256(_mm256_slli_epi16(qh1, 4), mask_10);
+            let h11 = _mm256_and_si256(_mm256_slli_epi16(qh1, 3), mask_10);
+            qh1 = _mm256_srli_epi16(qh1, 2);
+            let q1_lo = _mm256_or_si256(_mm256_and_si256(q1_b, mask_0f), h10);
+            let q1_hi = _mm256_or_si256(
+                _mm256_and_si256(_mm256_srli_epi16(q1_b, 4), mask_0f),
+                h11,
+            );
+            sumi1 = _mm256_add_epi32(
+                sumi1,
+                _mm256_add_epi32(
+                    _mm256_madd_epi16(
+                        _mm256_maddubs_epi16(q1_lo, x_lo),
+                        _mm256_set1_epi16(sc1[is] as i16),
+                    ),
+                    _mm256_madd_epi16(
+                        _mm256_maddubs_epi16(q1_hi, x_hi),
+                        _mm256_set1_epi16(sc1[is + 1] as i16),
+                    ),
+                ),
+            );
+
+            let bsum_lo = (x_blk.bsums[chunk * 4] as i32) + (x_blk.bsums[chunk * 4 + 1] as i32);
+            let bsum_hi =
+                (x_blk.bsums[chunk * 4 + 2] as i32) + (x_blk.bsums[chunk * 4 + 3] as i32);
+            msum0 += bsum_lo * (m0[is] as i32) + bsum_hi * (m0[is + 1] as i32);
+            msum1 += bsum_lo * (m1[is] as i32) + bsum_hi * (m1[is + 1] as i32);
+        }
+
+        acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d0), _mm256_cvtepi32_ps(sumi0), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d1), _mm256_cvtepi32_ps(sumi1), acc1);
+        sum_min0 += dmin0 * (msum0 as f32);
+        sum_min1 += dmin1 * (msum1 as f32);
+    }
+
+    (hsum_ps_avx2(acc0) - sum_min0, hsum_ps_avx2(acc1) - sum_min1)
+}
+
+/// AVX2 + FMA + F16C prikkprodukt for `IQ4_XS` (0 indre horisontale reduksjoner!).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn vec_dot_iq4xs_q8k_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
     use std::arch::x86_64::*;
     let lut128 = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
     let lut256 = _mm256_broadcastsi128_si256(lut128);
     let mask_0f = _mm_set1_epi8(0x0F);
-    let ones_16 = _mm256_set1_epi16(1);
-    let mut total = 0.0f32;
+    let mut acc = _mm256_setzero_ps();
+    let w_base = w_bytes.as_ptr();
+    let nb = x_blocks.len();
 
-    for (blk_idx, x_blk) in x_blocks.iter().enumerate() {
+    for blk_idx in 0..nb {
+        let x_blk = x_blocks.get_unchecked(blk_idx);
         if x_blk.d == 0.0 {
             continue;
         }
-        let b = &w_bytes[blk_idx * 136..(blk_idx + 1) * 136];
-        let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * x_blk.d;
-        let scales_h = u16::from_le_bytes([b[2], b[3]]);
-        let scales_l = &b[4..8];
-        let qs_ptr = b.as_ptr().add(8);
+        let b = w_base.add(blk_idx * 136);
+        if blk_idx + 1 < nb {
+            _mm_prefetch(b.add(136) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b.add(200) as *const i8, _MM_HINT_T0);
+        }
+        let d = f16_to_f32_hw(u16::from_le_bytes([*b, *b.add(1)])) * x_blk.d;
+        let scales_h = u16::from_le_bytes([*b.add(2), *b.add(3)]);
+        let scales_l = std::slice::from_raw_parts(b.add(4), 4);
+        let qs_ptr = b.add(8);
         let x_ptr = x_blk.qs.as_ptr();
 
-        let mut isum = 0i32;
+        let mut sumi = _mm256_setzero_si256();
         for ib in 0..8 {
             let ls = (((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) as i32)
                 | ((((scales_h >> (2 * ib)) & 3) as i32) << 4);
-            let dl = ls - 32;
+            let dl = (ls - 32) as i16;
 
             let q16 = _mm_loadu_si128(qs_ptr.add(ib * 16) as *const __m128i);
             let q_lo = _mm_and_si128(q16, mask_0f);
             let q_hi = _mm_and_si128(_mm_srli_epi16(q16, 4), mask_0f);
-            let q32_idx = _mm256_set_m128i(q_hi, q_lo);
-            let w_vec = _mm256_shuffle_epi8(lut256, q32_idx);
+            let w_vec = _mm256_shuffle_epi8(lut256, _mm256_set_m128i(q_hi, q_lo));
             let x_vec = _mm256_loadu_si256(x_ptr.add(ib * 32) as *const __m256i);
 
             let w_abs = _mm256_abs_epi8(w_vec);
             let x_signed = _mm256_sign_epi8(x_vec, w_vec);
             let prod_16 = _mm256_maddubs_epi16(w_abs, x_signed);
-            let dot = hsum_epi32_avx2(_mm256_madd_epi16(prod_16, ones_16));
-            isum += dl * dot;
+            sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(prod_16, _mm256_set1_epi16(dl)));
         }
-        total += d * (isum as f32);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc);
     }
-    total
+    hsum_ps_avx2(acc)
+}
+
+/// 2-raders AVX2 + FMA + F16C `IQ4_XS`-kjerne.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn vec_dot_iq4xs_q8k_2row_avx2(
+    w0_bytes: &[u8],
+    w1_bytes: &[u8],
+    x_blocks: &[BlockQ8K],
+) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let lut128 = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
+    let lut256 = _mm256_broadcastsi128_si256(lut128);
+    let mask_0f = _mm_set1_epi8(0x0F);
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let w0_base = w0_bytes.as_ptr();
+    let w1_base = w1_bytes.as_ptr();
+    let nb = x_blocks.len();
+
+    for blk_idx in 0..nb {
+        let x_blk = x_blocks.get_unchecked(blk_idx);
+        if x_blk.d == 0.0 {
+            continue;
+        }
+        let b0 = w0_base.add(blk_idx * 136);
+        let b1 = w1_base.add(blk_idx * 136);
+        if blk_idx + 1 < nb {
+            _mm_prefetch(b0.add(136) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b1.add(136) as *const i8, _MM_HINT_T0);
+        }
+        let d0 = f16_to_f32_hw(u16::from_le_bytes([*b0, *b0.add(1)])) * x_blk.d;
+        let sh0 = u16::from_le_bytes([*b0.add(2), *b0.add(3)]);
+        let sl0 = std::slice::from_raw_parts(b0.add(4), 4);
+        let qs0 = b0.add(8);
+
+        let d1 = f16_to_f32_hw(u16::from_le_bytes([*b1, *b1.add(1)])) * x_blk.d;
+        let sh1 = u16::from_le_bytes([*b1.add(2), *b1.add(3)]);
+        let sl1 = std::slice::from_raw_parts(b1.add(4), 4);
+        let qs1 = b1.add(8);
+
+        let x_ptr = x_blk.qs.as_ptr();
+        let mut sumi0 = _mm256_setzero_si256();
+        let mut sumi1 = _mm256_setzero_si256();
+
+        for ib in 0..8 {
+            let x_vec = _mm256_loadu_si256(x_ptr.add(ib * 32) as *const __m256i);
+
+            let dl0 = ((((sl0[ib / 2] >> (4 * (ib % 2))) & 0x0F) as i32)
+                | ((((sh0 >> (2 * ib)) & 3) as i32) << 4)
+                - 32) as i16;
+            let q16_0 = _mm_loadu_si128(qs0.add(ib * 16) as *const __m128i);
+            let w0 = _mm256_shuffle_epi8(
+                lut256,
+                _mm256_set_m128i(
+                    _mm_and_si128(_mm_srli_epi16(q16_0, 4), mask_0f),
+                    _mm_and_si128(q16_0, mask_0f),
+                ),
+            );
+            let p0 = _mm256_maddubs_epi16(_mm256_abs_epi8(w0), _mm256_sign_epi8(x_vec, w0));
+            sumi0 = _mm256_add_epi32(sumi0, _mm256_madd_epi16(p0, _mm256_set1_epi16(dl0)));
+
+            let dl1 = ((((sl1[ib / 2] >> (4 * (ib % 2))) & 0x0F) as i32)
+                | ((((sh1 >> (2 * ib)) & 3) as i32) << 4)
+                - 32) as i16;
+            let q16_1 = _mm_loadu_si128(qs1.add(ib * 16) as *const __m128i);
+            let w1 = _mm256_shuffle_epi8(
+                lut256,
+                _mm256_set_m128i(
+                    _mm_and_si128(_mm_srli_epi16(q16_1, 4), mask_0f),
+                    _mm_and_si128(q16_1, mask_0f),
+                ),
+            );
+            let p1 = _mm256_maddubs_epi16(_mm256_abs_epi8(w1), _mm256_sign_epi8(x_vec, w1));
+            sumi1 = _mm256_add_epi32(sumi1, _mm256_madd_epi16(p1, _mm256_set1_epi16(dl1)));
+        }
+        acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d0), _mm256_cvtepi32_ps(sumi0), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d1), _mm256_cvtepi32_ps(sumi1), acc1);
+    }
+    (hsum_ps_avx2(acc0), hsum_ps_avx2(acc1))
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn vec_dot_q8_0_q8_0_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
     use std::arch::x86_64::*;
     let ones_16 = _mm256_set1_epi16(1);
-    let mut total = 0.0f32;
-    for (blk_idx, x_blk) in x_blocks.iter().enumerate() {
+    let mut acc = _mm256_setzero_ps();
+    let w_base = w_bytes.as_ptr();
+    let nb = x_blocks.len();
+    for blk_idx in 0..nb {
+        let x_blk = x_blocks.get_unchecked(blk_idx);
         if x_blk.d == 0.0 {
             continue;
         }
-        let b = &w_bytes[blk_idx * 34..(blk_idx + 1) * 34];
-        let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * x_blk.d;
-        let w_vec = _mm256_loadu_si256(b.as_ptr().add(2) as *const __m256i);
+        let b = w_base.add(blk_idx * 34);
+        if blk_idx + 4 < nb {
+            _mm_prefetch(b.add(4 * 34) as *const i8, _MM_HINT_T0);
+        }
+        let d = f16_to_f32_hw(u16::from_le_bytes([*b, *b.add(1)])) * x_blk.d;
+        let w_vec = _mm256_loadu_si256(b.add(2) as *const __m256i);
         let x_vec = _mm256_loadu_si256(x_blk.qs.as_ptr() as *const __m256i);
-        let w_abs = _mm256_abs_epi8(w_vec);
-        let x_signed = _mm256_sign_epi8(x_vec, w_vec);
-        let prod_16 = _mm256_maddubs_epi16(w_abs, x_signed);
-        let isum = hsum_epi32_avx2(_mm256_madd_epi16(prod_16, ones_16));
-        total += d * (isum as f32);
+        let prod_16 = _mm256_maddubs_epi16(_mm256_abs_epi8(w_vec), _mm256_sign_epi8(x_vec, w_vec));
+        let dot32 = _mm256_madd_epi16(prod_16, ones_16);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(dot32), acc);
     }
-    total
+    hsum_ps_avx2(acc)
 }
 
-/// EKTE AVX2 + FMA prikkprodukt for `Q4_0` (kritisk for Google Gemma 4 QAT Q4_0 GGUF!).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn vec_dot_q8_0_q8_0_2row_avx2(
+    w0_bytes: &[u8],
+    w1_bytes: &[u8],
+    x_blocks: &[BlockQ8_0],
+) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let ones_16 = _mm256_set1_epi16(1);
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let w0_base = w0_bytes.as_ptr();
+    let w1_base = w1_bytes.as_ptr();
+    let nb = x_blocks.len();
+    for blk_idx in 0..nb {
+        let x_blk = x_blocks.get_unchecked(blk_idx);
+        if x_blk.d == 0.0 {
+            continue;
+        }
+        let b0 = w0_base.add(blk_idx * 34);
+        let b1 = w1_base.add(blk_idx * 34);
+        if blk_idx + 4 < nb {
+            _mm_prefetch(b0.add(4 * 34) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b1.add(4 * 34) as *const i8, _MM_HINT_T0);
+        }
+        let x_vec = _mm256_loadu_si256(x_blk.qs.as_ptr() as *const __m256i);
+
+        let d0 = f16_to_f32_hw(u16::from_le_bytes([*b0, *b0.add(1)])) * x_blk.d;
+        let w0 = _mm256_loadu_si256(b0.add(2) as *const __m256i);
+        let p0 = _mm256_madd_epi16(
+            _mm256_maddubs_epi16(_mm256_abs_epi8(w0), _mm256_sign_epi8(x_vec, w0)),
+            ones_16,
+        );
+        acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d0), _mm256_cvtepi32_ps(p0), acc0);
+
+        let d1 = f16_to_f32_hw(u16::from_le_bytes([*b1, *b1.add(1)])) * x_blk.d;
+        let w1 = _mm256_loadu_si256(b1.add(2) as *const __m256i);
+        let p1 = _mm256_madd_epi16(
+            _mm256_maddubs_epi16(_mm256_abs_epi8(w1), _mm256_sign_epi8(x_vec, w1)),
+            ones_16,
+        );
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d1), _mm256_cvtepi32_ps(p1), acc1);
+    }
+    (hsum_ps_avx2(acc0), hsum_ps_avx2(acc1))
+}
+
+/// Lynrask AVX2 + FMA + F16C `Q4_0`-kjerne (bruker `bsum`-identiteten `(u-8)*x = u*x - 8*bsum`
+/// uten `abs`/`sign`/`sub` og uten indre `hsum` – kritisk for Google Gemma 4 QAT Q4_0!).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn vec_dot_q4_0_q8_0_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
     use std::arch::x86_64::*;
     let mask_0f = _mm_set1_epi8(0x0F);
-    let off_8 = _mm256_set1_epi8(8);
     let ones_16 = _mm256_set1_epi16(1);
-    let mut total = 0.0f32;
+    let mut acc = _mm256_setzero_ps();
+    let mut sum_off = 0.0f32;
+    let w_base = w_bytes.as_ptr();
+    let nb = x_blocks.len();
 
-    for (blk_idx, x_blk) in x_blocks.iter().enumerate() {
+    for blk_idx in 0..nb {
+        let x_blk = x_blocks.get_unchecked(blk_idx);
         if x_blk.d == 0.0 {
             continue;
         }
-        let b = &w_bytes[blk_idx * 18..(blk_idx + 1) * 18];
-        let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * x_blk.d;
-        let q16 = _mm_loadu_si128(b.as_ptr().add(2) as *const __m128i);
-        let q_lo = _mm_and_si128(q16, mask_0f);
-        let q_hi = _mm_and_si128(_mm_srli_epi16(q16, 4), mask_0f);
-        let w_vec = _mm256_sub_epi8(_mm256_set_m128i(q_hi, q_lo), off_8);
+        let b = w_base.add(blk_idx * 18);
+        if blk_idx + 4 < nb {
+            _mm_prefetch(b.add(4 * 18) as *const i8, _MM_HINT_T0);
+        }
+        let d = f16_to_f32_hw(u16::from_le_bytes([*b, *b.add(1)])) * x_blk.d;
+        let q16 = _mm_loadu_si128(b.add(2) as *const __m128i);
+        let w_u = _mm256_set_m128i(
+            _mm_and_si128(_mm_srli_epi16(q16, 4), mask_0f),
+            _mm_and_si128(q16, mask_0f),
+        );
         let x_vec = _mm256_loadu_si256(x_blk.qs.as_ptr() as *const __m256i);
-
-        let w_abs = _mm256_abs_epi8(w_vec);
-        let x_signed = _mm256_sign_epi8(x_vec, w_vec);
-        let prod_16 = _mm256_maddubs_epi16(w_abs, x_signed);
-        let isum = hsum_epi32_avx2(_mm256_madd_epi16(prod_16, ones_16));
-        total += d * (isum as f32);
+        let dot32 = _mm256_madd_epi16(_mm256_maddubs_epi16(w_u, x_vec), ones_16);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(dot32), acc);
+        sum_off += d * (x_blk.bsum as f32);
     }
-    total
+    hsum_ps_avx2(acc) - 8.0f32 * sum_off
 }
 
-/// AVX2 + FMA prikkprodukt for `Q4_1` (20 bytes per 32 vekter).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn vec_dot_q4_0_q8_0_2row_avx2(
+    w0_bytes: &[u8],
+    w1_bytes: &[u8],
+    x_blocks: &[BlockQ8_0],
+) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let mask_0f = _mm_set1_epi8(0x0F);
+    let ones_16 = _mm256_set1_epi16(1);
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut off0 = 0.0f32;
+    let mut off1 = 0.0f32;
+    let w0_base = w0_bytes.as_ptr();
+    let w1_base = w1_bytes.as_ptr();
+    let nb = x_blocks.len();
+
+    for blk_idx in 0..nb {
+        let x_blk = x_blocks.get_unchecked(blk_idx);
+        if x_blk.d == 0.0 {
+            continue;
+        }
+        let b0 = w0_base.add(blk_idx * 18);
+        let b1 = w1_base.add(blk_idx * 18);
+        if blk_idx + 4 < nb {
+            _mm_prefetch(b0.add(4 * 18) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b1.add(4 * 18) as *const i8, _MM_HINT_T0);
+        }
+        let x_vec = _mm256_loadu_si256(x_blk.qs.as_ptr() as *const __m256i);
+        let bs = x_blk.bsum as f32;
+
+        let d0 = f16_to_f32_hw(u16::from_le_bytes([*b0, *b0.add(1)])) * x_blk.d;
+        let q0 = _mm_loadu_si128(b0.add(2) as *const __m128i);
+        let w0 = _mm256_set_m128i(
+            _mm_and_si128(_mm_srli_epi16(q0, 4), mask_0f),
+            _mm_and_si128(q0, mask_0f),
+        );
+        let p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(w0, x_vec), ones_16);
+        acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d0), _mm256_cvtepi32_ps(p0), acc0);
+        off0 += d0 * bs;
+
+        let d1 = f16_to_f32_hw(u16::from_le_bytes([*b1, *b1.add(1)])) * x_blk.d;
+        let q1 = _mm_loadu_si128(b1.add(2) as *const __m128i);
+        let w1 = _mm256_set_m128i(
+            _mm_and_si128(_mm_srli_epi16(q1, 4), mask_0f),
+            _mm_and_si128(q1, mask_0f),
+        );
+        let p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(w1, x_vec), ones_16);
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d1), _mm256_cvtepi32_ps(p1), acc1);
+        off1 += d1 * bs;
+    }
+    (
+        hsum_ps_avx2(acc0) - 8.0f32 * off0,
+        hsum_ps_avx2(acc1) - 8.0f32 * off1,
+    )
+}
+
+/// AVX2 + FMA + F16C prikkprodukt for `Q4_1` (20 bytes per 32 vekter, 0 indre `hsum`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn vec_dot_q4_1_q8_0_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
     use std::arch::x86_64::*;
     let mask_0f = _mm_set1_epi8(0x0F);
     let ones_16 = _mm256_set1_epi16(1);
-    let mut total = 0.0f32;
+    let mut acc = _mm256_setzero_ps();
+    let mut sum_m = 0.0f32;
+    let w_base = w_bytes.as_ptr();
+    let nb = x_blocks.len();
 
-    for (blk_idx, x_blk) in x_blocks.iter().enumerate() {
+    for blk_idx in 0..nb {
+        let x_blk = x_blocks.get_unchecked(blk_idx);
         if x_blk.d == 0.0 {
             continue;
         }
-        let b = &w_bytes[blk_idx * 20..(blk_idx + 1) * 20];
-        let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * x_blk.d;
-        let m = f16_to_f32(u16::from_le_bytes([b[2], b[3]]));
-        let q16 = _mm_loadu_si128(b.as_ptr().add(4) as *const __m128i);
-        let q_lo = _mm_and_si128(q16, mask_0f);
-        let q_hi = _mm_and_si128(_mm_srli_epi16(q16, 4), mask_0f);
-        let w_u = _mm256_set_m128i(q_hi, q_lo);
+        let b = w_base.add(blk_idx * 20);
+        if blk_idx + 4 < nb {
+            _mm_prefetch(b.add(4 * 20) as *const i8, _MM_HINT_T0);
+        }
+        let d = f16_to_f32_hw(u16::from_le_bytes([*b, *b.add(1)])) * x_blk.d;
+        let m = f16_to_f32_hw(u16::from_le_bytes([*b.add(2), *b.add(3)]));
+        let q16 = _mm_loadu_si128(b.add(4) as *const __m128i);
+        let w_u = _mm256_set_m128i(
+            _mm_and_si128(_mm_srli_epi16(q16, 4), mask_0f),
+            _mm_and_si128(q16, mask_0f),
+        );
         let x_vec = _mm256_loadu_si256(x_blk.qs.as_ptr() as *const __m256i);
-
-        let prod_16 = _mm256_maddubs_epi16(w_u, x_vec);
-        let isum = hsum_epi32_avx2(_mm256_madd_epi16(prod_16, ones_16));
-        total += d * (isum as f32) + m * x_blk.s;
+        let dot32 = _mm256_madd_epi16(_mm256_maddubs_epi16(w_u, x_vec), ones_16);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(dot32), acc);
+        sum_m += m * x_blk.s;
     }
-    total
+    hsum_ps_avx2(acc) + sum_m
 }
 
-/// AVX2 + FMA prikkprodukt for `Q5_0` (22 bytes per 32 vekter).
+/// 100 % SIMD AVX2 + FMA + F16C prikkprodukt for `Q5_0` (ingen skalar løkke, ingen stack-array!).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn vec_dot_q5_0_q8_0_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
     use std::arch::x86_64::*;
+    let mask_0f = _mm_set1_epi8(0x0F);
+    let mask_10 = _mm256_set1_epi8(0x10);
     let ones_16 = _mm256_set1_epi16(1);
-    let mut total = 0.0f32;
-    let mut w_tmp = [0i8; 32];
+    let shuf_mask = _mm256_setr_epi8(
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3,
+        3, 3,
+    );
+    let bit_mask = _mm256_set1_epi64x(0x8040201008040201u64 as i64);
+    let mut acc = _mm256_setzero_ps();
+    let mut sum_off = 0.0f32;
+    let w_base = w_bytes.as_ptr();
+    let nb = x_blocks.len();
 
-    for (blk_idx, x_blk) in x_blocks.iter().enumerate() {
+    for blk_idx in 0..nb {
+        let x_blk = x_blocks.get_unchecked(blk_idx);
         if x_blk.d == 0.0 {
             continue;
         }
-        let b = &w_bytes[blk_idx * 22..(blk_idx + 1) * 22];
-        let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * x_blk.d;
-        let qh = u32::from_le_bytes([b[2], b[3], b[4], b[5]]);
-        let qs = &b[6..22];
-        for j in 0..16 {
-            let xh0 = ((qh >> j) << 4) & 0x10;
-            let xh1 = (qh >> (j + 12)) & 0x10;
-            w_tmp[j] = (((qs[j] & 0x0F) as u32 | xh0) as i32 - 16) as i8;
-            w_tmp[j + 16] = (((qs[j] >> 4) as u32 | xh1) as i32 - 16) as i8;
+        let b = w_base.add(blk_idx * 22);
+        if blk_idx + 4 < nb {
+            _mm_prefetch(b.add(4 * 22) as *const i8, _MM_HINT_T0);
         }
-        let w_vec = _mm256_loadu_si256(w_tmp.as_ptr() as *const __m256i);
+        let d = f16_to_f32_hw(u16::from_le_bytes([*b, *b.add(1)])) * x_blk.d;
+        let qh = u32::from_le_bytes([*b.add(2), *b.add(3), *b.add(4), *b.add(5)]);
+        let q16 = _mm_loadu_si128(b.add(6) as *const __m128i);
+        let q_nib = _mm256_set_m128i(
+            _mm_and_si128(_mm_srli_epi16(q16, 4), mask_0f),
+            _mm_and_si128(q16, mask_0f),
+        );
+        let qh_b = _mm256_shuffle_epi8(_mm256_set1_epi32(qh as i32), shuf_mask);
+        let qh_hi = _mm256_and_si256(
+            _mm256_cmpeq_epi8(_mm256_and_si256(qh_b, bit_mask), bit_mask),
+            mask_10,
+        );
+        let w_u = _mm256_or_si256(q_nib, qh_hi);
         let x_vec = _mm256_loadu_si256(x_blk.qs.as_ptr() as *const __m256i);
-        let w_abs = _mm256_abs_epi8(w_vec);
-        let x_signed = _mm256_sign_epi8(x_vec, w_vec);
-        let prod_16 = _mm256_maddubs_epi16(w_abs, x_signed);
-        let isum = hsum_epi32_avx2(_mm256_madd_epi16(prod_16, ones_16));
-        total += d * (isum as f32);
+        let dot32 = _mm256_madd_epi16(_mm256_maddubs_epi16(w_u, x_vec), ones_16);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(dot32), acc);
+        sum_off += d * (x_blk.bsum as f32);
     }
-    total
+    hsum_ps_avx2(acc) - 16.0f32 * sum_off
 }
 
-/// AVX2 + FMA prikkprodukt for `Q5_1` (24 bytes per 32 vekter – brukt i Gemma 4 26B-A4B `UD-Q4_K_M`!).
+/// 100 % SIMD AVX2 + FMA + F16C prikkprodukt for `Q5_1` (24 bytes per 32 vekter – Gemma 4 26B-A4B `UD-Q4_K_M`!).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn vec_dot_q5_1_q8_0_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
     use std::arch::x86_64::*;
+    let mask_0f = _mm_set1_epi8(0x0F);
+    let mask_10 = _mm256_set1_epi8(0x10);
     let ones_16 = _mm256_set1_epi16(1);
-    let mut total = 0.0f32;
-    let mut w_tmp = [0u8; 32];
+    let shuf_mask = _mm256_setr_epi8(
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3,
+        3, 3,
+    );
+    let bit_mask = _mm256_set1_epi64x(0x8040201008040201u64 as i64);
+    let mut acc = _mm256_setzero_ps();
+    let mut sum_m = 0.0f32;
+    let w_base = w_bytes.as_ptr();
+    let nb = x_blocks.len();
 
-    for (blk_idx, x_blk) in x_blocks.iter().enumerate() {
+    for blk_idx in 0..nb {
+        let x_blk = x_blocks.get_unchecked(blk_idx);
         if x_blk.d == 0.0 {
             continue;
         }
-        let b = &w_bytes[blk_idx * 24..(blk_idx + 1) * 24];
-        let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * x_blk.d;
-        let m = f16_to_f32(u16::from_le_bytes([b[2], b[3]]));
-        let qh = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
-        let qs = &b[8..24];
-        for j in 0..16 {
-            let xh0 = ((qh >> j) << 4) & 0x10;
-            let xh1 = (qh >> (j + 12)) & 0x10;
-            w_tmp[j] = ((qs[j] & 0x0F) as u32 | xh0) as u8;
-            w_tmp[j + 16] = ((qs[j] >> 4) as u32 | xh1) as u8;
+        let b = w_base.add(blk_idx * 24);
+        if blk_idx + 4 < nb {
+            _mm_prefetch(b.add(4 * 24) as *const i8, _MM_HINT_T0);
         }
-        let w_u = _mm256_loadu_si256(w_tmp.as_ptr() as *const __m256i);
+        let d = f16_to_f32_hw(u16::from_le_bytes([*b, *b.add(1)])) * x_blk.d;
+        let m = f16_to_f32_hw(u16::from_le_bytes([*b.add(2), *b.add(3)]));
+        let qh = u32::from_le_bytes([*b.add(4), *b.add(5), *b.add(6), *b.add(7)]);
+        let q16 = _mm_loadu_si128(b.add(8) as *const __m128i);
+        let q_nib = _mm256_set_m128i(
+            _mm_and_si128(_mm_srli_epi16(q16, 4), mask_0f),
+            _mm_and_si128(q16, mask_0f),
+        );
+        let qh_b = _mm256_shuffle_epi8(_mm256_set1_epi32(qh as i32), shuf_mask);
+        let qh_hi = _mm256_and_si256(
+            _mm256_cmpeq_epi8(_mm256_and_si256(qh_b, bit_mask), bit_mask),
+            mask_10,
+        );
+        let w_u = _mm256_or_si256(q_nib, qh_hi);
         let x_vec = _mm256_loadu_si256(x_blk.qs.as_ptr() as *const __m256i);
-        let prod_16 = _mm256_maddubs_epi16(w_u, x_vec);
-        let isum = hsum_epi32_avx2(_mm256_madd_epi16(prod_16, ones_16));
-        total += d * (isum as f32) + m * x_blk.s;
+        let dot32 = _mm256_madd_epi16(_mm256_maddubs_epi16(w_u, x_vec), ones_16);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(dot32), acc);
+        sum_m += m * x_blk.s;
     }
-    total
+    hsum_ps_avx2(acc) + sum_m
 }
 
-/// AVX2 + FMA prikkprodukt for `IQ4_NL` (18 bytes per 32 vekter).
+/// 2-raders 100 % SIMD AVX2 + FMA + F16C `Q5_1`-kjerne (Gemma 4 26B-A4B `UD-Q4_K_M` CPU-eksperter!).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn vec_dot_q5_1_q8_0_2row_avx2(
+    w0_bytes: &[u8],
+    w1_bytes: &[u8],
+    x_blocks: &[BlockQ8_0],
+) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let mask_0f = _mm_set1_epi8(0x0F);
+    let mask_10 = _mm256_set1_epi8(0x10);
+    let ones_16 = _mm256_set1_epi16(1);
+    let shuf_mask = _mm256_setr_epi8(
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3,
+        3, 3,
+    );
+    let bit_mask = _mm256_set1_epi64x(0x8040201008040201u64 as i64);
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut sum_m0 = 0.0f32;
+    let mut sum_m1 = 0.0f32;
+    let w0_base = w0_bytes.as_ptr();
+    let w1_base = w1_bytes.as_ptr();
+    let nb = x_blocks.len();
+
+    for blk_idx in 0..nb {
+        let x_blk = x_blocks.get_unchecked(blk_idx);
+        if x_blk.d == 0.0 {
+            continue;
+        }
+        let b0 = w0_base.add(blk_idx * 24);
+        let b1 = w1_base.add(blk_idx * 24);
+        if blk_idx + 4 < nb {
+            _mm_prefetch(b0.add(4 * 24) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b1.add(4 * 24) as *const i8, _MM_HINT_T0);
+        }
+        let x_vec = _mm256_loadu_si256(x_blk.qs.as_ptr() as *const __m256i);
+
+        let d0 = f16_to_f32_hw(u16::from_le_bytes([*b0, *b0.add(1)])) * x_blk.d;
+        let m0 = f16_to_f32_hw(u16::from_le_bytes([*b0.add(2), *b0.add(3)]));
+        let qh0 = u32::from_le_bytes([*b0.add(4), *b0.add(5), *b0.add(6), *b0.add(7)]);
+        let q16_0 = _mm_loadu_si128(b0.add(8) as *const __m128i);
+        let qn0 = _mm256_set_m128i(
+            _mm_and_si128(_mm_srli_epi16(q16_0, 4), mask_0f),
+            _mm_and_si128(q16_0, mask_0f),
+        );
+        let qhb0 = _mm256_shuffle_epi8(_mm256_set1_epi32(qh0 as i32), shuf_mask);
+        let w0 = _mm256_or_si256(
+            qn0,
+            _mm256_and_si256(
+                _mm256_cmpeq_epi8(_mm256_and_si256(qhb0, bit_mask), bit_mask),
+                mask_10,
+            ),
+        );
+        let p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(w0, x_vec), ones_16);
+        acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d0), _mm256_cvtepi32_ps(p0), acc0);
+        sum_m0 += m0 * x_blk.s;
+
+        let d1 = f16_to_f32_hw(u16::from_le_bytes([*b1, *b1.add(1)])) * x_blk.d;
+        let m1 = f16_to_f32_hw(u16::from_le_bytes([*b1.add(2), *b1.add(3)]));
+        let qh1 = u32::from_le_bytes([*b1.add(4), *b1.add(5), *b1.add(6), *b1.add(7)]);
+        let q16_1 = _mm_loadu_si128(b1.add(8) as *const __m128i);
+        let qn1 = _mm256_set_m128i(
+            _mm_and_si128(_mm_srli_epi16(q16_1, 4), mask_0f),
+            _mm_and_si128(q16_1, mask_0f),
+        );
+        let qhb1 = _mm256_shuffle_epi8(_mm256_set1_epi32(qh1 as i32), shuf_mask);
+        let w1 = _mm256_or_si256(
+            qn1,
+            _mm256_and_si256(
+                _mm256_cmpeq_epi8(_mm256_and_si256(qhb1, bit_mask), bit_mask),
+                mask_10,
+            ),
+        );
+        let p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(w1, x_vec), ones_16);
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d1), _mm256_cvtepi32_ps(p1), acc1);
+        sum_m1 += m1 * x_blk.s;
+    }
+    (hsum_ps_avx2(acc0) + sum_m0, hsum_ps_avx2(acc1) + sum_m1)
+}
+
+/// AVX2 + FMA + F16C prikkprodukt for `IQ4_NL` (0 indre `hsum`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn vec_dot_iq4nl_q8_0_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
     use std::arch::x86_64::*;
     let lut128 = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
     let lut256 = _mm256_broadcastsi128_si256(lut128);
     let mask_0f = _mm_set1_epi8(0x0F);
     let ones_16 = _mm256_set1_epi16(1);
-    let mut total = 0.0f32;
+    let mut acc = _mm256_setzero_ps();
+    let w_base = w_bytes.as_ptr();
+    let nb = x_blocks.len();
 
-    for (blk_idx, x_blk) in x_blocks.iter().enumerate() {
+    for blk_idx in 0..nb {
+        let x_blk = x_blocks.get_unchecked(blk_idx);
         if x_blk.d == 0.0 {
             continue;
         }
-        let b = &w_bytes[blk_idx * 18..(blk_idx + 1) * 18];
-        let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * x_blk.d;
-        let q16 = _mm_loadu_si128(b.as_ptr().add(2) as *const __m128i);
-        let q_lo = _mm_and_si128(q16, mask_0f);
-        let q_hi = _mm_and_si128(_mm_srli_epi16(q16, 4), mask_0f);
-        let w_vec = _mm256_shuffle_epi8(lut256, _mm256_set_m128i(q_hi, q_lo));
+        let b = w_base.add(blk_idx * 18);
+        if blk_idx + 4 < nb {
+            _mm_prefetch(b.add(4 * 18) as *const i8, _MM_HINT_T0);
+        }
+        let d = f16_to_f32_hw(u16::from_le_bytes([*b, *b.add(1)])) * x_blk.d;
+        let q16 = _mm_loadu_si128(b.add(2) as *const __m128i);
+        let w_vec = _mm256_shuffle_epi8(
+            lut256,
+            _mm256_set_m128i(
+                _mm_and_si128(_mm_srli_epi16(q16, 4), mask_0f),
+                _mm_and_si128(q16, mask_0f),
+            ),
+        );
         let x_vec = _mm256_loadu_si256(x_blk.qs.as_ptr() as *const __m256i);
-
-        let w_abs = _mm256_abs_epi8(w_vec);
-        let x_signed = _mm256_sign_epi8(x_vec, w_vec);
-        let prod_16 = _mm256_maddubs_epi16(w_abs, x_signed);
-        let isum = hsum_epi32_avx2(_mm256_madd_epi16(prod_16, ones_16));
-        total += d * (isum as f32);
+        let dot32 = _mm256_madd_epi16(
+            _mm256_maddubs_epi16(_mm256_abs_epi8(w_vec), _mm256_sign_epi8(x_vec, w_vec)),
+            ones_16,
+        );
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(dot32), acc);
     }
-    total
+    hsum_ps_avx2(acc)
 }
 
-/// AVX2 + FMA prikkprodukt for `MXFP4` (17 bytes per 32 vekter – Gemma 4 MXFP4_MOE).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn vec_dot_iq4nl_q8_0_2row_avx2(
+    w0_bytes: &[u8],
+    w1_bytes: &[u8],
+    x_blocks: &[BlockQ8_0],
+) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let lut128 = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
+    let lut256 = _mm256_broadcastsi128_si256(lut128);
+    let mask_0f = _mm_set1_epi8(0x0F);
+    let ones_16 = _mm256_set1_epi16(1);
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let w0_base = w0_bytes.as_ptr();
+    let w1_base = w1_bytes.as_ptr();
+    let nb = x_blocks.len();
+
+    for blk_idx in 0..nb {
+        let x_blk = x_blocks.get_unchecked(blk_idx);
+        if x_blk.d == 0.0 {
+            continue;
+        }
+        let b0 = w0_base.add(blk_idx * 18);
+        let b1 = w1_base.add(blk_idx * 18);
+        if blk_idx + 4 < nb {
+            _mm_prefetch(b0.add(4 * 18) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b1.add(4 * 18) as *const i8, _MM_HINT_T0);
+        }
+        let x_vec = _mm256_loadu_si256(x_blk.qs.as_ptr() as *const __m256i);
+
+        let d0 = f16_to_f32_hw(u16::from_le_bytes([*b0, *b0.add(1)])) * x_blk.d;
+        let q0 = _mm_loadu_si128(b0.add(2) as *const __m128i);
+        let w0 = _mm256_shuffle_epi8(
+            lut256,
+            _mm256_set_m128i(
+                _mm_and_si128(_mm_srli_epi16(q0, 4), mask_0f),
+                _mm_and_si128(q0, mask_0f),
+            ),
+        );
+        let p0 = _mm256_madd_epi16(
+            _mm256_maddubs_epi16(_mm256_abs_epi8(w0), _mm256_sign_epi8(x_vec, w0)),
+            ones_16,
+        );
+        acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d0), _mm256_cvtepi32_ps(p0), acc0);
+
+        let d1 = f16_to_f32_hw(u16::from_le_bytes([*b1, *b1.add(1)])) * x_blk.d;
+        let q1 = _mm_loadu_si128(b1.add(2) as *const __m128i);
+        let w1 = _mm256_shuffle_epi8(
+            lut256,
+            _mm256_set_m128i(
+                _mm_and_si128(_mm_srli_epi16(q1, 4), mask_0f),
+                _mm_and_si128(q1, mask_0f),
+            ),
+        );
+        let p1 = _mm256_madd_epi16(
+            _mm256_maddubs_epi16(_mm256_abs_epi8(w1), _mm256_sign_epi8(x_vec, w1)),
+            ones_16,
+        );
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d1), _mm256_cvtepi32_ps(p1), acc1);
+    }
+    (hsum_ps_avx2(acc0), hsum_ps_avx2(acc1))
+}
+
+/// AVX2 + FMA prikkprodukt for `MXFP4` (17 bytes per 32 vekter – Gemma 4 MXFP4_MOE, 0 indre `hsum`).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn vec_dot_mxfp4_q8_0_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
@@ -2017,27 +4004,230 @@ unsafe fn vec_dot_mxfp4_q8_0_avx2(w_bytes: &[u8], x_blocks: &[BlockQ8_0]) -> f32
     let lut256 = _mm256_broadcastsi128_si256(lut128);
     let mask_0f = _mm_set1_epi8(0x0F);
     let ones_16 = _mm256_set1_epi16(1);
-    let mut total = 0.0f32;
+    let mut acc = _mm256_setzero_ps();
+    let w_base = w_bytes.as_ptr();
+    let nb = x_blocks.len();
 
-    for (blk_idx, x_blk) in x_blocks.iter().enumerate() {
+    for blk_idx in 0..nb {
+        let x_blk = x_blocks.get_unchecked(blk_idx);
         if x_blk.d == 0.0 {
             continue;
         }
-        let b = &w_bytes[blk_idx * 17..(blk_idx + 1) * 17];
-        let d = e8m0_to_fp32_half(b[0]) * x_blk.d;
-        let q16 = _mm_loadu_si128(b.as_ptr().add(1) as *const __m128i);
-        let q_lo = _mm_and_si128(q16, mask_0f);
-        let q_hi = _mm_and_si128(_mm_srli_epi16(q16, 4), mask_0f);
-        let w_vec = _mm256_shuffle_epi8(lut256, _mm256_set_m128i(q_hi, q_lo));
+        let b = w_base.add(blk_idx * 17);
+        if blk_idx + 4 < nb {
+            _mm_prefetch(b.add(4 * 17) as *const i8, _MM_HINT_T0);
+        }
+        let d = e8m0_to_fp32_half(*b) * x_blk.d;
+        let q16 = _mm_loadu_si128(b.add(1) as *const __m128i);
+        let w_vec = _mm256_shuffle_epi8(
+            lut256,
+            _mm256_set_m128i(
+                _mm_and_si128(_mm_srli_epi16(q16, 4), mask_0f),
+                _mm_and_si128(q16, mask_0f),
+            ),
+        );
+        let x_vec = _mm256_loadu_si256(x_blk.qs.as_ptr() as *const __m256i);
+        let dot32 = _mm256_madd_epi16(
+            _mm256_maddubs_epi16(_mm256_abs_epi8(w_vec), _mm256_sign_epi8(x_vec, w_vec)),
+            ones_16,
+        );
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(dot32), acc);
+    }
+    hsum_ps_avx2(acc)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn vec_dot_mxfp4_q8_0_2row_avx2(
+    w0_bytes: &[u8],
+    w1_bytes: &[u8],
+    x_blocks: &[BlockQ8_0],
+) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let lut128 = _mm_loadu_si128(KVALUES_MXFP4.as_ptr() as *const __m128i);
+    let lut256 = _mm256_broadcastsi128_si256(lut128);
+    let mask_0f = _mm_set1_epi8(0x0F);
+    let ones_16 = _mm256_set1_epi16(1);
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let w0_base = w0_bytes.as_ptr();
+    let w1_base = w1_bytes.as_ptr();
+    let nb = x_blocks.len();
+
+    for blk_idx in 0..nb {
+        let x_blk = x_blocks.get_unchecked(blk_idx);
+        if x_blk.d == 0.0 {
+            continue;
+        }
+        let b0 = w0_base.add(blk_idx * 17);
+        let b1 = w1_base.add(blk_idx * 17);
+        if blk_idx + 4 < nb {
+            _mm_prefetch(b0.add(4 * 17) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b1.add(4 * 17) as *const i8, _MM_HINT_T0);
+        }
         let x_vec = _mm256_loadu_si256(x_blk.qs.as_ptr() as *const __m256i);
 
-        let w_abs = _mm256_abs_epi8(w_vec);
-        let x_signed = _mm256_sign_epi8(x_vec, w_vec);
-        let prod_16 = _mm256_maddubs_epi16(w_abs, x_signed);
-        let isum = hsum_epi32_avx2(_mm256_madd_epi16(prod_16, ones_16));
-        total += d * (isum as f32);
+        let d0 = e8m0_to_fp32_half(*b0) * x_blk.d;
+        let q0 = _mm_loadu_si128(b0.add(1) as *const __m128i);
+        let w0 = _mm256_shuffle_epi8(
+            lut256,
+            _mm256_set_m128i(
+                _mm_and_si128(_mm_srli_epi16(q0, 4), mask_0f),
+                _mm_and_si128(q0, mask_0f),
+            ),
+        );
+        let p0 = _mm256_madd_epi16(
+            _mm256_maddubs_epi16(_mm256_abs_epi8(w0), _mm256_sign_epi8(x_vec, w0)),
+            ones_16,
+        );
+        acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d0), _mm256_cvtepi32_ps(p0), acc0);
+
+        let d1 = e8m0_to_fp32_half(*b1) * x_blk.d;
+        let q1 = _mm_loadu_si128(b1.add(1) as *const __m128i);
+        let w1 = _mm256_shuffle_epi8(
+            lut256,
+            _mm256_set_m128i(
+                _mm_and_si128(_mm_srli_epi16(q1, 4), mask_0f),
+                _mm_and_si128(q1, mask_0f),
+            ),
+        );
+        let p1 = _mm256_madd_epi16(
+            _mm256_maddubs_epi16(_mm256_abs_epi8(w1), _mm256_sign_epi8(x_vec, w1)),
+            ones_16,
+        );
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d1), _mm256_cvtepi32_ps(p1), acc1);
     }
-    total
+    (hsum_ps_avx2(acc0), hsum_ps_avx2(acc1))
+}
+
+/// Direkte zero-copy AVX2 + FMA + F16C prikkprodukt for `F16` (ingen midlertidig dequant-buffer!).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn vec_dot_f16_f32_avx2(w_bytes: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let w_ptr = w_bytes.as_ptr();
+    let x_ptr = x.as_ptr();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 16 <= n {
+        let w0 = _mm256_cvtph_ps(_mm_loadu_si128(w_ptr.add(i * 2) as *const __m128i));
+        let x0 = _mm256_loadu_ps(x_ptr.add(i));
+        acc0 = _mm256_fmadd_ps(w0, x0, acc0);
+
+        let w1 = _mm256_cvtph_ps(_mm_loadu_si128(w_ptr.add((i + 8) * 2) as *const __m128i));
+        let x1 = _mm256_loadu_ps(x_ptr.add(i + 8));
+        acc1 = _mm256_fmadd_ps(w1, x1, acc1);
+        i += 16;
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    while i + 8 <= n {
+        let w0 = _mm256_cvtph_ps(_mm_loadu_si128(w_ptr.add(i * 2) as *const __m128i));
+        let x0 = _mm256_loadu_ps(x_ptr.add(i));
+        acc0 = _mm256_fmadd_ps(w0, x0, acc0);
+        i += 8;
+    }
+    let mut sum = hsum_ps_avx2(acc0);
+    while i < n {
+        let h = u16::from_le_bytes([*w_ptr.add(i * 2), *w_ptr.add(i * 2 + 1)]);
+        sum += f16_to_f32_hw(h) * (*x_ptr.add(i));
+        i += 1;
+    }
+    sum
+}
+
+/// Direkte zero-copy AVX2 + FMA prikkprodukt for `BF16`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn vec_dot_bf16_f32_avx2(w_bytes: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let w_ptr = w_bytes.as_ptr();
+    let x_ptr = x.as_ptr();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 16 <= n {
+        let w0 = _mm256_castsi256_ps(_mm256_slli_epi32(
+            _mm256_cvtepu16_epi32(_mm_loadu_si128(w_ptr.add(i * 2) as *const __m128i)),
+            16,
+        ));
+        let x0 = _mm256_loadu_ps(x_ptr.add(i));
+        acc0 = _mm256_fmadd_ps(w0, x0, acc0);
+
+        let w1 = _mm256_castsi256_ps(_mm256_slli_epi32(
+            _mm256_cvtepu16_epi32(_mm_loadu_si128(w_ptr.add((i + 8) * 2) as *const __m128i)),
+            16,
+        ));
+        let x1 = _mm256_loadu_ps(x_ptr.add(i + 8));
+        acc1 = _mm256_fmadd_ps(w1, x1, acc1);
+        i += 16;
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    while i + 8 <= n {
+        let w0 = _mm256_castsi256_ps(_mm256_slli_epi32(
+            _mm256_cvtepu16_epi32(_mm_loadu_si128(w_ptr.add(i * 2) as *const __m128i)),
+            16,
+        ));
+        let x0 = _mm256_loadu_ps(x_ptr.add(i));
+        acc0 = _mm256_fmadd_ps(w0, x0, acc0);
+        i += 8;
+    }
+    let mut sum = hsum_ps_avx2(acc0);
+    while i < n {
+        let b = u16::from_le_bytes([*w_ptr.add(i * 2), *w_ptr.add(i * 2 + 1)]);
+        sum += bf16_to_f32(b) * (*x_ptr.add(i));
+        i += 1;
+    }
+    sum
+}
+
+/// Direkte zero-copy AVX2 + FMA prikkprodukt for ujusterte `F32`-bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn vec_dot_f32_bytes_avx2(w_bytes: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let w_ptr = w_bytes.as_ptr() as *const f32;
+    let x_ptr = x.as_ptr();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 16 <= n {
+        acc0 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(w_ptr.add(i)),
+            _mm256_loadu_ps(x_ptr.add(i)),
+            acc0,
+        );
+        acc1 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(w_ptr.add(i + 8)),
+            _mm256_loadu_ps(x_ptr.add(i + 8)),
+            acc1,
+        );
+        i += 16;
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    while i + 8 <= n {
+        acc0 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(w_ptr.add(i)),
+            _mm256_loadu_ps(x_ptr.add(i)),
+            acc0,
+        );
+        i += 8;
+    }
+    let mut sum = hsum_ps_avx2(acc0);
+    while i < n {
+        let f = f32::from_le_bytes([
+            *w_bytes.get_unchecked(i * 4),
+            *w_bytes.get_unchecked(i * 4 + 1),
+            *w_bytes.get_unchecked(i * 4 + 2),
+            *w_bytes.get_unchecked(i * 4 + 3),
+        ]);
+        sum += f * (*x_ptr.add(i));
+        i += 1;
+    }
+    sum
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -3202,16 +5392,44 @@ impl Qwen35NativeEngine {
 
         if let Some(cuda) = crate::gpu::CudaEngine::global() {
             println!("Starter dynamisk lag-allokering på GPU ({}) ...", cuda.device_name);
+            let safe_vram = cuda.safe_allocatable_bytes();
+            if engine.output.byte_len <= safe_vram / 2 {
+                let _ = engine.output.try_promote_to_gpu();
+            }
+            let mut split_idx = None;
             for (i, blk) in engine.blocks.iter_mut().enumerate() {
                 if !blk.try_promote_to_gpu() {
+                    split_idx = Some(i);
+                    // Delvis grenselag-offloading: utnytt siste ledige MB VRAM til FFN-trio (størst båndbreddegevinst)
+                    let ffn_bytes =
+                        blk.ffn_gate.byte_len + blk.ffn_up.byte_len + blk.ffn_down.byte_len;
+                    if cuda.can_safely_alloc(ffn_bytes) {
+                        let _ = blk.ffn_gate.try_promote_to_gpu();
+                        let _ = blk.ffn_up.try_promote_to_gpu();
+                        let _ = blk.ffn_down.try_promote_to_gpu();
+                    } else {
+                        let _ = blk.ffn_down.try_promote_to_gpu();
+                        let _ = blk.ffn_gate.try_promote_to_gpu();
+                    }
                     println!(
-                        "GPU VRAM nådde trygg grense ved lag {}. Resterende lag kjøres på CPU.",
+                        "GPU VRAM nådde trygg grense ved lag {} (delvis grenselag aktivert). Resterende lag kjøres på CPU AVX2+F16C.",
                         i
                     );
                     break;
                 }
             }
-            let _ = engine.output.try_promote_to_gpu();
+            if engine.output.gpu_buf.is_none() {
+                let _ = engine.output.try_promote_to_gpu();
+            }
+            if let Some(start_cpu) = split_idx {
+                crate::hardware::trim_process_working_set();
+                for blk in &engine.blocks[start_cpu..] {
+                    blk.ffn_gate.prefetch_to_ram();
+                    blk.ffn_up.prefetch_to_ram();
+                    blk.ffn_down.prefetch_to_ram();
+                }
+                engine.output.prefetch_to_ram();
+            }
         }
         let status = engine.get_hybrid_status();
         println!("Allokeringsstatus: {}", status.summary());
@@ -3242,12 +5460,11 @@ impl Qwen35NativeEngine {
     ) -> Option<String> {
         let cuda = crate::gpu::CudaEngine::global()?;
 
-        if snap.level == crate::hardware::ResourceLevel::CriticalPause
-            || snap.level == crate::hardware::ResourceLevel::LowResources
-            || cuda.is_vram_under_pressure()
-        {
+        // KRITISK: Evakuer KUN fra GPU VRAM ved reelt VRAM-trykk eller overoppheting –
+        // ALDRI pga. høyt system-RAM-forbruk (det ville flyttet lag INN i den fulle system-RAM-en!).
+        if cuda.is_vram_under_pressure() || snap.gpu_temp_c >= 88 {
             for i in (0..self.blocks.len()).rev() {
-                if self.blocks[i].is_on_gpu() {
+                if self.blocks[i].gpu_bytes() > 0 {
                     self.blocks[i].evict_from_gpu();
                     let st = self.get_hybrid_status();
                     let msg = format!(
@@ -3262,12 +5479,12 @@ impl Qwen35NativeEngine {
                 self.output.evict_from_gpu();
                 return Some("⚡ Dynamisk avlasting: flyttet output-lag til CPU".to_string());
             }
-        } else if snap.level == crate::hardware::ResourceLevel::OptimalSubMax
-            && !cuda.is_vram_under_pressure()
-        {
+        } else if !cuda.is_vram_under_pressure() && snap.gpu_temp_c < 82 {
             for i in 0..self.blocks.len() {
                 if !self.blocks[i].is_on_gpu() {
-                    let needed = self.blocks[i].total_weight_bytes();
+                    let needed = self.blocks[i]
+                        .total_weight_bytes()
+                        .saturating_sub(self.blocks[i].gpu_bytes());
                     if cuda.can_safely_alloc(needed) && self.blocks[i].try_promote_to_gpu() {
                         let st = self.get_hybrid_status();
                         let msg = format!(
@@ -3927,16 +6144,44 @@ impl StandardNativeEngine {
 
         if let Some(cuda) = crate::gpu::CudaEngine::global() {
             println!("Starter dynamisk lag-allokering på GPU ({}) ...", cuda.device_name);
+            let safe_vram = cuda.safe_allocatable_bytes();
+            if engine.output.byte_len <= safe_vram / 2 {
+                let _ = engine.output.try_promote_to_gpu();
+            }
+            let mut split_idx = None;
             for (i, blk) in engine.blocks.iter_mut().enumerate() {
                 if !blk.try_promote_to_gpu() {
+                    split_idx = Some(i);
+                    // Delvis grenselag-offloading: utnytt siste ledige MB VRAM til FFN-trio (størst båndbreddegevinst)
+                    let ffn_bytes =
+                        blk.ffn_gate.byte_len + blk.ffn_up.byte_len + blk.ffn_down.byte_len;
+                    if cuda.can_safely_alloc(ffn_bytes) {
+                        let _ = blk.ffn_gate.try_promote_to_gpu();
+                        let _ = blk.ffn_up.try_promote_to_gpu();
+                        let _ = blk.ffn_down.try_promote_to_gpu();
+                    } else {
+                        let _ = blk.ffn_down.try_promote_to_gpu();
+                        let _ = blk.ffn_gate.try_promote_to_gpu();
+                    }
                     println!(
-                        "GPU VRAM nådde trygg grense ved lag {}. Resterende lag kjøres på CPU.",
+                        "GPU VRAM nådde trygg grense ved lag {} (delvis grenselag aktivert). Resterende lag kjøres på CPU AVX2+F16C.",
                         i
                     );
                     break;
                 }
             }
-            let _ = engine.output.try_promote_to_gpu();
+            if engine.output.gpu_buf.is_none() {
+                let _ = engine.output.try_promote_to_gpu();
+            }
+            if let Some(start_cpu) = split_idx {
+                crate::hardware::trim_process_working_set();
+                for blk in &engine.blocks[start_cpu..] {
+                    blk.ffn_gate.prefetch_to_ram();
+                    blk.ffn_up.prefetch_to_ram();
+                    blk.ffn_down.prefetch_to_ram();
+                }
+                engine.output.prefetch_to_ram();
+            }
         }
         let status = engine.get_hybrid_status();
         println!("Allokeringsstatus: {}", status.summary());
@@ -3967,12 +6212,11 @@ impl StandardNativeEngine {
     ) -> Option<String> {
         let cuda = crate::gpu::CudaEngine::global()?;
 
-        if snap.level == crate::hardware::ResourceLevel::CriticalPause
-            || snap.level == crate::hardware::ResourceLevel::LowResources
-            || cuda.is_vram_under_pressure()
-        {
+        // KRITISK: Evakuer KUN fra GPU VRAM ved reelt VRAM-trykk eller overoppheting –
+        // ALDRI pga. høyt system-RAM-forbruk (det ville flyttet lag INN i den fulle system-RAM-en!).
+        if cuda.is_vram_under_pressure() || snap.gpu_temp_c >= 88 {
             for i in (0..self.blocks.len()).rev() {
-                if self.blocks[i].is_on_gpu() {
+                if self.blocks[i].gpu_bytes() > 0 {
                     self.blocks[i].evict_from_gpu();
                     let st = self.get_hybrid_status();
                     let msg = format!(
@@ -3987,12 +6231,12 @@ impl StandardNativeEngine {
                 self.output.evict_from_gpu();
                 return Some("⚡ Dynamisk avlasting: flyttet output-lag til CPU".to_string());
             }
-        } else if snap.level == crate::hardware::ResourceLevel::OptimalSubMax
-            && !cuda.is_vram_under_pressure()
-        {
+        } else if !cuda.is_vram_under_pressure() && snap.gpu_temp_c < 82 {
             for i in 0..self.blocks.len() {
                 if !self.blocks[i].is_on_gpu() {
-                    let needed = self.blocks[i].total_weight_bytes();
+                    let needed = self.blocks[i]
+                        .total_weight_bytes()
+                        .saturating_sub(self.blocks[i].gpu_bytes());
                     if cuda.can_safely_alloc(needed) && self.blocks[i].try_promote_to_gpu() {
                         let st = self.get_hybrid_status();
                         let msg = format!(
@@ -4877,7 +7121,7 @@ impl LocalLlm {
         S: FnMut(&str),
         F: FnMut(&str) -> bool,
     {
-        crate::hardware::lower_current_thread_priority(false);
+        crate::hardware::set_current_thread_priority_mode(0);
         self.sampler.temperature = temperature as f32;
         self.sampler.top_p = top_p as f32;
         self.pending_token = None;
@@ -5115,7 +7359,7 @@ impl LocalLlm {
         S: FnMut(&str),
         F: FnMut(&str) -> bool,
     {
-        crate::hardware::lower_current_thread_priority(false);
+        crate::hardware::set_current_thread_priority_mode(0);
         self.sampler.temperature = temperature as f32;
         self.sampler.top_p = top_p as f32;
         let eos_ids = self.eos_ids.clone();

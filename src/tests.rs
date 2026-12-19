@@ -715,3 +715,274 @@ fn test_gemma4_chat_template_and_recommender() {
     assert_eq!(assess_model(e4b, &hw).fit_level, FitLevel::FullGpuOffload);
     assert_eq!(assess_model(moe, &hw).fit_level, FitLevel::PartialGpuRam);
 }
+
+#[test]
+fn test_gemma4_hybrid_gpu_cpu_split_accuracy_dense_and_moe() {
+    // 1. Test Gemma 4 Dense + PLE + SWA + KV-deling i tre moduser: Full GPU, Full CPU og Delvis Grenselag-Splitt!
+    let path_dense = std::env::temp_dir().join("test_gemma4_hybrid_dense.gguf");
+    {
+        let mut b = MiniGgufBuilder::new();
+        let n_vocab = 16usize;
+        let n_embd = 64usize;
+        let n_ple = 32usize;
+        let n_layers = 4usize;
+
+        b.kv("general.architecture", KvOut::Str("gemma4".into()));
+        b.kv("general.name", KvOut::Str("Gemma-4-Hybrid-Dense".into()));
+        b.kv("gemma4.block_count", KvOut::U32(n_layers as u32));
+        b.kv("gemma4.context_length", KvOut::U32(8192));
+        b.kv("gemma4.embedding_length", KvOut::U32(n_embd as u32));
+        b.kv("gemma4.feed_forward_length", KvOut::U32Arr(vec![128, 128, 256, 256]));
+        b.kv("gemma4.attention.head_count", KvOut::U32(2));
+        b.kv("gemma4.attention.head_count_kv", KvOut::U32(1));
+        b.kv("gemma4.attention.key_length", KvOut::U32(32));
+        b.kv("gemma4.attention.value_length", KvOut::U32(32));
+        b.kv("gemma4.attention.key_length_swa", KvOut::U32(16));
+        b.kv("gemma4.attention.value_length_swa", KvOut::U32(16));
+        b.kv("gemma4.rope.dimension_count", KvOut::U32(32));
+        b.kv("gemma4.rope.dimension_count_swa", KvOut::U32(16));
+        b.kv("gemma4.rope.freq_base", KvOut::F32(1_000_000.0));
+        b.kv("gemma4.rope.freq_base_swa", KvOut::F32(10_000.0));
+        b.kv("gemma4.attention.layer_norm_rms_epsilon", KvOut::F32(1e-6));
+        b.kv("gemma4.attention.sliding_window", KvOut::U32(8));
+        b.kv("gemma4.attention.sliding_window_pattern", KvOut::BoolArr(vec![true, false, true, false]));
+        b.kv("gemma4.attention.shared_kv_layers", KvOut::U32(2));
+        b.kv("gemma4.embedding_length_per_layer_input", KvOut::U32(n_ple as u32));
+        b.kv("gemma4.final_logit_softcapping", KvOut::F32(30.0));
+
+        b.tensor_f32("token_embd.weight", vec![n_embd as u64, n_vocab as u64], pseudo_weights(n_embd * n_vocab, 101, 0.2));
+        b.tensor_f32("output_norm.weight", vec![n_embd as u64], vec![1.0; n_embd]);
+        b.tensor_f32("per_layer_token_embd.weight", vec![(n_layers * n_ple) as u64, n_vocab as u64], pseudo_weights(n_layers * n_ple * n_vocab, 102, 0.15));
+        b.tensor_f32("per_layer_model_proj.weight", vec![n_embd as u64, (n_layers * n_ple) as u64], pseudo_weights(n_embd * n_layers * n_ple, 103, 0.12));
+        b.tensor_f32("per_layer_proj_norm.weight", vec![n_ple as u64], vec![1.0; n_ple]);
+        b.tensor_f32("rope_freqs.weight", vec![16], vec![1.0; 16]);
+
+        for il in 0..n_layers {
+            let p = format!("blk.{}", il);
+            let is_swa = il % 2 == 0;
+            let has_kv = il < 2;
+            let hd = if is_swa { 16 } else { 32 };
+            let n_ff = if il < 2 { 128 } else { 256 };
+            let s = (il as u64 + 3) * 100;
+
+            b.tensor_f32(&format!("{}.attn_norm.weight", p), vec![n_embd as u64], vec![1.0; n_embd]);
+            b.tensor_f32(&format!("{}.attn_q.weight", p), vec![n_embd as u64, (2 * hd) as u64], pseudo_weights(n_embd * 2 * hd, s + 1, 0.15));
+            if has_kv {
+                b.tensor_f32(&format!("{}.attn_k.weight", p), vec![n_embd as u64, hd as u64], pseudo_weights(n_embd * hd, s + 2, 0.15));
+                b.tensor_f32(&format!("{}.attn_v.weight", p), vec![n_embd as u64, hd as u64], pseudo_weights(n_embd * hd, s + 3, 0.15));
+                b.tensor_f32(&format!("{}.attn_k_norm.weight", p), vec![hd as u64], vec![1.0; hd]);
+            }
+            b.tensor_f32(&format!("{}.attn_q_norm.weight", p), vec![hd as u64], vec![1.0; hd]);
+            b.tensor_f32(&format!("{}.attn_output.weight", p), vec![(2 * hd) as u64, n_embd as u64], pseudo_weights(2 * hd * n_embd, s + 4, 0.15));
+            b.tensor_f32(&format!("{}.post_attention_norm.weight", p), vec![n_embd as u64], vec![1.0; n_embd]);
+
+            b.tensor_f32(&format!("{}.ffn_norm.weight", p), vec![n_embd as u64], vec![1.0; n_embd]);
+            b.tensor_f32(&format!("{}.ffn_gate.weight", p), vec![n_embd as u64, n_ff as u64], pseudo_weights(n_embd * n_ff, s + 5, 0.12));
+            b.tensor_f32(&format!("{}.ffn_up.weight", p), vec![n_embd as u64, n_ff as u64], pseudo_weights(n_embd * n_ff, s + 6, 0.12));
+            b.tensor_f32(&format!("{}.ffn_down.weight", p), vec![n_ff as u64, n_embd as u64], pseudo_weights(n_ff * n_embd, s + 7, 0.12));
+            b.tensor_f32(&format!("{}.post_ffw_norm.weight", p), vec![n_embd as u64], vec![1.0; n_embd]);
+
+            b.tensor_f32(&format!("{}.inp_gate.weight", p), vec![n_embd as u64, n_ple as u64], pseudo_weights(n_embd * n_ple, s + 8, 0.15));
+            b.tensor_f32(&format!("{}.proj.weight", p), vec![n_ple as u64, n_embd as u64], pseudo_weights(n_ple * n_embd, s + 9, 0.15));
+            b.tensor_f32(&format!("{}.post_norm.weight", p), vec![n_embd as u64], vec![1.0; n_embd]);
+            b.tensor_f32(&format!("{}.layer_output_scale.weight", p), vec![1], vec![0.95]);
+        }
+        b.write_to(&path_dense);
+    }
+
+    let gguf = GgufModelFile::open(&path_dense).expect("open hybrid dense");
+    let mut engine = Gemma4NativeEngine::from_gguf(&gguf).expect("load hybrid dense");
+    let run_seq = |eng: &mut Gemma4NativeEngine| -> Vec<f32> {
+        eng.clear_state();
+        let _ = eng.forward(&[2, 5, 8], 0, false, None).unwrap();
+        let _ = eng.forward(&[3], 3, true, None).unwrap();
+        eng.forward(&[11], 4, true, None).unwrap()
+    };
+
+    // Full GPU (inkl. fusjonert GPU PLE)
+    let logits_full_gpu = run_seq(&mut engine);
+
+    // Full CPU (inkl. L1-fusjonert CPU GeGLU + 1-barriere CPU QKV)
+    engine.force_split_for_test(0, false, None, false);
+    let logits_full_cpu = run_seq(&mut engine);
+
+    // Hybrid splitt: lag 0 på GPU, lag 1 DELVIS på GPU (FFN+Q på GPU, K/V+out på CPU -> asynkron GPU+CPU overlapp!),
+    // lag 2-3 på CPU, output på GPU!
+    engine.force_split_for_test(1, true, None, true);
+    let logits_hybrid = run_seq(&mut engine);
+
+    let diff_cpu = logits_full_gpu
+        .iter()
+        .zip(logits_full_cpu.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let diff_hyb = logits_full_gpu
+        .iter()
+        .zip(logits_hybrid.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    println!(
+        "Gemma 4 Dense+PLE split-verifisering: full_gpu vs full_cpu={:.6}, full_gpu vs hybrid_boundary={:.6}",
+        diff_cpu, diff_hyb
+    );
+    assert!(diff_cpu < 1e-3, "Dense full_gpu vs full_cpu avvik: {}", diff_cpu);
+    assert!(diff_hyb < 1e-3, "Dense full_gpu vs hybrid_split avvik: {}", diff_hyb);
+    let _ = std::fs::remove_file(&path_dense);
+
+    // 2. Test Gemma 4 MoE (8 eksperter, top-4) med:
+    //    - Full GPU (batched Shared MLP + 4 eksperter i 1 CUDA-kall)
+    //    - Full CPU (2-barriere fusjonert multi-ekspert CPU-motor)
+    //    - Hybrid MoE-splitt: lag 0 Full GPU, lag 1 Shared MLP + 4/8 eksperter på GPU + 4/8 eksperter på CPU
+    //      (tester ekte asynkron GPU+CPU overlapp i samme lag!)
+    let path_moe = std::env::temp_dir().join("test_gemma4_hybrid_moe.gguf");
+    {
+        let mut b = MiniGgufBuilder::new();
+        let n_vocab = 16usize;
+        let n_embd = 64usize;
+        let n_ff = 64usize;
+        let n_ff_exp = 32usize;
+        let n_expert = 8usize;
+        let n_layers = 2usize;
+
+        b.kv("general.architecture", KvOut::Str("gemma4".into()));
+        b.kv("general.name", KvOut::Str("Gemma-4-26B-A4B-Hybrid".into()));
+        b.kv("gemma4.block_count", KvOut::U32(n_layers as u32));
+        b.kv("gemma4.context_length", KvOut::U32(8192));
+        b.kv("gemma4.embedding_length", KvOut::U32(n_embd as u32));
+        b.kv("gemma4.feed_forward_length", KvOut::U32(n_ff as u32));
+        b.kv("gemma4.attention.head_count", KvOut::U32(2));
+        b.kv("gemma4.attention.head_count_kv", KvOut::U32Arr(vec![2, 1]));
+        b.kv("gemma4.attention.key_length", KvOut::U32(32));
+        b.kv("gemma4.attention.value_length", KvOut::U32(32));
+        b.kv("gemma4.attention.key_length_swa", KvOut::U32(16));
+        b.kv("gemma4.attention.value_length_swa", KvOut::U32(16));
+        b.kv("gemma4.rope.dimension_count", KvOut::U32(32));
+        b.kv("gemma4.rope.dimension_count_swa", KvOut::U32(16));
+        b.kv("gemma4.rope.freq_base", KvOut::F32(1_000_000.0));
+        b.kv("gemma4.rope.freq_base_swa", KvOut::F32(10_000.0));
+        b.kv("gemma4.attention.layer_norm_rms_epsilon", KvOut::F32(1e-6));
+        b.kv("gemma4.attention.sliding_window", KvOut::U32(8));
+        b.kv("gemma4.attention.sliding_window_pattern", KvOut::BoolArr(vec![true, false]));
+        b.kv("gemma4.attention.shared_kv_layers", KvOut::U32(0));
+        b.kv("gemma4.embedding_length_per_layer_input", KvOut::U32(0));
+        b.kv("gemma4.expert_count", KvOut::U32(n_expert as u32));
+        b.kv("gemma4.expert_used_count", KvOut::U32(4));
+        b.kv("gemma4.expert_feed_forward_length", KvOut::U32(n_ff_exp as u32));
+        b.kv("gemma4.final_logit_softcapping", KvOut::F32(30.0));
+
+        b.tensor_f32("token_embd.weight", vec![n_embd as u64, n_vocab as u64], pseudo_weights(n_embd * n_vocab, 201, 0.2));
+        b.tensor_f32("output_norm.weight", vec![n_embd as u64], vec![1.0; n_embd]);
+        b.tensor_f32("rope_freqs.weight", vec![16], vec![1.0; 16]);
+
+        for il in 0..n_layers {
+            let p = format!("blk.{}", il);
+            let is_swa = il == 0;
+            let hd = if is_swa { 16 } else { 32 };
+            let n_kv = if is_swa { 2 } else { 1 };
+            let s = (il as u64 + 20) * 100;
+
+            b.tensor_f32(&format!("{}.attn_norm.weight", p), vec![n_embd as u64], vec![1.0; n_embd]);
+            b.tensor_f32(&format!("{}.attn_q.weight", p), vec![n_embd as u64, (2 * hd) as u64], pseudo_weights(n_embd * 2 * hd, s + 1, 0.15));
+            b.tensor_f32(&format!("{}.attn_k.weight", p), vec![n_embd as u64, (n_kv * hd) as u64], pseudo_weights(n_embd * n_kv * hd, s + 2, 0.15));
+            if is_swa {
+                b.tensor_f32(&format!("{}.attn_v.weight", p), vec![n_embd as u64, (n_kv * hd) as u64], pseudo_weights(n_embd * n_kv * hd, s + 3, 0.15));
+            }
+            b.tensor_f32(&format!("{}.attn_q_norm.weight", p), vec![hd as u64], vec![1.0; hd]);
+            b.tensor_f32(&format!("{}.attn_k_norm.weight", p), vec![hd as u64], vec![1.0; hd]);
+            b.tensor_f32(&format!("{}.attn_output.weight", p), vec![(2 * hd) as u64, n_embd as u64], pseudo_weights(2 * hd * n_embd, s + 4, 0.15));
+            b.tensor_f32(&format!("{}.post_attention_norm.weight", p), vec![n_embd as u64], vec![1.0; n_embd]);
+
+            b.tensor_f32(&format!("{}.ffn_norm.weight", p), vec![n_embd as u64], vec![1.0; n_embd]);
+            b.tensor_f32(&format!("{}.ffn_gate.weight", p), vec![n_embd as u64, n_ff as u64], pseudo_weights(n_embd * n_ff, s + 5, 0.15));
+            b.tensor_f32(&format!("{}.ffn_up.weight", p), vec![n_embd as u64, n_ff as u64], pseudo_weights(n_embd * n_ff, s + 6, 0.15));
+            b.tensor_f32(&format!("{}.ffn_down.weight", p), vec![n_ff as u64, n_embd as u64], pseudo_weights(n_ff * n_embd, s + 7, 0.15));
+            b.tensor_f32(&format!("{}.post_ffw_norm.weight", p), vec![n_embd as u64], vec![1.0; n_embd]);
+
+            b.tensor_f32(&format!("{}.ffn_gate_inp.weight", p), vec![n_embd as u64, n_expert as u64], pseudo_weights(n_embd * n_expert, s + 8, 0.2));
+            b.tensor_f32(&format!("{}.ffn_gate_inp.scale", p), vec![n_embd as u64], vec![1.1; n_embd]);
+            b.tensor_f32(&format!("{}.pre_ffw_norm_2.weight", p), vec![n_embd as u64], vec![1.0; n_embd]);
+            b.tensor_f32(&format!("{}.post_ffw_norm_1.weight", p), vec![n_embd as u64], vec![1.0; n_embd]);
+            b.tensor_f32(&format!("{}.post_ffw_norm_2.weight", p), vec![n_embd as u64], vec![1.0; n_embd]);
+            b.tensor_f32(
+                &format!("{}.ffn_gate_up_exps.weight", p),
+                vec![n_embd as u64, (2 * n_ff_exp) as u64, n_expert as u64],
+                pseudo_weights(n_embd * 2 * n_ff_exp * n_expert, s + 9, 0.15),
+            );
+            b.tensor_f32(
+                &format!("{}.ffn_down_exps.weight", p),
+                vec![n_ff_exp as u64, n_embd as u64, n_expert as u64],
+                pseudo_weights(n_ff_exp * n_embd * n_expert, s + 10, 0.15),
+            );
+            b.tensor_f32(&format!("{}.ffn_down_exps.scale", p), vec![n_expert as u64], vec![0.9, 1.0, 1.1, 0.95, 1.05, 0.85, 1.0, 0.98]);
+            b.tensor_f32(&format!("{}.layer_output_scale.weight", p), vec![1], vec![0.92]);
+        }
+        b.write_to(&path_moe);
+    }
+
+    let gguf_moe = GgufModelFile::open(&path_moe).expect("open hybrid moe");
+    let mut eng_moe = Gemma4NativeEngine::from_gguf(&gguf_moe).expect("load hybrid moe");
+
+    let moe_gpu = run_seq(&mut eng_moe);
+
+    eng_moe.force_split_for_test(0, false, None, false);
+    let moe_cpu = run_seq(&mut eng_moe);
+
+    // Lag 0 full GPU, Lag 1 Shared MLP på GPU + 4/8 eksperter på GPU + 4/8 eksperter på CPU (asynkron overlapp!)
+    eng_moe.force_split_for_test(1, false, Some((1, 4)), true);
+    let moe_hybrid = run_seq(&mut eng_moe);
+
+    // Lag 0+1 Shared MLP på GPU, 0 eksperter i Lag 1 på GPU (all 4 active experts CPU overlappet med GPU Shared MLP!)
+    eng_moe.force_split_for_test(1, false, Some((1, 0)), true);
+    let moe_shared_gpu_exps_cpu = run_seq(&mut eng_moe);
+
+    for (label, cand) in [
+        ("full_cpu", &moe_cpu),
+        ("partial_4of8_gpu_exps", &moe_hybrid),
+        ("shared_gpu_exps_cpu", &moe_shared_gpu_exps_cpu),
+    ] {
+        let diff = moe_gpu
+            .iter()
+            .zip(cand.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        println!("Gemma 4 MoE split-verifisering (full_gpu vs {}): max_diff={:.6}", label, diff);
+        assert!(diff < 1e-3, "Gemma 4 MoE avvik for {}: {}", label, diff);
+    }
+    let _ = std::fs::remove_file(&path_moe);
+}
+
+#[test]
+fn test_gemma4_cpu_quant_throughput_benchmark() {
+    // Reell Gemma 4 12B / 26B-A4B dimensjons-benchmark på lokal CPU (AVX2+FMA+F16C 2-row kjerner)
+    let n_embd = 3840usize;
+    let ffn_inter = 15360usize;
+    let x: Vec<f32> = (0..n_embd).map(|i| (((i * 19) % 97) as f32 - 48.0) * 0.01).collect();
+    let gov = crate::hardware::ResourceGovernor::new();
+
+    for (name, dtype) in [
+        ("Q4_K (Gemma 4 12B Q4_K_M)", GgmlDType::Q4K),
+        ("Q4_0 (Gemma 4 QAT q4_0)", GgmlDType::Q4_0),
+        ("Q5_1 (Gemma 4 26B UD-Q4_K_M)", GgmlDType::Q5_1),
+        ("Q6_K (Gemma 4 output/down)", GgmlDType::Q6K),
+    ] {
+        let w = make_deterministic_quant_matrix(dtype, ffn_inter, n_embd);
+        let bytes_mb = w.len() as f64 / (1024.0 * 1024.0);
+        // Warmup
+        let _ = gov.run_in_optimal_pool(crate::hardware::ResourceLevel::OptimalSubMax, || {
+            matmul_cpu_raw(&w, dtype, &x, 1, ffn_inter, n_embd).unwrap()
+        });
+        let iters = 8usize;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            let _ = gov.run_in_optimal_pool(crate::hardware::ResourceLevel::OptimalSubMax, || {
+                matmul_cpu_raw(&w, dtype, &x, 1, ffn_inter, n_embd).unwrap()
+            });
+        }
+        let dt_ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+        let gbps = (w.len() as f64 / 1e9) / (dt_ms / 1000.0);
+        println!(
+            "BENCH CPU 1-tok [{}x{}] {}: {:.2} ms ({:.1} MB, effektiv båndbredde {:.1} GB/s)",
+            ffn_inter, n_embd, name, dt_ms, bytes_mb, gbps
+        );
+    }
+}

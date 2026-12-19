@@ -1,4 +1,4 @@
-# Byggescript for Hugging Face Local Assistant MSI-installasjonspakke (v0.2.0 – Gemma 4 & Hybrid CUDA/AVX2)
+# Byggescript for Hugging Face Local Assistant MSI-installasjonspakke (Gemma 4 & Hybrid CUDA/AVX2+F16C)
 $ErrorActionPreference = "Stop"
 
 $repoRoot = (Get-Item $PSScriptRoot).Parent.FullName
@@ -76,11 +76,12 @@ if ($LASTEXITCODE -ne 0) {
 Remove-Item (Join-Path $PSScriptRoot "HuggingFaceLocalAssistant.wixpdb") -Force -ErrorAction SilentlyContinue
 
 if (Test-Path $msiFile) {
+    $pkgVer = ([xml](Get-Content (Join-Path $PSScriptRoot "Package.wxs"))).Wix.Package.Version
     $item = Get-Item $msiFile
     $sizeMb = [math]::Round(($item.Length / 1MB), 2)
     $hash = (Get-FileHash $msiFile -Algorithm SHA256).Hash
     Write-Host "========================================================" -ForegroundColor Green
-    Write-Host " MSI-installasjonsfil (v0.2.0) er ferdig bygget!" -ForegroundColor Green
+    Write-Host " MSI-installasjonsfil (v$pkgVer) er ferdig bygget!" -ForegroundColor Green
     Write-Host " Sti:       $msiFile" -ForegroundColor Yellow
     Write-Host " Størrelse: $sizeMb MB" -ForegroundColor Yellow
     Write-Host " SHA-256:   $hash" -ForegroundColor Yellow

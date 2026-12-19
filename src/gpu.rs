@@ -1,7 +1,12 @@
 use crate::inference::GgmlDType;
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+thread_local! {
+    static BOUND_CUDA_CTX: Cell<usize> = const { Cell::new(0) };
+}
 
 static PTX_IMAGE: &[u8] = include_bytes!("gguf_kernels.ptx");
 
@@ -538,6 +543,20 @@ impl CudaEngine {
     }
 
     #[inline(always)]
+    unsafe fn ensure_ctx_current(&self) -> bool {
+        let already = BOUND_CUDA_CTX.with(|c| c.get() == self.ctx);
+        if already {
+            return true;
+        }
+        if (self.cu_ctx_set_current)(self.ctx) == 0 {
+            BOUND_CUDA_CTX.with(|c| c.set(self.ctx));
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline(always)]
     unsafe fn htod_fast(&self, ws: &CudaWorkspace, d_dst: u64, src: &[f32]) -> bool {
         let bytes = src.len() * 4;
         if let (Some(htod_async), true) = (
@@ -548,6 +567,35 @@ impl CudaEngine {
             htod_async(d_dst, ws.h_x_pinned as *const c_void, bytes, self.stream) == 0
         } else {
             (self.cu_memcpy_htod)(d_dst, src.as_ptr() as *const c_void, bytes) == 0
+        }
+    }
+
+    /// Asynkron HtoD av to etterfølgende f32-slices via pinned staging buffer (kun én sammenhengende kopi).
+    #[inline(always)]
+    unsafe fn htod_two_slices_fast(
+        &self,
+        ws: &CudaWorkspace,
+        d_dst1: u64,
+        src1: &[f32],
+        d_dst2: u64,
+        src2: &[f32],
+    ) -> bool {
+        let b1 = src1.len() * 4;
+        let b2 = src2.len() * 4;
+        let total = b1 + b2;
+        if let (Some(htod_async), true) = (
+            self.cu_memcpy_htod_async,
+            self.stream != 0 && !ws.h_x_pinned.is_null() && total <= ws.h_x_cap_bytes,
+        ) {
+            let p1 = ws.h_x_pinned as *mut u8;
+            let p2 = p1.add(b1);
+            std::ptr::copy_nonoverlapping(src1.as_ptr() as *const u8, p1, b1);
+            std::ptr::copy_nonoverlapping(src2.as_ptr() as *const u8, p2, b2);
+            htod_async(d_dst1, p1 as *const c_void, b1, self.stream) == 0
+                && htod_async(d_dst2, p2 as *const c_void, b2, self.stream) == 0
+        } else {
+            (self.cu_memcpy_htod)(d_dst1, src1.as_ptr() as *const c_void, b1) == 0
+                && (self.cu_memcpy_htod)(d_dst2, src2.as_ptr() as *const c_void, b2) == 0
         }
     }
 
@@ -577,21 +625,18 @@ impl CudaEngine {
         }
     }
 
-    /// Sjekker om det er trygt å allokere `bytes` i GPU VRAM uten å overskride sikkerhetsmarginen.
-    /// Reserverer minst ~1.1 GB (eller 12.5% av total VRAM) for Windows DWM og skjermvisning,
-    /// slik at 8 GB GPUer trygt kan utnytte opptil ~6.3 GB til f.eks. Gemma 4 E4B og 8B-modeller.
-    pub fn can_safely_alloc(&self, bytes: usize) -> bool {
-        if bytes == 0 {
-            return true;
-        }
+    /// Returnerer hvor mange ekstra bytes som trygt kan allokeres i GPU VRAM akkurat nå.
+    /// Reserverer ~10 % (minst 900 MB) til Windows DWM/skjermvisning og tillater opptil 85 %
+    /// av total VRAM til modellvekter (f.eks. ~6,8 GB på 8 GB RTX 4060 -> 3–4 flere Gemma 4-lag på GPU!).
+    pub fn safe_allocatable_bytes(&self) -> usize {
         unsafe {
-            if (self.cu_ctx_set_current)(self.ctx) != 0 {
-                return false;
+            if !self.ensure_ctx_current() {
+                return 0;
             }
             let mut free_vram = 0usize;
             let mut total_vram = 0usize;
             if (self.cu_mem_get_info)(&mut free_vram, &mut total_vram) != 0 {
-                return false;
+                return 0;
             }
             if let Some(tel) = query_gpu_telemetry() {
                 if tel.vram_total_mb > 0 {
@@ -602,24 +647,29 @@ impl CudaEngine {
                 }
             }
 
-            let max_offload_bytes = (total_vram * 80) / 100;
+            let max_offload_bytes = (total_vram * 85) / 100;
             let current_offloaded = self.offloaded_bytes.load(Ordering::Relaxed);
-            if current_offloaded + bytes > max_offload_bytes {
-                return false;
-            }
+            let cap_headroom = max_offload_bytes.saturating_sub(current_offloaded);
 
-            let safety_reserve = (total_vram / 8).max(1100 * 1024 * 1024);
-            if free_vram <= bytes + safety_reserve {
-                return false;
-            }
-            true
+            let safety_reserve = (total_vram / 10).max(900 * 1024 * 1024);
+            let free_headroom = free_vram.saturating_sub(safety_reserve);
+
+            cap_headroom.min(free_headroom)
         }
+    }
+
+    /// Sjekker om det er trygt å allokere `bytes` i GPU VRAM uten å overskride sikkerhetsmarginen.
+    pub fn can_safely_alloc(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        self.safe_allocatable_bytes() >= bytes
     }
 
     /// Returnerer true dersom GPU VRAM er under reelt minnepress (med hysterese mot oscillasjon).
     pub fn is_vram_under_pressure(&self) -> bool {
         unsafe {
-            if (self.cu_ctx_set_current)(self.ctx) != 0 {
+            if !self.ensure_ctx_current() {
                 return true;
             }
             let mut free_vram = 0usize;
@@ -636,8 +686,8 @@ impl CudaEngine {
                 }
             }
 
-            let pressure_floor = (total_vram / 10).max(800 * 1024 * 1024);
-            let max_offload_bytes = (total_vram * 84) / 100;
+            let pressure_floor = (total_vram / 12).max(650 * 1024 * 1024);
+            let max_offload_bytes = (total_vram * 88) / 100;
             let current_offloaded = self.offloaded_bytes.load(Ordering::Relaxed);
             free_vram < pressure_floor || current_offloaded > max_offload_bytes
         }
@@ -658,7 +708,7 @@ impl CudaEngine {
         }
 
         unsafe {
-            if (self.cu_ctx_set_current)(self.ctx) != 0 {
+            if !self.ensure_ctx_current() {
                 return None;
             }
 
@@ -852,7 +902,7 @@ impl CudaEngine {
 
         let mut ws = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            if (self.cu_ctx_set_current)(self.ctx) != 0 {
+            if !self.ensure_ctx_current() {
                 return false;
             }
             if !self.ensure_ws_capacity(&mut ws, x_bytes, out_bytes, 0, 0) {
@@ -891,7 +941,7 @@ impl CudaEngine {
 
         let mut ws = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            if (self.cu_ctx_set_current)(self.ctx) != 0 {
+            if !self.ensure_ctx_current() {
                 return None;
             }
             if !self.ensure_ws_capacity(&mut ws, x_bytes, total_out_bytes, 0, 0) {
@@ -911,17 +961,38 @@ impl CudaEngine {
                 offset_bytes += slice_bytes;
             }
 
-            let mut flat_results = vec![0.0f32; m * total_n];
-            if !self.dtoh_fast(&ws, &mut flat_results, ws.d_out) {
-                return None;
-            }
-
             let mut results = Vec::with_capacity(targets.len());
-            let mut current_offset = 0usize;
-            for &(_, n) in targets {
-                let count = m * n;
-                results.push(flat_results[current_offset..current_offset + count].to_vec());
-                current_offset += count;
+            if let (Some(dtoh_async), Some(sync), true) = (
+                self.cu_memcpy_dtoh_async,
+                self.cu_stream_sync,
+                self.stream != 0
+                    && !ws.h_out_pinned.is_null()
+                    && total_out_bytes <= ws.h_out_cap_bytes,
+            ) {
+                if dtoh_async(ws.h_out_pinned, ws.d_out, total_out_bytes, self.stream) != 0
+                    || sync(self.stream) != 0
+                {
+                    return None;
+                }
+                let pinned_f32 =
+                    std::slice::from_raw_parts(ws.h_out_pinned as *const f32, m * total_n);
+                let mut current_offset = 0usize;
+                for &(_, n) in targets {
+                    let count = m * n;
+                    results.push(pinned_f32[current_offset..current_offset + count].to_vec());
+                    current_offset += count;
+                }
+            } else {
+                let mut flat_results = vec![0.0f32; m * total_n];
+                if !self.dtoh_fast(&ws, &mut flat_results, ws.d_out) {
+                    return None;
+                }
+                let mut current_offset = 0usize;
+                for &(_, n) in targets {
+                    let count = m * n;
+                    results.push(flat_results[current_offset..current_offset + count].to_vec());
+                    current_offset += count;
+                }
             }
 
             Some(results)
@@ -949,7 +1020,7 @@ impl CudaEngine {
 
         let mut ws = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            if (self.cu_ctx_set_current)(self.ctx) != 0 {
+            if !self.ensure_ctx_current() {
                 return None;
             }
             if !self.ensure_ws_capacity(&mut ws, in_bytes, out_bytes, inter_bytes, inter_bytes) {
@@ -1112,7 +1183,7 @@ impl CudaEngine {
 
         let mut ws = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            if (self.cu_ctx_set_current)(self.ctx) != 0 {
+            if !self.ensure_ctx_current() {
                 return None;
             }
             if !self.ensure_ws_capacity(&mut ws, in_bytes, out_bytes, inter1_bytes, inter2_bytes) {
@@ -1180,6 +1251,548 @@ impl CudaEngine {
                 return None;
             }
             Some(out)
+        }
+    }
+
+    /// Fusjonert Gemma 4 PLE-residual på GPU (`proj(gelu_tanh(inp_gate(x)) * ple_slice)`):
+    /// Kjører begge PLE-matrisene + GeGLU i ÉN PCIe-rundtur i stedet for to (sparer 42 syncs/token på E4B!).
+    pub fn ple_geglu_fused(
+        &self,
+        inp_gate_buf: &CudaWeightBuffer,
+        proj_buf: &CudaWeightBuffer,
+        x: &[f32],
+        ple_slice: &[f32],
+        m: usize,
+        n_embd: usize,
+        n_ple: usize,
+    ) -> Option<Vec<f32>> {
+        let in_bytes = m * n_embd * 4;
+        let ple_bytes = m * n_ple * 4;
+        let out_bytes = m * n_embd * 4;
+
+        let mut ws = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            if !self.ensure_ctx_current() {
+                return None;
+            }
+            if !self.ensure_ws_capacity(&mut ws, in_bytes, out_bytes, ple_bytes, ple_bytes) {
+                return None;
+            }
+            if !self.htod_two_slices_fast(
+                &ws,
+                ws.d_x,
+                &x[..m * n_embd],
+                ws.d_inter2,
+                &ple_slice[..m * n_ple],
+            ) {
+                return None;
+            }
+            if !self.launch_matmul_raw(inp_gate_buf, ws.d_x, ws.d_inter1, m, n_ple, n_embd) {
+                return None;
+            }
+            let mut arg_gate = ws.d_inter1;
+            let mut arg_up = ws.d_inter2;
+            let mut arg_elems = (m * n_ple) as i32;
+            let mut act_params: [*mut c_void; 3] = [
+                &mut arg_gate as *mut u64 as *mut c_void,
+                &mut arg_up as *mut u64 as *mut c_void,
+                &mut arg_elems as *mut i32 as *mut c_void,
+            ];
+            let needed_blocks = (((m * n_ple) as u32) + 255) / 256;
+            let cap = self.max_grid_x.load(Ordering::Relaxed).max(8);
+            let grid_x = needed_blocks.min(cap).max(1);
+            if (self.cu_launch_kernel)(
+                self.fn_geglu,
+                grid_x,
+                1,
+                1,
+                256,
+                1,
+                1,
+                0,
+                self.stream,
+                act_params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) != 0
+            {
+                return None;
+            }
+            if !self.launch_matmul_raw(proj_buf, ws.d_inter1, ws.d_out, m, n_embd, n_ple) {
+                return None;
+            }
+            let mut out = vec![0.0f32; m * n_embd];
+            if !self.dtoh_fast(&ws, &mut out, ws.d_out) {
+                return None;
+            }
+            Some(out)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn queue_dtoh_async_job<'a>(
+        &'a self,
+        ws: MutexGuard<'a, CudaWorkspace>,
+        out_elems: usize,
+    ) -> Option<AsyncGpuJob<'a>> {
+        let out_bytes = out_elems * 4;
+        if let (Some(dtoh_async), Some(_sync), true) = (
+            self.cu_memcpy_dtoh_async,
+            self.cu_stream_sync,
+            self.stream != 0 && !ws.h_out_pinned.is_null() && out_bytes <= ws.h_out_cap_bytes,
+        ) {
+            if dtoh_async(ws.h_out_pinned, ws.d_out, out_bytes, self.stream) != 0 {
+                return None;
+            }
+            Some(AsyncGpuJob {
+                engine: self,
+                ws,
+                out_elems,
+                in_flight: true,
+                fallback_result: None,
+            })
+        } else {
+            let mut out = vec![0.0f32; out_elems];
+            if !self.dtoh_fast(&ws, &mut out, ws.d_out) {
+                return None;
+            }
+            Some(AsyncGpuJob {
+                engine: self,
+                ws,
+                out_elems,
+                in_flight: false,
+                fallback_result: Some(out),
+            })
+        }
+    }
+
+    /// Starter en ikke-blokkerende GPU-matmul (for ekte GPU+CPU-overlapp på delte grenselag!).
+    #[allow(dead_code)]
+    pub fn begin_matmul_async<'a>(
+        &'a self,
+        buf: &CudaWeightBuffer,
+        x: &[f32],
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Option<AsyncGpuJob<'a>> {
+        if m == 0 || n == 0 || k == 0 || x.len() < m * k {
+            return None;
+        }
+        let x_bytes = m * k * 4;
+        let out_elems = m * n;
+        let out_bytes = out_elems * 4;
+
+        let mut ws = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            if !self.ensure_ctx_current() {
+                return None;
+            }
+            if !self.ensure_ws_capacity(&mut ws, x_bytes, out_bytes, 0, 0) {
+                return None;
+            }
+            if !self.htod_fast(&ws, ws.d_x, &x[..m * k]) {
+                return None;
+            }
+            if !self.launch_matmul_raw(buf, ws.d_x, ws.d_out, m, n, k) {
+                return None;
+            }
+            self.queue_dtoh_async_job(ws, out_elems)
+        }
+    }
+
+    /// Starter en ikke-blokkerende samlet GPU-kjøring for flere projeksjoner på samme input `x`
+    /// (brukes f.eks. når Q er på GPU og K/V er på CPU på et grenselag).
+    pub fn begin_matmul_group_async<'a>(
+        &'a self,
+        targets: &[(&CudaWeightBuffer, usize)],
+        x: &[f32],
+        m: usize,
+        k: usize,
+    ) -> Option<AsyncGpuJob<'a>> {
+        if targets.is_empty() || m == 0 || k == 0 || x.len() < m * k {
+            return None;
+        }
+        let x_bytes = m * k * 4;
+        let total_n: usize = targets.iter().map(|&(_, n)| n).sum();
+        let out_elems = m * total_n;
+        let out_bytes = out_elems * 4;
+
+        let mut ws = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            if !self.ensure_ctx_current() {
+                return None;
+            }
+            if !self.ensure_ws_capacity(&mut ws, x_bytes, out_bytes, 0, 0) {
+                return None;
+            }
+            if !self.htod_fast(&ws, ws.d_x, &x[..m * k]) {
+                return None;
+            }
+            let mut offset_bytes = 0usize;
+            for &(buf, n) in targets {
+                if !self.launch_matmul_raw(buf, ws.d_x, ws.d_out + offset_bytes as u64, m, n, k) {
+                    return None;
+                }
+                offset_bytes += m * n * 4;
+            }
+            self.queue_dtoh_async_job(ws, out_elems)
+        }
+    }
+
+    /// Starter Gemma 4 MoE Shared Dense MLP + eventuelle GPU-bosatte eksperter i ÉN asynkron CUDA-batch!
+    /// Returnerer umiddelbart slik at CPU kan kjøre CPU-bosatte eksperter 100 % parallelt med GPU!
+    /// Output-layout i resultatet:
+    /// - Hvis `shared_mlp.is_some()`: først `n_embd` floats for `cur_mlp`, deretter `k_gpu * n_embd` floats for hver GPU-ekspert.
+    /// - Ellers: `k_gpu * n_embd` floats for hver GPU-ekspert.
+    pub fn begin_gemma4_moe_gpu_async<'a>(
+        &'a self,
+        shared_mlp: Option<(
+            &CudaWeightBuffer,
+            &CudaWeightBuffer,
+            &CudaWeightBuffer,
+            usize,
+            &[f32],
+        )>,
+        moe_in: &[f32],
+        gpu_experts: Gemma4GpuExpertBatch<'_>,
+        n_embd: usize,
+        n_ff_exp: usize,
+    ) -> Option<AsyncGpuJob<'a>> {
+        let k_gpu = gpu_experts.len();
+        let has_shared = shared_mlp.is_some();
+        if !has_shared && k_gpu == 0 {
+            return None;
+        }
+
+        let need_x = ((if has_shared { 1 } else { 0 }) + (if k_gpu > 0 { 1 } else { 0 }))
+            * n_embd
+            * 4;
+        let out_vecs = (if has_shared { 1 } else { 0 }) + k_gpu;
+        let out_elems = out_vecs * n_embd;
+        let need_out = out_elems * 4;
+
+        let shared_inter = shared_mlp.map(|s| s.3).unwrap_or(0);
+        let exp_inter1 = match gpu_experts {
+            Gemma4GpuExpertBatch::None => 0,
+            Gemma4GpuExpertBatch::Merged { .. } => 2 * n_ff_exp,
+            Gemma4GpuExpertBatch::Separate { .. } => n_ff_exp,
+        };
+        let need_inter1 = shared_inter.max(exp_inter1) * 4;
+        let need_inter2 = shared_inter.max(n_ff_exp) * 4;
+
+        let mut ws = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            if !self.ensure_ctx_current() {
+                return None;
+            }
+            if !self.ensure_ws_capacity(&mut ws, need_x, need_out, need_inter1, need_inter2) {
+                return None;
+            }
+
+            let d_x_mlp = ws.d_x;
+            let d_x_moe = if has_shared {
+                ws.d_x + (n_embd * 4) as u64
+            } else {
+                ws.d_x
+            };
+
+            match (shared_mlp, k_gpu > 0) {
+                (Some((_, _, _, _, mlp_in)), true) => {
+                    if !self.htod_two_slices_fast(
+                        &ws,
+                        d_x_mlp,
+                        &mlp_in[..n_embd],
+                        d_x_moe,
+                        &moe_in[..n_embd],
+                    ) {
+                        return None;
+                    }
+                }
+                (Some((_, _, _, _, mlp_in)), false) => {
+                    if !self.htod_fast(&ws, d_x_mlp, &mlp_in[..n_embd]) {
+                        return None;
+                    }
+                }
+                (None, true) => {
+                    if !self.htod_fast(&ws, d_x_moe, &moe_in[..n_embd]) {
+                        return None;
+                    }
+                }
+                (None, false) => return None,
+            }
+
+            let cap = self.max_grid_x.load(Ordering::Relaxed).max(8);
+            let mut out_offset_bytes = 0u64;
+
+            // 1. Kjør Shared Dense GeGLU MLP på GPU
+            if let Some((g_buf, u_buf, d_buf, ffn_inter, _)) = shared_mlp {
+                if !self.launch_matmul_raw(g_buf, d_x_mlp, ws.d_inter1, 1, ffn_inter, n_embd)
+                    || !self.launch_matmul_raw(u_buf, d_x_mlp, ws.d_inter2, 1, ffn_inter, n_embd)
+                {
+                    return None;
+                }
+                let mut arg_gate = ws.d_inter1;
+                let mut arg_up = ws.d_inter2;
+                let mut arg_elems = ffn_inter as i32;
+                let mut act_params: [*mut c_void; 3] = [
+                    &mut arg_gate as *mut u64 as *mut c_void,
+                    &mut arg_up as *mut u64 as *mut c_void,
+                    &mut arg_elems as *mut i32 as *mut c_void,
+                ];
+                let grid_x = (((ffn_inter as u32) + 255) / 256).min(cap).max(1);
+                if (self.cu_launch_kernel)(
+                    self.fn_geglu,
+                    grid_x,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    self.stream,
+                    act_params.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                ) != 0
+                {
+                    return None;
+                }
+                if !self.launch_matmul_raw(
+                    d_buf,
+                    ws.d_inter1,
+                    ws.d_out + out_offset_bytes,
+                    1,
+                    n_embd,
+                    ffn_inter,
+                ) {
+                    return None;
+                }
+                out_offset_bytes += (n_embd * 4) as u64;
+            }
+
+            // 2. Kjør alle GPU-bosatte MoE-eksperter back-to-back på samme strøm (null CPU-sync mellom eksperter!)
+            match gpu_experts {
+                Gemma4GpuExpertBatch::None => {}
+                Gemma4GpuExpertBatch::Merged {
+                    gate_up_buf,
+                    down_buf,
+                    offsets,
+                } => {
+                    let grid_x = (((n_ff_exp as u32) + 255) / 256).min(cap).max(1);
+                    for &(gu_off, dn_off) in offsets {
+                        if !self.launch_matmul_ptr(
+                            gate_up_buf.d_ptr + gu_off as u64,
+                            gate_up_buf.dtype,
+                            d_x_moe,
+                            ws.d_inter1,
+                            1,
+                            2 * n_ff_exp,
+                            n_embd,
+                        ) {
+                            return None;
+                        }
+                        let mut arg_gu = ws.d_inter1;
+                        let mut arg_out_act = ws.d_inter2;
+                        let mut arg_m = 1i32;
+                        let mut arg_nff = n_ff_exp as i32;
+                        let mut act_params: [*mut c_void; 4] = [
+                            &mut arg_gu as *mut u64 as *mut c_void,
+                            &mut arg_out_act as *mut u64 as *mut c_void,
+                            &mut arg_m as *mut i32 as *mut c_void,
+                            &mut arg_nff as *mut i32 as *mut c_void,
+                        ];
+                        if (self.cu_launch_kernel)(
+                            self.fn_geglu_split,
+                            grid_x,
+                            1,
+                            1,
+                            256,
+                            1,
+                            1,
+                            0,
+                            self.stream,
+                            act_params.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                        ) != 0
+                        {
+                            return None;
+                        }
+                        if !self.launch_matmul_ptr(
+                            down_buf.d_ptr + dn_off as u64,
+                            down_buf.dtype,
+                            ws.d_inter2,
+                            ws.d_out + out_offset_bytes,
+                            1,
+                            n_embd,
+                            n_ff_exp,
+                        ) {
+                            return None;
+                        }
+                        out_offset_bytes += (n_embd * 4) as u64;
+                    }
+                }
+                Gemma4GpuExpertBatch::Separate {
+                    gate_buf,
+                    up_buf,
+                    down_buf,
+                    offsets,
+                } => {
+                    let grid_x = (((n_ff_exp as u32) + 255) / 256).min(cap).max(1);
+                    for &(g_off, u_off, d_off) in offsets {
+                        if !self.launch_matmul_ptr(
+                            gate_buf.d_ptr + g_off as u64,
+                            gate_buf.dtype,
+                            d_x_moe,
+                            ws.d_inter1,
+                            1,
+                            n_ff_exp,
+                            n_embd,
+                        ) || !self.launch_matmul_ptr(
+                            up_buf.d_ptr + u_off as u64,
+                            up_buf.dtype,
+                            d_x_moe,
+                            ws.d_inter2,
+                            1,
+                            n_ff_exp,
+                            n_embd,
+                        ) {
+                            return None;
+                        }
+                        let mut arg_gate = ws.d_inter1;
+                        let mut arg_up = ws.d_inter2;
+                        let mut arg_elems = n_ff_exp as i32;
+                        let mut act_params: [*mut c_void; 3] = [
+                            &mut arg_gate as *mut u64 as *mut c_void,
+                            &mut arg_up as *mut u64 as *mut c_void,
+                            &mut arg_elems as *mut i32 as *mut c_void,
+                        ];
+                        if (self.cu_launch_kernel)(
+                            self.fn_geglu,
+                            grid_x,
+                            1,
+                            1,
+                            256,
+                            1,
+                            1,
+                            0,
+                            self.stream,
+                            act_params.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                        ) != 0
+                        {
+                            return None;
+                        }
+                        if !self.launch_matmul_ptr(
+                            down_buf.d_ptr + d_off as u64,
+                            down_buf.dtype,
+                            ws.d_inter1,
+                            ws.d_out + out_offset_bytes,
+                            1,
+                            n_embd,
+                            n_ff_exp,
+                        ) {
+                            return None;
+                        }
+                        out_offset_bytes += (n_embd * 4) as u64;
+                    }
+                }
+            }
+
+            self.queue_dtoh_async_job(ws, out_elems)
+        }
+    }
+}
+
+pub enum Gemma4GpuExpertBatch<'a> {
+    None,
+    Merged {
+        gate_up_buf: &'a CudaWeightBuffer,
+        down_buf: &'a CudaWeightBuffer,
+        offsets: &'a [(usize, usize)],
+    },
+    Separate {
+        gate_buf: &'a CudaWeightBuffer,
+        up_buf: &'a CudaWeightBuffer,
+        down_buf: &'a CudaWeightBuffer,
+        offsets: &'a [(usize, usize, usize)],
+    },
+}
+
+impl<'a> Gemma4GpuExpertBatch<'a> {
+    fn len(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Merged { offsets, .. } => offsets.len(),
+            Self::Separate { offsets, .. } => offsets.len(),
+        }
+    }
+}
+
+/// Asynkron GPU-jobb som lar CPU utføre andre beregninger samtidig mens CUDA-strømmen jobber.
+pub struct AsyncGpuJob<'a> {
+    engine: &'a CudaEngine,
+    ws: MutexGuard<'a, CudaWorkspace>,
+    out_elems: usize,
+    in_flight: bool,
+    fallback_result: Option<Vec<f32>>,
+}
+
+impl<'a> AsyncGpuJob<'a> {
+    pub fn finish(mut self) -> Option<Vec<f32>> {
+        if let Some(res) = self.fallback_result.take() {
+            self.in_flight = false;
+            return Some(res);
+        }
+        let mut out = vec![0.0f32; self.out_elems];
+        if self.finish_into_inner(&mut out) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn finish_into(mut self, dst: &mut [f32]) -> bool {
+        if dst.len() < self.out_elems {
+            return false;
+        }
+        if let Some(res) = self.fallback_result.take() {
+            self.in_flight = false;
+            dst[..self.out_elems].copy_from_slice(&res[..self.out_elems]);
+            return true;
+        }
+        self.finish_into_inner(dst)
+    }
+
+    fn finish_into_inner(&mut self, dst: &mut [f32]) -> bool {
+        if !self.in_flight {
+            return false;
+        }
+        self.in_flight = false;
+        unsafe {
+            if let Some(sync) = self.engine.cu_stream_sync {
+                if sync(self.engine.stream) != 0 {
+                    return false;
+                }
+            }
+            std::ptr::copy_nonoverlapping(
+                self.ws.h_out_pinned as *const u8,
+                dst.as_mut_ptr() as *mut u8,
+                self.out_elems * 4,
+            );
+            true
+        }
+    }
+}
+
+impl<'a> Drop for AsyncGpuJob<'a> {
+    fn drop(&mut self) {
+        if self.in_flight {
+            self.in_flight = false;
+            unsafe {
+                if let Some(sync) = self.engine.cu_stream_sync {
+                    let _ = sync(self.engine.stream);
+                }
+            }
         }
     }
 }

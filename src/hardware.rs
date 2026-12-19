@@ -155,25 +155,26 @@ impl ResourceGovernor {
             .unwrap_or(4)
             .max(1);
 
-        // Trygt under maksimalt: ~75% av kjerner, og alltid minst 1-2 kjerner ledig til OS/UI
+        // Trygt under maksimalt: bruk nesten alle kjerner (spesielt viktig når lag er fordelt mellom GPU og CPU),
+        // men hold alltid 2 tråder ledig til Windows, UI og CUDA-driveren på 6+ kjerne-CPUer.
         let submax_threads = if total_cores <= 2 {
             1
         } else if total_cores <= 4 {
             total_cores - 1
+        } else if total_cores <= 8 {
+            total_cores - 1
         } else {
-            ((total_cores * 3) / 4)
-                .min(total_cores.saturating_sub(2))
-                .max(2)
+            total_cores.saturating_sub(2).max(2)
         };
 
-        let balanced_threads = (total_cores / 2).max(1).min(submax_threads);
-        let low_threads = if total_cores >= 4 { 2 } else { 1 };
+        let balanced_threads = ((total_cores * 2) / 3).max(2).min(submax_threads);
+        let low_threads = (total_cores / 3).max(2).min(balanced_threads);
 
-        let build_pool = |num_threads: usize, lowest_prio: bool| -> rayon::ThreadPool {
+        let build_pool = |num_threads: usize, prio_mode: i32| -> rayon::ThreadPool {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(num_threads)
                 .start_handler(move |_| {
-                    lower_current_thread_priority(lowest_prio);
+                    set_current_thread_priority_mode(prio_mode);
                 })
                 .build()
                 .unwrap_or_else(|_| {
@@ -184,10 +185,14 @@ impl ResourceGovernor {
                 })
         };
 
-        let pool_submax = build_pool(submax_threads, false);
-        let pool_balanced = build_pool(balanced_threads, false);
-        let pool_low = build_pool(low_threads, true);
-        let pool_minimal = build_pool(1, true);
+        // KRITISK for Intel Hybrid-CPUer (12./13./14. gen P-cores + E-cores på Windows 11):
+        // THREAD_PRIORITY_BELOW_NORMAL får Intel Thread Director til å flytte arbeidere til trege E-cores!
+        // Derfor kjører OptimalSubMax med NORMAL prioritet (0) slik at P-cores mettes maksimalt,
+        // mens Balanced/LowResources bruker lavere prioritet for å holde systemet responsivt.
+        let pool_submax = build_pool(submax_threads, 0);
+        let pool_balanced = build_pool(balanced_threads, -1);
+        let pool_low = build_pool(low_threads, -1);
+        let pool_minimal = build_pool(1, -2);
 
         Self {
             total_cores,
@@ -241,33 +246,33 @@ impl ResourceGovernor {
             (false, 0)
         };
 
-        // Merk: GPU-inferens allokerer 0 bytes ny VRAM under kjøring (alt ligger i fast workspace).
-        // Lav ledig VRAM skal derfor ALDRI låse tråden i CriticalPause, kun justere GPU-grid skånsomt.
-        let vram_tight = tel.vram_total_mb > 0 && tel.vram_free_mb < 350;
-        let gpu_hot_crit = tel.temp_c >= 90;
-        let gpu_hot_low = tel.temp_c >= 85;
-        let gpu_hot_bal = tel.temp_c >= 80;
+        // Merk: Ved hybrid GPU+CPU-fordeling fyller minnekartlagte (mmap) CPU-lag Windows' RAM-cache,
+        // slik at memory_load_pct ofte er 88–94 % selv når pagefile og systemet har det helt fint.
+        // Vi må IKKE kvele CPU-trådene til 2 kjerner eller sove 4 ms/token pga. normal mmap-caching!
+        let vram_tight = tel.vram_total_mb > 0 && tel.vram_free_mb < 250;
+        let gpu_hot_crit = tel.temp_c >= 91;
+        let gpu_hot_low = tel.temp_c >= 86;
+        let gpu_hot_bal = tel.temp_c >= 82;
 
         let (level, recommended_threads, prefill_chunk_size, throttle_sleep_ms) =
-            if (avail_phys_mb < 350 && memory_load_pct >= 97)
-                || avail_page_file_mb < 350
+            if (avail_phys_mb < 250 && memory_load_pct >= 98)
+                || avail_page_file_mb < 300
                 || gpu_hot_crit
             {
-                (ResourceLevel::CriticalPause, 1, 16, 12)
-            } else if avail_phys_mb < 900
-                || avail_page_file_mb < 800
-                || memory_load_pct >= 92
+                (ResourceLevel::CriticalPause, 1, 16, 10)
+            } else if (avail_phys_mb < 500 && memory_load_pct >= 96)
+                || avail_page_file_mb < 600
                 || gpu_hot_low
             {
-                (ResourceLevel::LowResources, self.low_threads, 32, 4)
+                // Ingen kunstig trådsøvn i forgrunnen med mindre GPU er varm
+                let sleep_ms = if gpu_hot_low || !app_focused { 3 } else { 0 };
+                (ResourceLevel::LowResources, self.low_threads, 32, sleep_ms)
             } else if !app_focused
-                || avail_phys_mb < 1600
-                || avail_page_file_mb < 1400
-                || memory_load_pct >= 87
+                || (avail_phys_mb < 1000 && memory_load_pct >= 93)
+                || avail_page_file_mb < 1100
                 || gpu_hot_bal
                 || vram_tight
             {
-                // Ved aktiv bruk unngår vi kunstig trådsøvn i Balanced slik at tekstflyten er lynrask
                 let sleep_ms = if !app_focused { 1 } else { 0 };
                 (ResourceLevel::Balanced, self.balanced_threads, 64, sleep_ms)
             } else {
@@ -424,17 +429,26 @@ pub fn query_fast_memory_status() -> (u64, u64, u32) {
 }
 
 #[cfg(windows)]
+pub fn set_current_thread_priority_mode(prio_mode: i32) {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), prio_mode);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_current_thread_priority_mode(_prio_mode: i32) {}
+
+#[cfg(windows)]
+#[allow(dead_code)]
 pub fn lower_current_thread_priority(lowest: bool) {
     const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
     const THREAD_PRIORITY_LOWEST: i32 = -2;
-    unsafe {
-        let prio = if lowest {
-            THREAD_PRIORITY_LOWEST
-        } else {
-            THREAD_PRIORITY_BELOW_NORMAL
-        };
-        let _ = SetThreadPriority(GetCurrentThread(), prio);
-    }
+    let prio = if lowest {
+        THREAD_PRIORITY_LOWEST
+    } else {
+        THREAD_PRIORITY_BELOW_NORMAL
+    };
+    set_current_thread_priority_mode(prio);
 }
 
 #[cfg(not(windows))]

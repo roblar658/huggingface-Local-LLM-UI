@@ -39,6 +39,8 @@ struct Gemma4MoeWeights {
     n_expert: usize,
     n_expert_used: usize,
     n_ff_exp: usize,
+    /// Antall eksperter `0..gpu_expert_count` som ligger i GPU VRAM for dette laget (0, delvis eller alle `n_expert`).
+    gpu_expert_count: usize,
 }
 
 struct Gemma4PleBlockWeights {
@@ -141,7 +143,14 @@ impl Gemma4Block {
     pub fn experts_on_gpu(&self) -> bool {
         match &self.moe {
             None => true,
-            Some(moe) => moe.down_exps.gpu_buf.is_some(),
+            Some(moe) => moe.gpu_expert_count >= moe.n_expert && moe.down_exps.gpu_buf.is_some(),
+        }
+    }
+
+    pub fn has_any_experts_on_gpu(&self) -> bool {
+        match &self.moe {
+            None => false,
+            Some(moe) => moe.gpu_expert_count > 0 && moe.down_exps.gpu_buf.is_some(),
         }
     }
 
@@ -237,8 +246,10 @@ impl Gemma4Block {
         let Some(cuda) = crate::gpu::CudaEngine::global() else {
             return false;
         };
-        let needed = self.non_expert_weight_bytes();
-        if !cuda.can_safely_alloc(needed) {
+        let remaining = self
+            .non_expert_weight_bytes()
+            .saturating_sub(self.non_expert_gpu_bytes());
+        if !cuda.can_safely_alloc(remaining) {
             return false;
         }
         let mut all_ok = true;
@@ -255,6 +266,108 @@ impl Gemma4Block {
         true
     }
 
+    pub fn non_expert_gpu_bytes(&self) -> usize {
+        let mut sum = 0usize;
+        let add_opt = |w: &Option<MmapWeight>, s: &mut usize| {
+            if let Some(ref mw) = w {
+                if let Some(ref b) = mw.gpu_buf {
+                    *s += b.byte_len;
+                }
+            }
+        };
+        add_opt(&self.attn_qkv, &mut sum);
+        add_opt(&self.attn_q, &mut sum);
+        add_opt(&self.attn_k, &mut sum);
+        add_opt(&self.attn_v, &mut sum);
+        for w in [&self.attn_output, &self.ffn_gate, &self.ffn_up, &self.ffn_down] {
+            if let Some(ref b) = w.gpu_buf {
+                sum += b.byte_len;
+            }
+        }
+        if let Some(ref ple) = self.ple {
+            for w in [&ple.inp_gate, &ple.proj] {
+                if let Some(ref b) = w.gpu_buf {
+                    sum += b.byte_len;
+                }
+            }
+        }
+        if let Some(ref moe) = self.moe {
+            if let Some(ref b) = moe.gate_inp.gpu_buf {
+                sum += b.byte_len;
+            }
+        }
+        sum
+    }
+
+    /// Delvis grenselag-offloading: når et helt Gemma 4-lag ikke får plass i gjenværende VRAM,
+    /// utnytter vi hver siste ledige MB ved å prioritere:
+    /// 1) Fusjonert FFN-trio (`ffn_gate + ffn_up + ffn_down` = ~75 % av lagets båndbredde -> 1 GPU-kjerne!)
+    /// 2) Attention-projeksjoner (`attn_qkv` eller `attn_q/k/v + attn_output`)
+    /// 3) Største enkeltmatriser som får plass (kjøres med ekte GPU+CPU-overlapp i `matmul_group_hybrid`!)
+    pub fn try_promote_partial_non_experts_to_gpu(&mut self) -> usize {
+        let Some(cuda) = crate::gpu::CudaEngine::global() else {
+            return 0;
+        };
+        let before = self.non_expert_gpu_bytes();
+
+        // 1. Prøv hele FFN GeGLU-trioen først (største og mest båndbreddekritiske delen i Gemma 4)
+        let ffn_bytes = self.ffn_gate.byte_len + self.ffn_up.byte_len + self.ffn_down.byte_len;
+        if self.ffn_gate.gpu_buf.is_none() && cuda.can_safely_alloc(ffn_bytes) {
+            if self.ffn_gate.try_promote_to_gpu()
+                && self.ffn_up.try_promote_to_gpu()
+                && self.ffn_down.try_promote_to_gpu()
+            {
+                // Prøv også PLE / router hvis de får plass ved siden av
+                if let Some(ref mut ple) = self.ple {
+                    let _ = ple.inp_gate.try_promote_to_gpu();
+                    let _ = ple.proj.try_promote_to_gpu();
+                }
+                if let Some(ref mut moe) = self.moe {
+                    let _ = moe.gate_inp.try_promote_to_gpu();
+                }
+            } else {
+                self.ffn_gate.evict_from_gpu();
+                self.ffn_up.evict_from_gpu();
+                self.ffn_down.evict_from_gpu();
+            }
+        }
+
+        // 2. Prøv attention-projeksjoner eller individuelle store vekter som passer i siste rest av VRAM
+        if let Some(ref mut w) = self.attn_qkv {
+            let _ = w.try_promote_to_gpu();
+        }
+        if let Some(ref mut w) = self.attn_q {
+            let _ = w.try_promote_to_gpu();
+        }
+        if self.has_kv {
+            if let Some(ref mut w) = self.attn_k {
+                let _ = w.try_promote_to_gpu();
+            }
+            if let Some(ref mut w) = self.attn_v {
+                let _ = w.try_promote_to_gpu();
+            }
+        }
+        let _ = self.attn_output.try_promote_to_gpu();
+        if self.ffn_down.gpu_buf.is_none() {
+            let _ = self.ffn_down.try_promote_to_gpu();
+        }
+        if self.ffn_gate.gpu_buf.is_none() {
+            let _ = self.ffn_gate.try_promote_to_gpu();
+        }
+        if self.ffn_up.gpu_buf.is_none() {
+            let _ = self.ffn_up.try_promote_to_gpu();
+        }
+        if let Some(ref mut ple) = self.ple {
+            let _ = ple.inp_gate.try_promote_to_gpu();
+            let _ = ple.proj.try_promote_to_gpu();
+        }
+        if let Some(ref mut moe) = self.moe {
+            let _ = moe.gate_inp.try_promote_to_gpu();
+        }
+
+        self.non_expert_gpu_bytes().saturating_sub(before)
+    }
+
     pub fn try_promote_experts_to_gpu(&mut self) -> bool {
         if self.experts_on_gpu() {
             return true;
@@ -266,6 +379,8 @@ impl Gemma4Block {
         if needed == 0 || !cuda.can_safely_alloc(needed) {
             return false;
         }
+        // Rydd evt. delvis opplasting før full opplasting
+        self.evict_experts_from_gpu();
         let mut all_ok = true;
         for w in self.expert_weights_mut() {
             if !w.try_promote_to_gpu() {
@@ -277,12 +392,145 @@ impl Gemma4Block {
             self.evict_experts_from_gpu();
             return false;
         }
+        if let Some(ref mut moe) = self.moe {
+            moe.gpu_expert_count = moe.n_expert;
+        }
         true
     }
 
+    /// Delvis MoE-ekspert-offloading for grenselag i Gemma 4 26B-A4B:
+    /// Laster opp et sammenhengende prefiks `0..fit_experts` til gjenværende VRAM slik at ingen
+    /// hundrevis av MB VRAM blir liggende brakk! Under kjøring går valgte eksperter `< fit_experts`
+    /// asynkront på GPU samtidig som eksperter `>= fit_experts` kjører fusjonert på CPU!
+    pub fn try_promote_partial_experts_to_gpu(&mut self, n_embd: usize) -> usize {
+        if self.experts_on_gpu() {
+            return self.moe.as_ref().map(|m| m.n_expert).unwrap_or(0);
+        }
+        let Some(cuda) = crate::gpu::CudaEngine::global() else {
+            return 0;
+        };
+        let Some(ref mut moe) = self.moe else {
+            return 0;
+        };
+        if moe.n_expert == 0 {
+            return 0;
+        }
+        let dn_exp_bytes =
+            n_embd * (moe.n_ff_exp / moe.down_exps.dtype.block_size()) * moe.down_exps.dtype.type_size();
+        let (gu_exp_bytes, g_exp_bytes, u_exp_bytes) = if let Some(ref gu) = moe.gate_up_exps {
+            let b = (2 * moe.n_ff_exp) * (n_embd / gu.dtype.block_size()) * gu.dtype.type_size();
+            (b, 0, 0)
+        } else {
+            let ge = moe.gate_exps.as_ref().unwrap();
+            let ue = moe.up_exps.as_ref().unwrap();
+            let gb = moe.n_ff_exp * (n_embd / ge.dtype.block_size()) * ge.dtype.type_size();
+            let ub = moe.n_ff_exp * (n_embd / ue.dtype.block_size()) * ue.dtype.type_size();
+            (0, gb, ub)
+        };
+        let bytes_per_expert = dn_exp_bytes + gu_exp_bytes + g_exp_bytes + u_exp_bytes;
+        if bytes_per_expert == 0 {
+            return 0;
+        }
+
+        let avail = cuda.safe_allocatable_bytes();
+        let fit = (avail / bytes_per_expert).min(moe.n_expert);
+        if fit < 4 {
+            return 0;
+        }
+
+        moe.down_exps.evict_from_gpu();
+        if let Some(ref mut w) = moe.gate_up_exps {
+            w.evict_from_gpu();
+        }
+        if let Some(ref mut w) = moe.gate_exps {
+            w.evict_from_gpu();
+        }
+        if let Some(ref mut w) = moe.up_exps {
+            w.evict_from_gpu();
+        }
+        moe.gpu_expert_count = 0;
+
+        let ok = if let Some(ref mut gu) = moe.gate_up_exps {
+            gu.try_promote_prefix_to_gpu(fit * gu_exp_bytes)
+                && moe.down_exps.try_promote_prefix_to_gpu(fit * dn_exp_bytes)
+        } else {
+            let ge = moe.gate_exps.as_mut().unwrap();
+            let ue = moe.up_exps.as_mut().unwrap();
+            ge.try_promote_prefix_to_gpu(fit * g_exp_bytes)
+                && ue.try_promote_prefix_to_gpu(fit * u_exp_bytes)
+                && moe.down_exps.try_promote_prefix_to_gpu(fit * dn_exp_bytes)
+        };
+
+        if ok {
+            moe.gpu_expert_count = fit;
+            fit
+        } else {
+            self.evict_experts_from_gpu();
+            0
+        }
+    }
+
     pub fn evict_experts_from_gpu(&mut self) {
+        if let Some(ref mut moe) = self.moe {
+            moe.gpu_expert_count = 0;
+        }
         for w in self.expert_weights_mut() {
             w.evict_from_gpu();
+        }
+    }
+
+    pub fn prefetch_cpu_weights(&self, n_embd: usize) {
+        if let Some(ref w) = self.attn_qkv {
+            w.prefetch_to_ram();
+        }
+        if let Some(ref w) = self.attn_q {
+            w.prefetch_to_ram();
+        }
+        if self.has_kv {
+            if let Some(ref w) = self.attn_k {
+                w.prefetch_to_ram();
+            }
+            if let Some(ref w) = self.attn_v {
+                w.prefetch_to_ram();
+            }
+        }
+        self.attn_output.prefetch_to_ram();
+        self.ffn_gate.prefetch_to_ram();
+        self.ffn_up.prefetch_to_ram();
+        self.ffn_down.prefetch_to_ram();
+        if let Some(ref ple) = self.ple {
+            ple.inp_gate.prefetch_to_ram();
+            ple.proj.prefetch_to_ram();
+        }
+        if let Some(ref moe) = self.moe {
+            moe.gate_inp.prefetch_to_ram();
+            if moe.gpu_expert_count < moe.n_expert {
+                let cpu_exps = moe.n_expert - moe.gpu_expert_count;
+                let dn_eb = n_embd
+                    * (moe.n_ff_exp / moe.down_exps.dtype.block_size())
+                    * moe.down_exps.dtype.type_size();
+                moe.down_exps
+                    .prefetch_subrange_to_ram(moe.gpu_expert_count * dn_eb, cpu_exps * dn_eb);
+                if let Some(ref gu) = moe.gate_up_exps {
+                    let gu_eb = (2 * moe.n_ff_exp)
+                        * (n_embd / gu.dtype.block_size())
+                        * gu.dtype.type_size();
+                    gu.prefetch_subrange_to_ram(moe.gpu_expert_count * gu_eb, cpu_exps * gu_eb);
+                } else {
+                    if let Some(ref ge) = moe.gate_exps {
+                        let eb = moe.n_ff_exp
+                            * (n_embd / ge.dtype.block_size())
+                            * ge.dtype.type_size();
+                        ge.prefetch_subrange_to_ram(moe.gpu_expert_count * eb, cpu_exps * eb);
+                    }
+                    if let Some(ref ue) = moe.up_exps {
+                        let eb = moe.n_ff_exp
+                            * (n_embd / ue.dtype.block_size())
+                            * ue.dtype.type_size();
+                        ue.prefetch_subrange_to_ram(moe.gpu_expert_count * eb, cpu_exps * eb);
+                    }
+                }
+            }
         }
     }
 
@@ -519,6 +767,7 @@ impl Gemma4NativeEngine {
                     n_expert: eff_experts,
                     n_expert_used: eff_used,
                     n_ff_exp,
+                    gpu_expert_count: 0,
                 })
             } else {
                 None
@@ -593,11 +842,17 @@ impl Gemma4NativeEngine {
             variant_label,
         };
 
-        // Smart GPU-offload:
-        // 1. Last opp alle ikke-ekspert-vekter (attention + shared FFN + PLE-proj) først — på 26B-A4B gir det
-        //    100% GPU-akselerasjon på alle 30 oppmerksomhetslag og delte MLP-er selv på 8 GB VRAM!
-        // 2. Last opp `per_layer_model_proj` og `output.weight` (stor 262k vocab lm_head!) hvis plass.
-        // 3. Fyll resterende trygg VRAM med MoE-ekspert-tensorer lag for lag!
+        // Smart Gemma 4 Hybrid GPU-offload:
+        // 1. Last opp `per_layer_model_proj` (liten, kjøres hvert token på E2B/E4B).
+        // 2. Prioriter Gemma 4 sitt enorme 262k-ordliste `output.weight` (lm_head) på GPU FØRST
+        //    dersom det tar <= 50 % av tilgjengelig VRAM (1 massiv GPU-kjerne på ~1.5 ms vs ~20 ms på CPU!).
+        // 3. Last opp alle ikke-ekspert-lag (attention + shared FFN + PLE-proj) – på 26B-A4B gir det
+        //    100 % GPU på alle 30 oppmerksomhetslag og delte MLP-er selv på 8 GB VRAM!
+        // 4. På grenselaget (der helt lag ikke får plass): utfør DELVIS tensor-offloading (FFN-trio / attention)
+        //    slik at siste 100–350 MB VRAM utnyttes med ekte GPU+CPU-overlapp!
+        // 5. For 26B-A4B MoE: fyll resterende VRAM med hele ekspert-lag + delvis ekspert-prefiks på grenselaget!
+        // 6. Ved hybrid GPU+CPU-splitt: trim prosessens working set ÉN gang (frigjør 6+ GB duplisert
+        //    RAM-cache for lag som allerede ligger i VRAM) og forhåndslast CPU-lagene varmt i RAM!
         if let Some(cuda) = crate::gpu::CudaEngine::global() {
             println!(
                 "Starter dynamisk Gemma 4 GPU-allokering ({}) på {} ...",
@@ -606,32 +861,77 @@ impl Gemma4NativeEngine {
             if let Some(ref mut ple_proj) = engine.per_layer_model_proj {
                 let _ = ple_proj.try_promote_to_gpu();
             }
+
+            let safe_vram = cuda.safe_allocatable_bytes();
+            if engine.output.byte_len <= safe_vram / 2 {
+                let _ = engine.output.try_promote_to_gpu();
+            }
+
+            let mut split_dense_idx: Option<usize> = None;
             for (i, blk) in engine.blocks.iter_mut().enumerate() {
                 if !blk.try_promote_non_experts_to_gpu() {
-                    println!(
-                        "GPU VRAM nådde trygg grense ved Gemma 4 lag {}. Resterende lag kjøres på CPU AVX2.",
-                        i
-                    );
+                    split_dense_idx = Some(i);
+                    let partial_bytes = blk.try_promote_partial_non_experts_to_gpu();
+                    if partial_bytes > 0 {
+                        println!(
+                            "GPU VRAM nådde trygg grense ved Gemma 4 lag {} (+{:.0} MB delvis grenselag i VRAM). Resterende lag kjøres på CPU AVX2+F16C.",
+                            i,
+                            partial_bytes as f64 / (1024.0 * 1024.0)
+                        );
+                    } else {
+                        println!(
+                            "GPU VRAM nådde trygg grense ved Gemma 4 lag {}. Resterende lag kjøres på CPU AVX2+F16C.",
+                            i
+                        );
+                    }
                     break;
                 }
             }
-            // Prioriter output-hodet (262k vocab) på GPU hvis det får plass
-            let _ = engine.output.try_promote_to_gpu();
+            if engine.output.gpu_buf.is_none() {
+                let _ = engine.output.try_promote_to_gpu();
+            }
 
+            let mut has_cpu_experts = false;
             if engine.is_moe {
-                let mut moe_gpu = 0usize;
-                for blk in engine.blocks.iter_mut() {
+                let mut moe_gpu_full = 0usize;
+                let mut partial_msg = String::new();
+                for (i, blk) in engine.blocks.iter_mut().enumerate() {
                     if blk.try_promote_experts_to_gpu() {
-                        moe_gpu += 1;
+                        moe_gpu_full += 1;
                     } else {
+                        let fit_exp = blk.try_promote_partial_experts_to_gpu(engine.n_embd);
+                        if fit_exp > 0 {
+                            let tot_e = blk.moe.as_ref().map(|m| m.n_expert).unwrap_or(0);
+                            partial_msg = format!(
+                                " + {}/{} eksperter i grenselag {}",
+                                fit_exp, tot_e, i
+                            );
+                        }
+                        has_cpu_experts = true;
                         break;
                     }
                 }
                 println!(
-                    "Gemma 4 MoE ekspert-plassering: {}/{} lag med eksperter i GPU VRAM (resten zero-copy CPU AVX2)",
-                    moe_gpu,
-                    engine.blocks.len()
+                    "Gemma 4 MoE ekspert-plassering: {}/{} fulle lag{} i GPU VRAM (resten fusjonert CPU AVX2+F16C med GPU-overlapp)",
+                    moe_gpu_full,
+                    engine.blocks.len(),
+                    partial_msg
                 );
+            }
+
+            // Hvis modellen er fordelt mellom GPU og CPU: frigjør dupliserte mmap-sider for GPU-lagene
+            // fra Windows-RAM og forhåndslast kun CPU-delen varmt i RAM!
+            let is_hybrid_split =
+                split_dense_idx.is_some() || has_cpu_experts || engine.output.gpu_buf.is_none();
+            if is_hybrid_split && cuda.offloaded_bytes.load(Ordering::Relaxed) > 0 {
+                crate::hardware::trim_process_working_set();
+                let start_idx = split_dense_idx.unwrap_or(0);
+                for blk in &engine.blocks[start_idx..] {
+                    if !blk.is_on_gpu() || !blk.experts_on_gpu() {
+                        blk.prefetch_cpu_weights(engine.n_embd);
+                    }
+                }
+                engine.output.prefetch_to_ram();
             }
         }
         let status = engine.get_hybrid_status();
@@ -667,14 +967,13 @@ impl Gemma4NativeEngine {
         snap: &crate::hardware::ResourceSnapshot,
     ) -> Option<String> {
         let cuda = crate::gpu::CudaEngine::global()?;
-        if snap.level == crate::hardware::ResourceLevel::CriticalPause
-            || snap.level == crate::hardware::ResourceLevel::LowResources
-            || cuda.is_vram_under_pressure()
-        {
+        // KRITISK: Evakuer KUN fra GPU VRAM ved reelt VRAM-trykk eller GPU-varme >= 88°C –
+        // ALDRI pga. høyt system-RAM-forbruk fra CPU-lagene (det skaper en negativ spiral!).
+        if cuda.is_vram_under_pressure() || snap.gpu_temp_c >= 88 {
             // Kast ut MoE-eksperter først (frigjør mest VRAM per lag uten å bremse attention)
             if self.is_moe {
                 for i in (0..self.blocks.len()).rev() {
-                    if self.blocks[i].moe.is_some() && self.blocks[i].experts_on_gpu() {
+                    if self.blocks[i].has_any_experts_on_gpu() {
                         self.blocks[i].evict_experts_from_gpu();
                         return Some(format!(
                             "⚡ Dynamisk avlasting: flyttet MoE-eksperter i lag {} til CPU",
@@ -684,7 +983,7 @@ impl Gemma4NativeEngine {
                 }
             }
             for i in (0..self.blocks.len()).rev() {
-                if self.blocks[i].is_on_gpu() {
+                if self.blocks[i].gpu_bytes() > 0 {
                     self.blocks[i].evict_from_gpu();
                     let st = self.get_hybrid_status();
                     return Some(format!(
@@ -697,9 +996,12 @@ impl Gemma4NativeEngine {
                 self.output.evict_from_gpu();
                 return Some("⚡ Dynamisk avlasting: flyttet output-lag til CPU".to_string());
             }
-        } else if snap.level == crate::hardware::ResourceLevel::OptimalSubMax
-            && !cuda.is_vram_under_pressure()
-        {
+        } else if !cuda.is_vram_under_pressure() && snap.gpu_temp_c < 82 {
+            if self.output.gpu_buf.is_none() && self.output.try_promote_to_gpu() {
+                return Some(
+                    "⚡ Dynamisk akselerasjon: forfremmet output-lag til GPU VRAM".to_string(),
+                );
+            }
             for i in 0..self.blocks.len() {
                 if !self.blocks[i].is_on_gpu() {
                     if self.blocks[i].try_promote_non_experts_to_gpu() {
@@ -711,9 +1013,6 @@ impl Gemma4NativeEngine {
                     }
                     break;
                 }
-            }
-            if self.output.gpu_buf.is_none() && self.output.try_promote_to_gpu() {
-                return Some("⚡ Dynamisk akselerasjon: forfremmet output-lag til GPU VRAM".to_string());
             }
             if self.is_moe {
                 for i in 0..self.blocks.len() {
@@ -730,6 +1029,83 @@ impl Gemma4NativeEngine {
             }
         }
         None
+    }
+
+    /// Test-hjelper for å verifisere eksakt numerisk samsvar ved delt GPU+CPU-plassering
+    /// (både delvis grenselag for Dense og delvis ekspert-prefiks + asynkron GPU+CPU-overlapp for MoE).
+    #[cfg(test)]
+    pub(crate) fn force_split_for_test(
+        &mut self,
+        full_gpu_layers: usize,
+        partial_boundary_ffn_on_gpu: bool,
+        partial_moe_gpu_experts: Option<(usize, usize)>,
+        output_on_gpu: bool,
+    ) {
+        for blk in &mut self.blocks {
+            blk.evict_from_gpu();
+        }
+        self.output.evict_from_gpu();
+        if let Some(ref mut p) = self.per_layer_model_proj {
+            p.evict_from_gpu();
+        }
+
+        for (i, blk) in self.blocks.iter_mut().enumerate() {
+            if i < full_gpu_layers {
+                let _ = blk.try_promote_non_experts_to_gpu();
+                if blk.moe.is_some() {
+                    let _ = blk.try_promote_experts_to_gpu();
+                }
+            } else if i == full_gpu_layers && partial_boundary_ffn_on_gpu {
+                // Legg FFN-trio på GPU og attention på CPU (eller Q på GPU og K/V på CPU)
+                let _ = blk.ffn_gate.try_promote_to_gpu();
+                let _ = blk.ffn_up.try_promote_to_gpu();
+                let _ = blk.ffn_down.try_promote_to_gpu();
+                if let Some(ref mut wq) = blk.attn_q {
+                    let _ = wq.try_promote_to_gpu();
+                }
+            }
+        }
+
+        if let Some((moe_layer_idx, k_gpu_exps)) = partial_moe_gpu_experts {
+            if let Some(blk) = self.blocks.get_mut(moe_layer_idx) {
+                let _ = blk.try_promote_non_experts_to_gpu();
+                blk.evict_experts_from_gpu();
+                if let Some(ref mut moe) = blk.moe {
+                    let fit = k_gpu_exps.min(moe.n_expert);
+                    if fit > 0 {
+                        let dn_eb = self.n_embd
+                            * (moe.n_ff_exp / moe.down_exps.dtype.block_size())
+                            * moe.down_exps.dtype.type_size();
+                        let ok = if let Some(ref mut gu) = moe.gate_up_exps {
+                            let gu_eb = (2 * moe.n_ff_exp)
+                                * (self.n_embd / gu.dtype.block_size())
+                                * gu.dtype.type_size();
+                            gu.try_promote_prefix_to_gpu(fit * gu_eb)
+                                && moe.down_exps.try_promote_prefix_to_gpu(fit * dn_eb)
+                        } else {
+                            let ge = moe.gate_exps.as_mut().unwrap();
+                            let ue = moe.up_exps.as_mut().unwrap();
+                            let g_eb = moe.n_ff_exp
+                                * (self.n_embd / ge.dtype.block_size())
+                                * ge.dtype.type_size();
+                            let u_eb = moe.n_ff_exp
+                                * (self.n_embd / ue.dtype.block_size())
+                                * ue.dtype.type_size();
+                            ge.try_promote_prefix_to_gpu(fit * g_eb)
+                                && ue.try_promote_prefix_to_gpu(fit * u_eb)
+                                && moe.down_exps.try_promote_prefix_to_gpu(fit * dn_eb)
+                        };
+                        if ok {
+                            moe.gpu_expert_count = fit;
+                        }
+                    }
+                }
+            }
+        }
+
+        if output_on_gpu {
+            let _ = self.output.try_promote_to_gpu();
+        }
     }
 
     pub fn clear_state(&mut self) {
@@ -831,12 +1207,32 @@ impl Gemma4NativeEngine {
         let mut cur_start_pos = start_pos;
         let mut pruned_to_last = false;
 
+        // Bakgrunns-prefetch: mens GPU kjører de første lagene, be Windows forhåndslaste
+        // det første CPU-laget varmt inn i fysisk RAM uten å blokkere GPU-tråden!
+        if let Some(first_cpu) = self
+            .blocks
+            .iter()
+            .position(|b| !b.is_on_gpu() || !b.experts_on_gpu())
+        {
+            if first_cpu > 0 {
+                self.blocks[first_cpu].prefetch_cpu_weights(n_embd);
+            }
+        }
+
         // 3. Transformator-lag 0..n_layers
         for il in 0..n_layers {
             if let Some(flag) = cancel_flag {
                 if flag.load(Ordering::Relaxed) {
                     bail!("Avbrutt av bruker");
                 }
+            }
+
+            // Lookahead-prefetch for neste CPU-lag mens vi kjører dette laget
+            if il + 1 < n_layers
+                && (!self.blocks[il + 1].is_on_gpu() || !self.blocks[il + 1].experts_on_gpu())
+                && (!self.blocks[il].is_on_gpu() || !self.blocks[il].experts_on_gpu())
+            {
+                self.blocks[il + 1].prefetch_cpu_weights(n_embd);
             }
 
             // KV-shared layer prefill pruning (identisk med gemma4.cpp linje 224-272):
@@ -1013,46 +1409,55 @@ impl Gemma4NativeEngine {
                 let q_s = &q[s * n_heads * head_dim..(s + 1) * n_heads * head_dim];
                 let out_s = &mut attn_out[s * n_heads * head_dim..(s + 1) * n_heads * head_dim];
 
-                out_s
-                    .par_chunks_mut(head_dim)
-                    .enumerate()
-                    .for_each(|(h, out_h)| {
-                        let kh = h / gqa_ratio;
-                        let q_h = &q_s[h * head_dim..(h + 1) * head_dim];
-                        let mut stack_scores = [0.0f32; 2048];
-                        let mut heap_scores;
-                        let scores: &mut [f32] = if win_len <= 2048 {
-                            &mut stack_scores[..win_len]
-                        } else {
-                            heap_scores = vec![0.0f32; win_len];
-                            &mut heap_scores[..]
-                        };
-                        let mut max_score = f32::NEG_INFINITY;
-                        for (idx, t) in (start_t..end_t).enumerate() {
-                            let k_off = (t * n_kv_heads + kh) * head_dim;
-                            let k_t = &k_cache_ref[k_off..k_off + head_dim];
-                            // Attention scale = 1.0 i Gemma 4!
-                            let sc = unsafe { vec_dot_f32_avx2(q_h, k_t) };
-                            scores[idx] = sc;
-                            if sc > max_score {
-                                max_score = sc;
-                            }
+                let compute_head = |h: usize, out_h: &mut [f32]| {
+                    let kh = h / gqa_ratio;
+                    let q_h = &q_s[h * head_dim..(h + 1) * head_dim];
+                    let mut stack_scores = [0.0f32; 2048];
+                    let mut heap_scores;
+                    let scores: &mut [f32] = if win_len <= 2048 {
+                        &mut stack_scores[..win_len]
+                    } else {
+                        heap_scores = vec![0.0f32; win_len];
+                        &mut heap_scores[..]
+                    };
+                    let mut max_score = f32::NEG_INFINITY;
+                    for (idx, t) in (start_t..end_t).enumerate() {
+                        let k_off = (t * n_kv_heads + kh) * head_dim;
+                        let k_t = &k_cache_ref[k_off..k_off + head_dim];
+                        // Attention scale = 1.0 i Gemma 4!
+                        let sc = unsafe { vec_dot_f32_avx2(q_h, k_t) };
+                        scores[idx] = sc;
+                        if sc > max_score {
+                            max_score = sc;
                         }
-                        let mut sum_exp = 0.0f32;
-                        for sc in scores.iter_mut() {
-                            *sc = (*sc - max_score).exp();
-                            sum_exp += *sc;
+                    }
+                    let mut sum_exp = 0.0f32;
+                    for sc in scores.iter_mut() {
+                        *sc = (*sc - max_score).exp();
+                        sum_exp += *sc;
+                    }
+                    let inv_sum = 1.0f32 / sum_exp.max(1e-12);
+                    for (idx, t) in (start_t..end_t).enumerate() {
+                        let att = scores[idx] * inv_sum;
+                        let v_off = (t * n_kv_heads + kh) * head_dim;
+                        let v_t = &v_cache_ref[v_off..v_off + head_dim];
+                        unsafe {
+                            vec_axpy_f32_avx2(out_h, att, v_t);
                         }
-                        let inv_sum = 1.0f32 / sum_exp.max(1e-12);
-                        for (idx, t) in (start_t..end_t).enumerate() {
-                            let att = scores[idx] * inv_sum;
-                            let v_off = (t * n_kv_heads + kh) * head_dim;
-                            let v_t = &v_cache_ref[v_off..v_off + head_dim];
-                            unsafe {
-                                vec_axpy_f32_avx2(out_h, att, v_t);
-                            }
-                        }
-                    });
+                    }
+                };
+
+                // Unngå Rayon tråd-barriere overhead på kort kontekst (f.eks. 8 hoder × <128 tokens)
+                if n_heads * win_len < 1024 {
+                    for (h, out_h) in out_s.chunks_mut(head_dim).enumerate() {
+                        compute_head(h, out_h);
+                    }
+                } else {
+                    out_s
+                        .par_chunks_mut(head_dim)
+                        .enumerate()
+                        .for_each(|(h, out_h)| compute_head(h, out_h));
+                }
             }
 
             let mut proj = self.blocks[il]
@@ -1064,24 +1469,15 @@ impl Gemma4NativeEngine {
                 vec_add_f32_avx2(&mut x, &proj);
             }
 
-            // Feed-Forward Network (Dense GeGLU eller Parallell Shared GeGLU + MoE GeGLU)
+            // Feed-Forward Network (Dense GeGLU eller Parallell Shared GeGLU + MoE GeGLU med ekte GPU+CPU-overlapp!)
             let mut ffn_out = if let Some(ref moe) = self.blocks[il].moe {
-                // 1) Shared dense MLP gren
+                // 1) Klargjør input for både Shared Dense MLP og MoE Router + Eksperter
                 let mlp_in = rms_norm_rows(&x, &self.blocks[il].ffn_norm, rms_eps);
-                let mut cur_mlp = MmapWeight::ffn_geglu_batched(
-                    &self.blocks[il].ffn_gate,
-                    &self.blocks[il].ffn_up,
-                    &self.blocks[il].ffn_down,
-                    &mlp_in,
-                    cur_seq_len,
-                    n_embd,
-                )?;
-                rms_norm_inplace(&mut cur_mlp, &moe.post_ffw_norm_1, rms_eps);
-
-                // 2) MoE router + routed experts gren
                 let moe_in = rms_norm_rows(&x, &moe.pre_ffw_norm_2, rms_eps);
 
-                // Router opererer på attn_out (= x), med uvektet RMSNorm * (1/sqrt(n_embd)) * gate_inp_scale
+                // 2) Kjør den lille MoE-routeren FØRST (~20 µs på GPU) slik at vi vet nøyaktig
+                //    hvilke 8 eksperter som er aktive og kan starte GPU Shared MLP + GPU-eksperter
+                //    ASYNKRONT samtidig som CPU kjører CPU-ekspertene i én fusjonert 2-barriere pass!
                 let mut router_in = rms_norm_unweighted_rows(&x, n_embd, rms_eps);
                 let inv_sqrt_embd = 1.0f32 / (n_embd as f32).sqrt();
                 for s in 0..cur_seq_len {
@@ -1091,14 +1487,32 @@ impl Gemma4NativeEngine {
                     }
                 }
                 let router_logits = moe.gate_inp.matmul_batched(&router_in, cur_seq_len, n_embd)?;
-                let mut cur_moe = vec![0.0f32; cur_seq_len * n_embd];
 
                 let n_exp = moe.n_expert;
                 let top_k = moe.n_expert_used.min(n_exp);
                 let n_ff_exp = moe.n_ff_exp;
+                let gpu_exp_cnt = moe.gpu_expert_count;
 
-                for s in 0..cur_seq_len {
-                    let r_logits = &router_logits[s * n_exp..(s + 1) * n_exp];
+                // Beregn byte-offsets per ekspert for rask oppslag
+                let dn_exp_bytes = n_embd
+                    * (n_ff_exp / moe.down_exps.dtype.block_size())
+                    * moe.down_exps.dtype.type_size();
+                let gu_exp_bytes = moe.gate_up_exps.as_ref().map(|w| {
+                    (2 * n_ff_exp) * (n_embd / w.dtype.block_size()) * w.dtype.type_size()
+                });
+                let g_exp_bytes = moe.gate_exps.as_ref().map(|w| {
+                    n_ff_exp * (n_embd / w.dtype.block_size()) * w.dtype.type_size()
+                });
+                let u_exp_bytes = moe.up_exps.as_ref().map(|w| {
+                    n_ff_exp * (n_embd / w.dtype.block_size()) * w.dtype.type_size()
+                });
+
+                let mut cur_mlp;
+                let mut cur_moe = vec![0.0f32; cur_seq_len * n_embd];
+
+                if cur_seq_len == 1 {
+                    // --- HURTIG-SPOR FOR DEKODING (1 TOKEN): EKTE ASYNKRON GPU+CPU-OVERLAPP ---
+                    let r_logits = &router_logits[..n_exp];
                     let max_l = r_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                     let mut probs: Vec<(usize, f32)> = r_logits
                         .iter()
@@ -1114,48 +1528,281 @@ impl Gemma4NativeEngine {
                     });
                     probs.truncate(top_k);
                     let w_sum: f32 = probs.iter().map(|&(_, p)| p).sum::<f32>().max(6.103515625e-5);
-                    for p in &mut probs {
-                        p.1 /= w_sum;
-                    }
 
-                    let token_in = &moe_in[s * n_embd..(s + 1) * n_embd];
-                    let dst_tok = &mut cur_moe[s * n_embd..(s + 1) * n_embd];
-
-                    for &(exp_id, exp_w) in &probs {
-                        let exp_out = if let Some(ref gate_up_exps) = moe.gate_up_exps {
-                            MmapWeight::ffn_geglu_merged_expert_1tok(
-                                gate_up_exps,
-                                &moe.down_exps,
-                                exp_id,
-                                n_ff_exp,
-                                n_embd,
-                                token_in,
-                            )?
-                        } else {
-                            let ge = moe.gate_exps.as_ref().unwrap();
-                            let ue = moe.up_exps.as_ref().unwrap();
-                            MmapWeight::ffn_geglu_separate_expert_1tok(
-                                ge,
-                                ue,
-                                &moe.down_exps,
-                                exp_id,
-                                n_ff_exp,
-                                n_embd,
-                                token_in,
-                            )?
-                        };
+                    let mut gpu_sel: Vec<(usize, f32)> = Vec::with_capacity(top_k);
+                    let mut cpu_sel: Vec<(usize, f32)> = Vec::with_capacity(top_k);
+                    for &(exp_id, raw_p) in &probs {
+                        let exp_w = raw_p / w_sum;
                         let down_scale = moe
                             .down_exps_scale
                             .as_ref()
                             .and_then(|sc| sc.get(exp_id).copied())
                             .unwrap_or(1.0f32);
                         let combined_w = exp_w * down_scale;
-                        unsafe {
-                            vec_axpy_f32_avx2(dst_tok, combined_w, &exp_out);
+                        if exp_id < gpu_exp_cnt && moe.down_exps.gpu_buf.is_some() {
+                            gpu_sel.push((exp_id, combined_w));
+                        } else {
+                            cpu_sel.push((exp_id, combined_w));
+                        }
+                    }
+
+                    let shared_gpu = match (
+                        &self.blocks[il].ffn_gate.gpu_buf,
+                        &self.blocks[il].ffn_up.gpu_buf,
+                        &self.blocks[il].ffn_down.gpu_buf,
+                    ) {
+                        (Some(bg), Some(bu), Some(bd)) => Some((
+                            bg.as_ref(),
+                            bu.as_ref(),
+                            bd.as_ref(),
+                            self.blocks[il].ffn_gate.dims[0],
+                            &mlp_in[..n_embd],
+                        )),
+                        _ => None,
+                    };
+
+                    let mut merged_offsets: Vec<(usize, usize)> = Vec::new();
+                    let mut sep_offsets: Vec<(usize, usize, usize)> = Vec::new();
+                    let gpu_batch = if gpu_sel.is_empty() {
+                        crate::gpu::Gemma4GpuExpertBatch::None
+                    } else if let (Some(ref gu_w), Some(gu_eb)) = (&moe.gate_up_exps, gu_exp_bytes)
+                    {
+                        if let (Some(ref b_gu), Some(ref b_dn)) =
+                            (&gu_w.gpu_buf, &moe.down_exps.gpu_buf)
+                        {
+                            merged_offsets.extend(
+                                gpu_sel
+                                    .iter()
+                                    .map(|&(eid, _)| (eid * gu_eb, eid * dn_exp_bytes)),
+                            );
+                            crate::gpu::Gemma4GpuExpertBatch::Merged {
+                                gate_up_buf: b_gu.as_ref(),
+                                down_buf: b_dn.as_ref(),
+                                offsets: &merged_offsets,
+                            }
+                        } else {
+                            cpu_sel.extend(gpu_sel.drain(..));
+                            crate::gpu::Gemma4GpuExpertBatch::None
+                        }
+                    } else if let (Some(ref ge), Some(ref ue), Some(g_eb), Some(u_eb)) =
+                        (&moe.gate_exps, &moe.up_exps, g_exp_bytes, u_exp_bytes)
+                    {
+                        if let (Some(ref bg), Some(ref bu), Some(ref bd)) =
+                            (&ge.gpu_buf, &ue.gpu_buf, &moe.down_exps.gpu_buf)
+                        {
+                            sep_offsets.extend(
+                                gpu_sel
+                                    .iter()
+                                    .map(|&(eid, _)| (eid * g_eb, eid * u_eb, eid * dn_exp_bytes)),
+                            );
+                            crate::gpu::Gemma4GpuExpertBatch::Separate {
+                                gate_buf: bg.as_ref(),
+                                up_buf: bu.as_ref(),
+                                down_buf: bd.as_ref(),
+                                offsets: &sep_offsets,
+                            }
+                        } else {
+                            cpu_sel.extend(gpu_sel.drain(..));
+                            crate::gpu::Gemma4GpuExpertBatch::None
+                        }
+                    } else {
+                        cpu_sel.extend(gpu_sel.drain(..));
+                        crate::gpu::Gemma4GpuExpertBatch::None
+                    };
+
+                    let cuda_opt = crate::gpu::CudaEngine::global();
+                    let async_job = cuda_opt.as_ref().and_then(|cuda| {
+                        cuda.begin_gemma4_moe_gpu_async(
+                            shared_gpu,
+                            &moe_in[..n_embd],
+                            gpu_batch,
+                            n_embd,
+                            n_ff_exp,
+                        )
+                    });
+
+                    // SAMTIDIG på CPU mens GPU beregner Shared MLP + evt. GPU-eksperter!
+                    let mut cpu_mlp_opt: Option<Vec<f32>> = None;
+                    if shared_gpu.is_none() || async_job.is_none() {
+                        cpu_mlp_opt = Some(MmapWeight::ffn_geglu_batched(
+                            &self.blocks[il].ffn_gate,
+                            &self.blocks[il].ffn_up,
+                            &self.blocks[il].ffn_down,
+                            &mlp_in,
+                            1,
+                            n_embd,
+                        )?);
+                    }
+                    if async_job.is_none() && !gpu_sel.is_empty() {
+                        cpu_sel.extend(gpu_sel.drain(..));
+                    }
+                    if !cpu_sel.is_empty() {
+                        MmapWeight::ffn_geglu_moe_experts_cpu_1tok(
+                            moe.gate_up_exps.as_ref(),
+                            moe.gate_exps.as_ref(),
+                            moe.up_exps.as_ref(),
+                            &moe.down_exps,
+                            &cpu_sel,
+                            n_ff_exp,
+                            n_embd,
+                            &moe_in[..n_embd],
+                            &mut cur_moe[..n_embd],
+                        )?;
+                    }
+
+                    // Hent tilbake asynkront GPU-resultat (ofte 0 µs ventetid fordi GPU allerede er ferdig!)
+                    if let Some(job) = async_job {
+                        let gpu_flat = job
+                            .finish()
+                            .ok_or_else(|| anyhow!("Asynkron GPU MoE-jobb feilet i lag {}", il))?;
+                        let mut off = 0usize;
+                        if shared_gpu.is_some() {
+                            cur_mlp = gpu_flat[0..n_embd].to_vec();
+                            off = n_embd;
+                        } else {
+                            cur_mlp = cpu_mlp_opt.unwrap();
+                        }
+                        for &(_, combined_w) in &gpu_sel {
+                            let exp_slice = &gpu_flat[off..off + n_embd];
+                            unsafe {
+                                vec_axpy_f32_avx2(&mut cur_moe[..n_embd], combined_w, exp_slice);
+                            }
+                            off += n_embd;
+                        }
+                    } else {
+                        cur_mlp = cpu_mlp_opt.unwrap();
+                    }
+                } else {
+                    // Multi-token prefill
+                    cur_mlp = MmapWeight::ffn_geglu_batched(
+                        &self.blocks[il].ffn_gate,
+                        &self.blocks[il].ffn_up,
+                        &self.blocks[il].ffn_down,
+                        &mlp_in,
+                        cur_seq_len,
+                        n_embd,
+                    )?;
+                    let cuda_opt = crate::gpu::CudaEngine::global();
+                    for s in 0..cur_seq_len {
+                        let r_logits = &router_logits[s * n_exp..(s + 1) * n_exp];
+                        let max_l = r_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let mut probs: Vec<(usize, f32)> = r_logits
+                            .iter()
+                            .enumerate()
+                            .map(|(e, &v)| (e, (v - max_l).exp()))
+                            .collect();
+                        let sum_p: f32 = probs.iter().map(|&(_, p)| p).sum::<f32>().max(1e-12);
+                        for p in &mut probs {
+                            p.1 /= sum_p;
+                        }
+                        probs.sort_unstable_by(|a, b| {
+                            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        probs.truncate(top_k);
+                        let w_sum: f32 = probs.iter().map(|&(_, p)| p).sum::<f32>().max(6.103515625e-5);
+
+                        let token_in = &moe_in[s * n_embd..(s + 1) * n_embd];
+                        let dst_tok = &mut cur_moe[s * n_embd..(s + 1) * n_embd];
+
+                        let mut gpu_sel: Vec<(usize, f32)> = Vec::with_capacity(top_k);
+                        let mut cpu_sel: Vec<(usize, f32)> = Vec::with_capacity(top_k);
+                        for &(exp_id, raw_p) in &probs {
+                            let combined_w = (raw_p / w_sum)
+                                * moe
+                                    .down_exps_scale
+                                    .as_ref()
+                                    .and_then(|sc| sc.get(exp_id).copied())
+                                    .unwrap_or(1.0f32);
+                            if exp_id < gpu_exp_cnt && moe.down_exps.gpu_buf.is_some() {
+                                gpu_sel.push((exp_id, combined_w));
+                            } else {
+                                cpu_sel.push((exp_id, combined_w));
+                            }
+                        }
+
+                        let mut merged_offsets: Vec<(usize, usize)> = Vec::new();
+                        let mut sep_offsets: Vec<(usize, usize, usize)> = Vec::new();
+                        let gpu_batch = if gpu_sel.is_empty() {
+                            crate::gpu::Gemma4GpuExpertBatch::None
+                        } else if let (Some(ref gu_w), Some(gu_eb)) =
+                            (&moe.gate_up_exps, gu_exp_bytes)
+                        {
+                            if let (Some(ref b_gu), Some(ref b_dn)) =
+                                (&gu_w.gpu_buf, &moe.down_exps.gpu_buf)
+                            {
+                                merged_offsets.extend(
+                                    gpu_sel
+                                        .iter()
+                                        .map(|&(eid, _)| (eid * gu_eb, eid * dn_exp_bytes)),
+                                );
+                                crate::gpu::Gemma4GpuExpertBatch::Merged {
+                                    gate_up_buf: b_gu.as_ref(),
+                                    down_buf: b_dn.as_ref(),
+                                    offsets: &merged_offsets,
+                                }
+                            } else {
+                                cpu_sel.extend(gpu_sel.drain(..));
+                                crate::gpu::Gemma4GpuExpertBatch::None
+                            }
+                        } else if let (Some(ref ge), Some(ref ue), Some(g_eb), Some(u_eb)) =
+                            (&moe.gate_exps, &moe.up_exps, g_exp_bytes, u_exp_bytes)
+                        {
+                            if let (Some(ref bg), Some(ref bu), Some(ref bd)) =
+                                (&ge.gpu_buf, &ue.gpu_buf, &moe.down_exps.gpu_buf)
+                            {
+                                sep_offsets.extend(gpu_sel.iter().map(|&(eid, _)| {
+                                    (eid * g_eb, eid * u_eb, eid * dn_exp_bytes)
+                                }));
+                                crate::gpu::Gemma4GpuExpertBatch::Separate {
+                                    gate_buf: bg.as_ref(),
+                                    up_buf: bu.as_ref(),
+                                    down_buf: bd.as_ref(),
+                                    offsets: &sep_offsets,
+                                }
+                            } else {
+                                cpu_sel.extend(gpu_sel.drain(..));
+                                crate::gpu::Gemma4GpuExpertBatch::None
+                            }
+                        } else {
+                            cpu_sel.extend(gpu_sel.drain(..));
+                            crate::gpu::Gemma4GpuExpertBatch::None
+                        };
+
+                        let async_job = cuda_opt.as_ref().and_then(|cuda| {
+                            cuda.begin_gemma4_moe_gpu_async(
+                                None, token_in, gpu_batch, n_embd, n_ff_exp,
+                            )
+                        });
+                        if async_job.is_none() && !gpu_sel.is_empty() {
+                            cpu_sel.extend(gpu_sel.drain(..));
+                        }
+                        if !cpu_sel.is_empty() {
+                            MmapWeight::ffn_geglu_moe_experts_cpu_1tok(
+                                moe.gate_up_exps.as_ref(),
+                                moe.gate_exps.as_ref(),
+                                moe.up_exps.as_ref(),
+                                &moe.down_exps,
+                                &cpu_sel,
+                                n_ff_exp,
+                                n_embd,
+                                token_in,
+                                dst_tok,
+                            )?;
+                        }
+                        if let Some(job) = async_job {
+                            if let Some(gpu_flat) = job.finish() {
+                                for (idx, &(_, combined_w)) in gpu_sel.iter().enumerate() {
+                                    let exp_slice = &gpu_flat[idx * n_embd..(idx + 1) * n_embd];
+                                    unsafe {
+                                        vec_axpy_f32_avx2(dst_tok, combined_w, exp_slice);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
 
+                rms_norm_inplace(&mut cur_mlp, &moe.post_ffw_norm_1, rms_eps);
                 rms_norm_inplace(&mut cur_moe, &moe.post_ffw_norm_2, rms_eps);
                 unsafe {
                     vec_add_f32_avx2(&mut cur_mlp, &cur_moe);
@@ -1178,20 +1825,51 @@ impl Gemma4NativeEngine {
                 vec_add_f32_avx2(&mut x, &ffn_out);
             }
 
-            // 4. Per-Layer Embedding (PLE) residual (E2B / E4B)
+            // 4. Per-Layer Embedding (PLE) residual (E2B / E4B – fusjonert på GPU i ÉN PCIe-rundtur!)
             if let (Some(ref ple_w), Some(ref ple_all)) = (&self.blocks[il].ple, &inp_per_layer) {
                 let n_ple = self.n_embd_per_layer;
-                let mut pe_gate = ple_w.inp_gate.matmul_batched(&x, cur_seq_len, n_embd)?;
                 let ple_layer_slice = if pruned_to_last {
                     let off = (seq_len - 1) * n_ple;
                     &ple_all[il][off..off + n_ple]
                 } else {
                     &ple_all[il][..]
                 };
-                for i in 0..pe_gate.len() {
-                    pe_gate[i] = gelu_tanh(pe_gate[i]) * ple_layer_slice[i];
-                }
-                let mut pe_out = ple_w.proj.matmul_batched(&pe_gate, cur_seq_len, n_ple)?;
+                let mut pe_out = if let (Some(ref b_in), Some(ref b_pr)) =
+                    (&ple_w.inp_gate.gpu_buf, &ple_w.proj.gpu_buf)
+                {
+                    if let Some(cuda) = crate::gpu::CudaEngine::global() {
+                        if let Some(fused) = cuda.ple_geglu_fused(
+                            b_in,
+                            b_pr,
+                            &x,
+                            ple_layer_slice,
+                            cur_seq_len,
+                            n_embd,
+                            n_ple,
+                        ) {
+                            fused
+                        } else {
+                            let mut pe_gate =
+                                ple_w.inp_gate.matmul_batched(&x, cur_seq_len, n_embd)?;
+                            for i in 0..pe_gate.len() {
+                                pe_gate[i] = gelu_tanh(pe_gate[i]) * ple_layer_slice[i];
+                            }
+                            ple_w.proj.matmul_batched(&pe_gate, cur_seq_len, n_ple)?
+                        }
+                    } else {
+                        let mut pe_gate = ple_w.inp_gate.matmul_batched(&x, cur_seq_len, n_embd)?;
+                        for i in 0..pe_gate.len() {
+                            pe_gate[i] = gelu_tanh(pe_gate[i]) * ple_layer_slice[i];
+                        }
+                        ple_w.proj.matmul_batched(&pe_gate, cur_seq_len, n_ple)?
+                    }
+                } else {
+                    let mut pe_gate = ple_w.inp_gate.matmul_batched(&x, cur_seq_len, n_embd)?;
+                    for i in 0..pe_gate.len() {
+                        pe_gate[i] = gelu_tanh(pe_gate[i]) * ple_layer_slice[i];
+                    }
+                    ple_w.proj.matmul_batched(&pe_gate, cur_seq_len, n_ple)?
+                };
                 rms_norm_inplace(&mut pe_out, &ple_w.post_norm, rms_eps);
                 unsafe {
                     vec_add_f32_avx2(&mut x, &pe_out);
