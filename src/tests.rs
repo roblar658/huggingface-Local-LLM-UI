@@ -986,3 +986,70 @@ fn test_gemma4_cpu_quant_throughput_benchmark() {
         );
     }
 }
+
+#[test]
+fn test_hybrid_ocr_fusion_norwegian_code_math_and_live_e2e() {
+    use crate::ocr::{fuse_ocr_outputs, restore_norwegian_diacritics, OcrEngine, OcrMode};
+
+    // 1. Norsk prosa -> WinOCR vinner (bevarer æ, ø, å, Æ, Ø, Å)
+    let win_no = "Hvordan løser vi oppgaven på Østlandet?\nÅlesund og Bærum har 100 blåbær i år.";
+    let rap_no = "Hvordan loser vi oppgaven pa Ostlandet?\nAlesund og Baerum har 100 blabaer i ar.";
+    let (res_no, eng_no) = fuse_ocr_outputs(win_no, rap_no);
+    assert!(res_no.contains("løser") && res_no.contains("Østlandet") && res_no.contains("blåbær"));
+    assert!(eng_no.contains("WinOCR"));
+
+    // 2. Mørk-modus Rust-kode -> RapidOCR vinner + krøllparenteser `{` gjenopprettes fra WinOCR!
+    let win_code = "fn solve(n: usize, a: -Y i64 {\n  if n Ieø ø {\n    return (n as i64) * Ieøø;\n  let mut sum = Ø;\n  for i in Ø. -n { sum += a[i] as 164,\n  sum";
+    let rap_code = "fn solve(n: usize, a: &[i32]) -> i64 (\n  if n <= 100 && a[0] != 0 (\n    return (n as i64) * 1000;\n  let mut sum = 0;\n  for i in 0..n ( sum += a[i] as i64; }\n  sum";
+    let (res_code, _) = fuse_ocr_outputs(win_code, rap_code);
+    assert!(res_code.contains("-> i64 {"));
+    assert!(res_code.contains("if n <= 100 && a[0] != 0 {"));
+    assert!(res_code.contains("for i in 0..n { sum += a[i] as i64; }"));
+    assert!(res_code.contains("return (n as i64) * 1000;"));
+
+    // 3. Tett matte-tekst -> RapidOCR vinner (bevarer `<=`)
+    let win_math = "The value of N will be betaeen 1 and 100.\nConstraints: 1    A    1000, B = 50.";
+    let rap_math = "The value of N will be between 1 and 100.\nConstraints: 1 <= A <= 1000, B = 50.";
+    let (res_math, _) = fuse_ocr_outputs(win_math, rap_math);
+    assert!(res_math.contains("1 <= A <= 1000") && res_math.contains("between"));
+
+    // 4. Diakritikk-gjenoppretting på blandet norsk/teknisk tekst
+    let restored = restore_norwegian_diacritics(
+        "Modell    Storrelse    apne pa prev",
+        "Modell Størrelse åpne på prøv",
+    );
+    assert_eq!(restored, "Modell    Størrelse    åpne på prøv");
+
+    // 5. Live ende-til-ende test på de 5 realistiske testbildene (dersom opprettet i TEMP)
+    let bench_dir = std::env::temp_dir().join("ocr_bench_test");
+    if bench_dir.is_dir() {
+        let mut files: Vec<_> = std::fs::read_dir(&bench_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("png"))
+            .collect();
+        files.sort();
+        for p in files {
+            let out = OcrEngine::recognize_file_with_mode(&p, OcrMode::AutoHybrid)
+                .expect("hybrid ocr live");
+            let name = p.file_name().unwrap().to_string_lossy();
+            println!(
+                "LIVE HYBRID OCR [{}] ({}, {} ms):\n{}\n---",
+                name, out.engine_used, out.elapsed_ms, out.text
+            );
+            assert!(!out.text.is_empty(), "Tom OCR-tekst for {}", name);
+            if name.starts_with("1_norwegian") {
+                assert!(out.text.contains("løser") && out.text.contains("Østlandet") && out.text.contains("blåbær") && out.text.contains("ÆØÅ"));
+            } else if name.starts_with("2_dark_code") {
+                assert!(out.text.contains("fn solve") && out.text.contains("<= 100") && out.text.contains("!= 0") && out.text.contains("-> i64 {"));
+            } else if name.starts_with("3_small_tight") {
+                assert!(out.text.contains("between 1 and 100") && out.text.contains("1 <= A <= 1000") && out.text.contains("else 0."));
+            } else if name.starts_with("4_table") {
+                assert!(out.text.contains("Størrelse") && out.text.contains("7.8 GB") && out.text.contains("48.2 tok/s"));
+            } else if name.starts_with("5_low_contrast") {
+                assert!(out.text.contains("åpne") && out.text.contains("C:\\dev.") && out.text.contains("prøv") && out.text.contains("403"));
+            }
+        }
+    }
+}

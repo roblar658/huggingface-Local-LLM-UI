@@ -49,6 +49,7 @@ pub enum AppEvent {
     CompositePromptReady(String),
     InferenceStatus(String),
     ImagePasted(Result<(usize, PathBuf, PathBuf, usize, usize), String>),
+    ImageOcrFinished(usize, Result<crate::ocr::OcrOutput, String>),
 }
 
 pub struct AttachedImage {
@@ -59,6 +60,11 @@ pub struct AttachedImage {
     pub width: usize,
     #[allow(dead_code)]
     pub height: usize,
+    pub ocr_text: Option<String>,
+    pub ocr_engine: Option<String>,
+    pub ocr_ms: Option<u64>,
+    pub ocr_running: bool,
+    pub show_ocr_editor: bool,
 }
 
 pub struct HfAssistantApp {
@@ -110,6 +116,7 @@ pub struct HfAssistantApp {
     max_tokens: usize,
     use_context: bool,
     enable_ocr_paste: bool,
+    ocr_mode: crate::ocr::OcrMode,
     auto_evaluate_and_continue: bool,
     attached_images: Vec<AttachedImage>,
     next_image_id: usize,
@@ -179,6 +186,7 @@ impl HfAssistantApp {
             max_tokens: 800,
             use_context: true,
             enable_ocr_paste: true,
+            ocr_mode: crate::ocr::OcrMode::AutoHybrid,
             auto_evaluate_and_continue: true,
             attached_images: Vec::new(),
             next_image_id: 1,
@@ -353,6 +361,58 @@ impl HfAssistantApp {
         }
     }
 
+    fn start_background_ocr_for_image(&self, id: usize, path: PathBuf, mode: crate::ocr::OcrMode) {
+        let tx = self.event_tx.clone();
+        let ui_ctx = self.egui_ctx.clone();
+        thread::spawn(move || {
+            let res = crate::ocr::OcrEngine::recognize_file_with_mode(&path, mode)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::ImageOcrFinished(id, res));
+            ui_ctx.request_repaint();
+        });
+    }
+
+    fn import_dropped_image_file(&mut self, src_path: PathBuf) {
+        let id = self.next_image_id;
+        self.next_image_id += 1;
+        let tx = self.event_tx.clone();
+        let ui_ctx = self.egui_ctx.clone();
+
+        let cache_dir = std::env::temp_dir().join("hf_assistant_cache");
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let ext = src_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("png")
+            .to_lowercase();
+        let dest_img = cache_dir.join(format!("img_{}.{}", id, ext));
+        let dest_thumb_raw = cache_dir.join(format!("img_{}_thumb.raw", id));
+
+        self.status_msg = format!("Importerer bilde #{}...", id);
+        thread::spawn(move || {
+            let res = crate::ocr::OcrEngine::import_image_file(
+                &src_path,
+                &dest_img,
+                &dest_thumb_raw,
+            );
+            match res {
+                Ok((w, h)) => {
+                    let _ = tx.send(AppEvent::ImagePasted(Ok((
+                        id,
+                        dest_img,
+                        dest_thumb_raw,
+                        w,
+                        h,
+                    ))));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ImagePasted(Err(e.to_string())));
+                }
+            }
+            ui_ctx.request_repaint();
+        });
+    }
+
     fn paste_clipboard_image(&mut self, is_explicit: bool) {
         if self.is_pasting_image {
             return;
@@ -361,6 +421,7 @@ impl HfAssistantApp {
         let id = self.next_image_id;
         self.next_image_id += 1;
         let tx = self.event_tx.clone();
+        let ui_ctx = self.egui_ctx.clone();
 
         let cache_dir = std::env::temp_dir().join("hf_assistant_cache");
         let _ = std::fs::create_dir_all(&cache_dir);
@@ -390,6 +451,7 @@ impl HfAssistantApp {
                     }
                 }
             }
+            ui_ctx.request_repaint();
         });
     }
 
@@ -449,12 +511,14 @@ impl HfAssistantApp {
         let cancel_arc = self.cancel_flag.clone();
         let use_context = self.use_context;
         let auto_eval = self.auto_evaluate_and_continue;
+        let ocr_mode = self.ocr_mode;
         let history_snapshot = self.chat_history.clone();
         let ui_ctx = self.egui_ctx.clone();
 
         thread::spawn(move || {
             let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // 1. Kjør OCR på eventuelle vedlagte bilder
+                // 1. Bruk forhåndsutlest (eller brukerredigert) OCR-tekst hvis den allerede er klar,
+                //    ellers kjør OCR nå med valgt modus!
                 let mut composite_parts = Vec::new();
                 for (i, img) in images_to_process.iter().enumerate() {
                     if cancel_arc.load(Ordering::Relaxed) {
@@ -462,8 +526,15 @@ impl HfAssistantApp {
                         ui_ctx.request_repaint();
                         return;
                     }
-                    let ocr_res = crate::ocr::OcrEngine::recognize_file(&img.path);
-                    let text = ocr_res.unwrap_or_default().trim().to_string();
+                    let text = if let Some(ref pre_text) = img.ocr_text {
+                        pre_text.trim().to_string()
+                    } else {
+                        crate::ocr::OcrEngine::recognize_file_with_mode(&img.path, ocr_mode)
+                            .map(|o| o.text)
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string()
+                    };
                     if num_images > 1 {
                         if text.is_empty() {
                             composite_parts
@@ -762,13 +833,37 @@ impl eframe::App for HfAssistantApp {
             self.resource_snapshot = self.resource_governor.sample();
             self.last_resource_refresh = std::time::Instant::now();
         }
-        if self.enable_ocr_paste && !self.is_pasting_image && self.active_tab == ActiveTab::Chat {
-            let wants_paste = ctx.input(|i| {
-                (i.modifiers.ctrl && i.key_pressed(egui::Key::V))
-                    || (i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::V))
+        if self.enable_ocr_paste && self.active_tab == ActiveTab::Chat {
+            if !self.is_pasting_image {
+                let wants_paste = ctx.input(|i| {
+                    (i.modifiers.ctrl && i.key_pressed(egui::Key::V))
+                        || (i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::V))
+                });
+                if wants_paste {
+                    self.paste_clipboard_image(false);
+                }
+            }
+            // Støtte for dra-og-slipp av bildefiler (.png, .jpg, .webp, .bmp, .tiff) rett inn i chatten!
+            let dropped: Vec<PathBuf> = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|f| f.path.clone())
+                    .filter(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| {
+                                matches!(
+                                    e.to_lowercase().as_str(),
+                                    "png" | "jpg" | "jpeg" | "bmp" | "webp" | "tiff" | "gif"
+                                )
+                            })
+                            .unwrap_or(false)
+                    })
+                    .collect()
             });
-            if wants_paste {
-                self.paste_clipboard_image(false);
+            for path in dropped {
+                self.import_dropped_image_file(path);
             }
         }
         if self.is_generating && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -955,20 +1050,56 @@ impl eframe::App for HfAssistantApp {
                             };
                             self.attached_images.push(AttachedImage {
                                 id,
-                                path: png_path,
+                                path: png_path.clone(),
                                 texture,
                                 width: w,
                                 height: h,
+                                ocr_text: None,
+                                ocr_engine: None,
+                                ocr_ms: None,
+                                ocr_running: true,
+                                show_ocr_editor: false,
                             });
                             self.status_msg = format!(
-                                "Bilde #{} lagt til (totalt {} bilde(r) vedlagt).",
+                                "Bilde #{} lagt til – kjører OCR ({}) i bakgrunnen...",
                                 id,
-                                self.attached_images.len()
+                                self.ocr_mode.label()
                             );
+                            // Start bakgrunns-OCR med én gang slik at teksten er klar før du trykker Send!
+                            self.start_background_ocr_for_image(id, png_path, self.ocr_mode);
                         }
                         Err(err) => {
                             if !err.is_empty() {
                                 self.status_msg = format!("Kunne ikke lime inn bilde: {}", err);
+                            }
+                        }
+                    }
+                }
+                AppEvent::ImageOcrFinished(id, res) => {
+                    if let Some(img) = self.attached_images.iter_mut().find(|a| a.id == id) {
+                        img.ocr_running = false;
+                        match res {
+                            Ok(out) => {
+                                let lines = out.text.lines().count();
+                                let chars = out.text.chars().count();
+                                img.ocr_text = Some(out.text);
+                                img.ocr_engine = Some(out.engine_used.clone());
+                                img.ocr_ms = Some(out.elapsed_ms);
+                                self.status_msg = if chars > 0 {
+                                    format!(
+                                        "OCR klar for bilde #{}: {} linjer ({} tegn) via {} på {} ms",
+                                        id, lines, chars, out.engine_used, out.elapsed_ms
+                                    )
+                                } else {
+                                    format!(
+                                        "OCR fullført for bilde #{}: fant ingen tekst ({} ms)",
+                                        id, out.elapsed_ms
+                                    )
+                                };
+                            }
+                            Err(err) => {
+                                img.ocr_text = Some(String::new());
+                                self.status_msg = format!("OCR-feil på bilde #{}: {}", id, err);
                             }
                         }
                     }
@@ -1686,6 +1817,28 @@ impl HfAssistantApp {
                 &mut self.enable_ocr_paste,
                 egui::RichText::new("Bilde-OCR").color(egui::Color32::WHITE),
             );
+            if self.enable_ocr_paste {
+                egui::ComboBox::from_id_source("ocr_mode_combo")
+                    .selected_text(self.ocr_mode.label())
+                    .width(155.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.ocr_mode,
+                            crate::ocr::OcrMode::AutoHybrid,
+                            "Auto (Hybrid)",
+                        );
+                        ui.selectable_value(
+                            &mut self.ocr_mode,
+                            crate::ocr::OcrMode::WinOcrOnly,
+                            "Windows OCR (Rask/Norsk)",
+                        );
+                        ui.selectable_value(
+                            &mut self.ocr_mode,
+                            crate::ocr::OcrMode::RapidOcrOnly,
+                            "RapidOCR (Kode/Matte)",
+                        );
+                    });
+            }
 
             ui.checkbox(
                 &mut self.auto_evaluate_and_continue,
@@ -1722,10 +1875,13 @@ impl HfAssistantApp {
         ui.separator();
 
         let hourglass = get_animated_hourglass(ui.ctx());
+        let any_editor_open = self.attached_images.iter().any(|a| a.show_ocr_editor);
         let attached_extra = if self.attached_images.is_empty() {
             0.0
+        } else if any_editor_open {
+            195.0
         } else {
-            76.0
+            88.0
         };
         let input_height = if self.current_prompt.contains('\n') {
             74.0
@@ -1809,6 +1965,9 @@ impl HfAssistantApp {
         ui.separator();
 
         if !self.attached_images.is_empty() {
+            let mut to_remove = None;
+            let mut to_rerun: Option<(usize, PathBuf)> = None;
+
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new("📷 Vedlagte bilder:")
@@ -1816,8 +1975,7 @@ impl HfAssistantApp {
                         .strong(),
                 );
 
-                let mut to_remove = None;
-                for (idx, img) in self.attached_images.iter().enumerate() {
+                for (idx, img) in self.attached_images.iter_mut().enumerate() {
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
                             if let Some(ref tex) = img.texture {
@@ -1827,37 +1985,136 @@ impl HfAssistantApp {
                             }
 
                             ui.vertical(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!("#{}", img.id))
-                                        .color(egui::Color32::WHITE)
-                                        .small(),
-                                );
-                                if ui
-                                    .button(
-                                        egui::RichText::new("✕")
-                                            .color(egui::Color32::from_rgb(255, 100, 100))
-                                            .strong(),
-                                    )
-                                    .on_hover_text("Fjern dette bildet")
-                                    .clicked()
-                                {
-                                    to_remove = Some(idx);
-                                }
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("#{}", img.id))
+                                            .color(egui::Color32::WHITE)
+                                            .strong()
+                                            .small(),
+                                    );
+                                    if img.ocr_running {
+                                        ui.spinner();
+                                        ui.label(
+                                            egui::RichText::new("Leser...")
+                                                .color(egui::Color32::from_rgb(255, 210, 90))
+                                                .small(),
+                                        );
+                                    } else if let Some(ref txt) = img.ocr_text {
+                                        let n_lines = txt.lines().count();
+                                        let badge = if txt.trim().is_empty() {
+                                            "Ingen tekst".to_string()
+                                        } else {
+                                            format!(
+                                                "✓ {} linjer ({} ms)",
+                                                n_lines,
+                                                img.ocr_ms.unwrap_or(0)
+                                            )
+                                        };
+                                        let color = if txt.trim().is_empty() {
+                                            egui::Color32::from_rgb(255, 160, 90)
+                                        } else {
+                                            egui::Color32::from_rgb(120, 255, 160)
+                                        };
+                                        ui.label(egui::RichText::new(badge).color(color).small())
+                                            .on_hover_text(
+                                                img.ocr_engine
+                                                    .as_deref()
+                                                    .unwrap_or("Hybrid OCR"),
+                                            );
+                                    }
+                                });
+
+                                ui.horizontal(|ui| {
+                                    let eye_label = if img.show_ocr_editor {
+                                        "👁 Skjul"
+                                    } else {
+                                        "👁 Rediger OCR"
+                                    };
+                                    if ui
+                                        .small_button(eye_label)
+                                        .on_hover_text("Vis eller rediger utlest OCR-tekst før du sender")
+                                        .clicked()
+                                    {
+                                        img.show_ocr_editor = !img.show_ocr_editor;
+                                    }
+                                    if !img.ocr_running
+                                        && ui
+                                            .small_button("🔄")
+                                            .on_hover_text("Kjør OCR på nytt med valgt motor")
+                                            .clicked()
+                                    {
+                                        img.ocr_running = true;
+                                        img.ocr_text = None;
+                                        to_rerun = Some((img.id, img.path.clone()));
+                                    }
+                                    if ui
+                                        .small_button(
+                                            egui::RichText::new("✕")
+                                                .color(egui::Color32::from_rgb(255, 100, 100))
+                                                .strong(),
+                                        )
+                                        .on_hover_text("Fjern dette bildet")
+                                        .clicked()
+                                    {
+                                        to_remove = Some(idx);
+                                    }
+                                });
                             });
                         });
                     });
                     ui.add_space(4.0);
                 }
-
-                if let Some(idx) = to_remove {
-                    let removed = self.attached_images.remove(idx);
-                    let _ = std::fs::remove_file(&removed.path);
-                    let cache_dir = std::env::temp_dir().join("hf_assistant_cache");
-                    let thumb_raw = cache_dir.join(format!("img_{}_thumb.raw", removed.id));
-                    let _ = std::fs::remove_file(thumb_raw);
-                    self.status_msg = format!("Fjernet bilde #{}.", removed.id);
-                }
             });
+
+            // Kompakt redigerbar forhåndsvisning av utlest OCR-tekst (når bruker klikker "👁 Rediger OCR")
+            for img in &mut self.attached_images {
+                if img.show_ocr_editor {
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "OCR-tekst for bilde #{} ({}):",
+                                    img.id,
+                                    img.ocr_engine.as_deref().unwrap_or("pågår")
+                                ))
+                                .color(egui::Color32::from_rgb(160, 220, 255))
+                                .small()
+                                .strong(),
+                            );
+                        });
+                        let buf = img.ocr_text.get_or_insert_with(String::new);
+                        egui::ScrollArea::vertical()
+                            .id_source(format!("ocr_edit_{}", img.id))
+                            .max_height(85.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(buf)
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(3)
+                                        .font(egui::TextStyle::Monospace),
+                                );
+                            });
+                    });
+                }
+            }
+
+            if let Some((rid, rpath)) = to_rerun {
+                self.status_msg = format!(
+                    "Kjører OCR på nytt for bilde #{} ({})...",
+                    rid,
+                    self.ocr_mode.label()
+                );
+                self.start_background_ocr_for_image(rid, rpath, self.ocr_mode);
+            }
+
+            if let Some(idx) = to_remove {
+                let removed = self.attached_images.remove(idx);
+                let _ = std::fs::remove_file(&removed.path);
+                let cache_dir = std::env::temp_dir().join("hf_assistant_cache");
+                let thumb_raw = cache_dir.join(format!("img_{}_thumb.raw", removed.id));
+                let _ = std::fs::remove_file(thumb_raw);
+                self.status_msg = format!("Fjernet bilde #{}.", removed.id);
+            }
             ui.add_space(4.0);
         }
 
@@ -1870,7 +2127,7 @@ impl HfAssistantApp {
             let prompt_hint = if self.is_generating {
                 format!("{} Genererer... Vent litt eller trykk [⏹ Avbryt] / Esc", hourglass)
             } else {
-                "Skriv melding... (Enter sender, Shift+Enter for ny linje, Ctrl+V for bilde)".to_string()
+                "Skriv melding... (Enter sender, Shift+Enter for ny linje, Ctrl+V eller dra bilde hit)".to_string()
             };
 
             let response = ui.add_sized(
