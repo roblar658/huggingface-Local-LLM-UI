@@ -3,6 +3,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 
 # Bruk 4 tråder for rask ONNX CPU-inferens uten å overbelaste systemet samtidig som LLM kjører
 os.environ["OPENBLAS_NUM_THREADS"] = "4"
@@ -413,7 +414,258 @@ def fix_ocr_numeric_traps(text: str) -> str:
     return text
 
 
+def _normalize_numeric_dashes(text: str) -> str:
+    if not text:
+        return text
+    return re.sub(r"(?<!\w)[\u2012\u2013\u2014\u2015\u2212](?=\d)", "-", text)
+
+
+def _median(vals):
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    m = len(s) // 2
+    return float(s[m]) if len(s) % 2 == 1 else 0.5 * (float(s[m - 1]) + float(s[m]))
+
+
+def rescue_isolated_glyphs_cv2(engine, prep_img: np.ndarray, existing_boxes, scale: float, border_px: float):
+    """
+    Redder isolerte enkeltsifre (f.eks. '5', '1', '4', '3'), negative tall ('-4') og korte
+    kode-/matematikk-symboler som DBNet sin polygon-detektor ofte filtrerer bort som for små!
+    Kjører direkte på `prep_img` (allerede kontrastforsterket og mørk-modus-invertert).
+    """
+    if cv2 is None or not hasattr(engine, "text_recognizer"):
+        return []
+
+    gray = cv2.cvtColor(prep_img, cv2.COLOR_RGB2GRAY)
+    H, W = gray.shape[:2]
+    if H < 16 or W < 16:
+        return []
+
+    # Rask lokal bakgrunnsestimering på 0.5x nedskalert bilde (<3 ms selv på 1800px bilder!)
+    small_w = max(8, W // 2)
+    small_h = max(8, H // 2)
+    small = cv2.resize(gray, (small_w, small_h), interpolation=cv2.INTER_AREA)
+    k_small = max(11, min(31, int(round(13.0 * scale)) | 1))
+    bg_small = cv2.medianBlur(small, k_small)
+    bg_local = cv2.resize(bg_small, (W, H), interpolation=cv2.INTER_LINEAR)
+
+    # I prep_img er tekst ALLTID mørk på lys bakgrunn
+    diff = np.clip(bg_local.astype(np.int16) - gray.astype(np.int16), 0, 255).astype(np.uint8)
+    mask = (diff > 32).astype(np.uint8) * 255
+    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+
+    det_prep = [
+        (
+            b["left"] * scale + border_px,
+            b["top"] * scale + border_px,
+            b["right"] * scale + border_px,
+            b["bottom"] * scale + border_px,
+        )
+        for b in existing_boxes
+    ]
+
+    def _is_covered(x, y, w, h):
+        cx = x + w * 0.5
+        cy = y + h * 0.5
+        for x0, y0, x1, y1 in det_prep:
+            if (x0 - 2.5) <= cx <= (x1 + 2.5) and (y0 - 2.5) <= cy <= (y1 + 2.5):
+                return True
+        return False
+
+    def _touches_existing_on_row(x0, y0, x1, y1, margin_px):
+        gh = max(1.0, float(y1 - y0))
+        for dx0, dy0, dx1, dy1 in det_prep:
+            ov_y = max(0.0, min(float(y1), dy1) - max(float(y0), dy0))
+            if ov_y / min(gh, max(1.0, dy1 - dy0)) < 0.30:
+                continue
+            h_dist = max(dx0 - float(x1), float(x0) - dx1)
+            if h_dist <= margin_px:
+                return True
+        return False
+
+    ref_h = _median([b["height"] for b in existing_boxes]) if existing_boxes else 14.0
+    min_orig_h = max(5.5, min(10.0, ref_h * 0.28))
+    max_orig_h = max(48.0, ref_h * 2.2)
+    max_orig_w = max(40.0, ref_h * 2.4)
+
+    glyphs = []
+    dashes = []
+    margin_lim = border_px * 0.45
+
+    for i in range(1, num_labels):
+        x = int(stats[i, cv2.CC_STAT_LEFT])
+        y = int(stats[i, cv2.CC_STAT_TOP])
+        w = int(stats[i, cv2.CC_STAT_WIDTH])
+        h = int(stats[i, cv2.CC_STAT_HEIGHT])
+        area = int(stats[i, cv2.CC_STAT_AREA])
+
+        if x < margin_lim or y < margin_lim or (x + w) > (W - margin_lim) or (y + h) > (H - margin_lim):
+            continue
+        if _is_covered(x, y, w, h):
+            continue
+
+        orig_w = w / scale
+        orig_h = h / scale
+        if orig_w > max_orig_w or orig_h > max_orig_h:
+            continue
+
+        fill = area / max(1.0, float(w * h))
+        aspect = orig_w / max(0.5, orig_h)
+
+        if 2.0 <= orig_w <= max_orig_w and min_orig_h <= orig_h <= max_orig_h:
+            # Utelukk helt fylte UI-knapper/prikker og ultratynne rammer
+            if 0.10 <= fill <= 0.88 and 0.12 <= aspect <= 3.2 and area >= max(6, int(6 * scale)):
+                glyphs.append([x, y, x + w, y + h])
+        elif 2.8 <= orig_w <= 16.0 and 0.8 <= orig_h <= 4.8 and aspect >= 1.6 and area >= max(3, int(3 * scale)):
+            dashes.append([x, y, x + w, y + h])
+
+    if not glyphs or len(glyphs) > 140:
+        return []
+
+    # Fest minustegn ('-') direkte til venstre for et udekket siffer (f.eks. '-4')
+    merged = [list(g) for g in glyphs]
+    for dx0, dy0, dx1, dy1 in dashes:
+        dcy = (dy0 + dy1) * 0.5
+        best_idx = -1
+        best_dist = 1e9
+        for idx, (gx0, gy0, gx1, gy1) in enumerate(merged):
+            gh = gy1 - gy0
+            if (gy0 + gh * 0.15) <= dcy <= (gy1 - gh * 0.15):
+                gap = gx0 - dx1
+                if (-3.0 * scale) <= gap <= max(5.5 * scale, gh * 0.68) and gap < best_dist:
+                    best_dist = gap
+                    best_idx = idx
+        if best_idx >= 0:
+            g = merged[best_idx]
+            g[0] = min(g[0], dx0)
+            g[1] = min(g[1], dy0)
+            g[2] = max(g[2], dx1)
+            g[3] = max(g[3], dy1)
+
+    # Slå sammen svært tette nabotegn på samme linje til ett samlet token (f.eks. udekket '12', '-4', '42')
+    merged.sort(key=lambda b: (b[1], b[0]))
+    grouped = []
+    for g in merged:
+        attached = False
+        gh = g[3] - g[1]
+        gcy = (g[1] + g[3]) * 0.5
+        for ex in grouped:
+            eh = ex[3] - ex[1]
+            ecy = (ex[1] + ex[3]) * 0.5
+            if abs(gcy - ecy) <= max(gh, eh) * 0.35:
+                gap = g[0] - ex[2]
+                if (-2.0 * scale) <= gap <= max(gh, eh) * 0.45:
+                    ex[0] = min(ex[0], g[0])
+                    ex[1] = min(ex[1], g[1])
+                    ex[2] = max(ex[2], g[2])
+                    ex[3] = max(ex[3], g[3])
+                    attached = True
+                    break
+        if not attached:
+            grouped.append(list(g))
+
+    if not grouped or len(grouped) > 100:
+        return []
+
+    crops = []
+    for x0, y0, x1, y1 in grouped:
+        h = max(1, y1 - y0)
+        pad_y = max(3, int(round(h * 0.20)))
+        pad_l = max(4, int(round(h * 0.35)))
+        pad_r = max(6, int(round(h * 0.65)))
+        rx0 = max(0, x0 - 1)
+        ry0 = max(0, y0 - 1)
+        rx1 = min(W, x1 + 1)
+        ry1 = min(H, y1 + 1)
+        sub = gray[ry0:ry1, rx0:rx1].astype(np.float32)
+        bg_patch = gray[max(0, y0 - 8):min(H, y1 + 8), max(0, x0 - 8):min(W, x1 + 8)]
+        bg_val = float(np.percentile(bg_patch, 92))
+        fg_val = float(np.percentile(sub, 5))
+        if bg_val - fg_val > 15.0:
+            norm = np.clip((sub - fg_val) / (bg_val - fg_val), 0.0, 1.0)
+            sub_u8 = (norm * 255.0).astype(np.uint8)
+        else:
+            sub_u8 = sub.astype(np.uint8)
+        sub_bgr = cv2.cvtColor(sub_u8, cv2.COLOR_GRAY2BGR)
+        canvas = np.full(
+            (sub_bgr.shape[0] + pad_y * 2, sub_bgr.shape[1] + pad_l + pad_r, 3),
+            255,
+            dtype=np.uint8,
+        )
+        canvas[pad_y:pad_y + sub_bgr.shape[0], pad_l:pad_l + sub_bgr.shape[1]] = sub_bgr
+        sc_48 = 48.0 / max(1, canvas.shape[0])
+        up = cv2.resize(
+            canvas,
+            (max(24, int(round(canvas.shape[1] * sc_48))), 48),
+            interpolation=cv2.INTER_CUBIC,
+        )
+        crops.append(up)
+
+    try:
+        rec_res, _ = engine.text_recognizer(crops)
+    except Exception:
+        return []
+
+    rescued = []
+    num_pat = re.compile(r"^-?\d+(?:[.,]\d+)?$")
+    tok_pat = re.compile(r"^[A-Za-z0-9_\-\+\*\/=\{\}\[\]\(\)\.,:;<>!]+$")
+
+    for (x0, y0, x1, y1), (raw_txt, raw_sc) in zip(grouped, rec_res):
+        if not raw_txt:
+            continue
+        try:
+            sc_f = float(raw_sc)
+        except Exception:
+            sc_f = 0.0
+        txt = unicodedata.normalize("NFKC", str(raw_txt)).strip()
+        txt = _normalize_numeric_dashes(txt)
+        if not txt or any(_is_cjk_char(c) for c in txt):
+            continue
+
+        is_num = bool(num_pat.match(txt))
+        is_clean_tok = bool(tok_pat.match(txt)) and len(txt) <= 8
+        if is_num:
+            if sc_f < 0.22:
+                continue
+            # Ikke dupliser avklipt siffer-kant som nesten rører en eksisterende DBNet-boks
+            if _touches_existing_on_row(x0, y0, x1, y1, margin_px=max(1.5, (y1 - y0) * 0.15)):
+                continue
+        elif is_clean_tok:
+            if sc_f < 0.58:
+                continue
+            # Ikke redde avklipte bokstaver (f.eks. 'e', 'b', 't') helt inntil en eksisterende ord-boks!
+            if _touches_existing_on_row(x0, y0, x1, y1, margin_px=max(4.0, (y1 - y0) * 0.65)):
+                continue
+        else:
+            continue
+
+        ox0 = (x0 - border_px) / scale
+        oy0 = (y0 - border_px) / scale
+        ox1 = (x1 - border_px) / scale
+        oy1 = (y1 - border_px) / scale
+        rescued.append(
+            {
+                "top": oy0,
+                "bottom": oy1,
+                "left": ox0,
+                "right": ox1,
+                "height": max(1.0, oy1 - oy0),
+                "width": max(1.0, ox1 - ox0),
+                "center_y": (oy0 + oy1) * 0.5,
+                "text": txt,
+                "score": sc_f,
+            }
+        )
+
+    return rescued
+
+
 def reconstruct_layout(boxes) -> str:
+    """
+    2D proporsjonal romlig layout-rekonstruksjon som bevarer avstander i BÅDE bredde (kolonner)
+    og høyde (tomme rader) mellom tall, tabeller, kode og Kattis-bokser.
+    """
     if not boxes:
         return ""
 
@@ -429,9 +681,9 @@ def reconstruct_layout(boxes) -> str:
             min_h = min(b["height"], r_height)
             ratio = (ov / min_h) if min_h > 0 else 0.0
             row_cy = sum(item["center_y"] for item in r) / len(r)
-            center_close = abs(b["center_y"] - row_cy) <= max(b["height"], r_height) * 0.45
+            center_close = abs(b["center_y"] - row_cy) <= min_h * 0.65
 
-            if ratio > 0.35 or center_close:
+            if ratio > 0.32 or center_close:
                 sc = ratio + (0.25 if center_close else 0.0)
                 if sc > best_score:
                     best_score = sc
@@ -442,65 +694,160 @@ def reconstruct_layout(boxes) -> str:
         else:
             rows.append([b])
 
-    rows.sort(key=lambda r: sum(b["center_y"] for b in r) / len(r))
-
-    avg_height = sum(b["height"] for b in boxes) / len(boxes)
-    avg_char_w = max(5.0, avg_height * 0.50)
-    global_min_left = min(b["left"] for b in boxes)
-
-    formatted_rows = []
-    last_row_bottom = None
-
+    row_stats = []
     for r in rows:
         r.sort(key=lambda b: b["left"])
-        r_top = min(b["top"] for b in r)
-        r_bottom = max(b["bottom"] for b in r)
+        cy = _median([b["center_y"] for b in r])
+        h = max(1.0, _median([b["height"] for b in r]))
+        row_stats.append((r, cy, h, cy - 0.5 * h, cy + 0.5 * h))
+    row_stats.sort(key=lambda item: item[1])
 
-        if last_row_bottom is not None:
-            v_gap = r_top - last_row_bottom
-            if v_gap > avg_height * 1.45:
-                formatted_rows.append("")
-        last_row_bottom = r_bottom
+    # 1. Estimer median bokstavhøyde og tegnbredde (char_w) i originale bildepiksler
+    med_h = (
+        _median([item[2] for item in row_stats])
+        if len(row_stats) >= 3
+        else _median([b["height"] for b in boxes])
+    )
+    med_h = max(6.0, med_h)
 
-        # Bevar kodeinnrykk relativt til venstremargen
-        prefix = ""
-        indent_px = r[0]["left"] - global_min_left
-        if indent_px > avg_char_w * 1.8 and len(rows) >= 2:
-            indent_spaces = min(24, int(round(indent_px / avg_char_w)))
-            indent_spaces = max(2, (indent_spaces // 2) * 2)
-            prefix = " " * indent_spaces
+    per_char = [b["width"] / len(b["text"]) for b in boxes if len(b["text"]) >= 3]
+    if not per_char:
+        per_char = [b["width"] / len(b["text"]) for b in boxes if len(b["text"]) >= 2]
 
-        row_str = ""
+    if per_char:
+        char_w = min(med_h * 0.98, max(max(4.5, med_h * 0.42), _median(per_char)))
+    else:
+        med_w = _median([b["width"] for b in boxes])
+        char_w = min(med_h * 0.95, max(max(4.5, med_h * 0.50), med_w * 1.25))
+
+    global_min_x = min(b["left"] for b in boxes)
+    global_max_x = max(b["right"] for b in boxes)
+    raw_cols = (global_max_x - global_min_x) / char_w
+    max_grid_cols = 110.0
+    grid_char_w = char_w if raw_cols <= max_grid_cols else (global_max_x - global_min_x) / max_grid_cols
+
+    # 2. Kolonne-snapping av venstreankere (eliminerer 1-3 px detektor-jitter på justerte kolonner!)
+    anchor_xs = []
+    for r, _, _, _, _ in row_stats:
+        if not r:
+            continue
+        anchor_xs.append(r[0]["left"])
+        for j in range(1, len(r)):
+            if (r[j]["left"] - r[j - 1]["right"]) > char_w * 1.75:
+                anchor_xs.append(r[j]["left"])
+    anchor_xs.sort()
+
+    clusters = []
+    snap_tol = char_w * 0.45
+    idx_a = 0
+    while idx_a < len(anchor_xs):
+        grp = [anchor_xs[idx_a]]
+        start_x = anchor_xs[idx_a]
+        idx_a += 1
+        while idx_a < len(anchor_xs) and (anchor_xs[idx_a] - start_x) <= snap_tol:
+            grp.append(anchor_xs[idx_a])
+            idx_a += 1
+        clusters.append((grp[0], grp[-1], _median(grp)))
+
+    def _snap_x(x: float) -> float:
+        for lo, hi, med in clusters:
+            if (lo - 0.5) <= x <= (hi + 0.5):
+                return med
+        return x
+
+    snapped_min_x = min(global_min_x, clusters[0][2] if clusters else global_min_x)
+
+    # 3. Estimer vertikal linjeavstand (line_pitch) for eksakt proporsjonal høydebevaring
+    normal_dys = []
+    for i in range(1, len(row_stats)):
+        dy = row_stats[i][1] - row_stats[i - 1][1]
+        if med_h * 0.85 <= dy <= med_h * 2.65:
+            normal_dys.append(dy)
+    if normal_dys:
+        min_dy = min(normal_dys)
+        unit_cluster = [d for d in normal_dys if d <= min_dy * 1.38]
+        line_pitch = _median(unit_cluster)
+    else:
+        line_pitch = max(10.0, med_h * 1.55)
+
+    formatted_rows = []
+    for i, (r, cy, rh, r_top, r_bot) in enumerate(row_stats):
+        if i > 0:
+            _, prev_cy, prev_h, _, prev_bot = row_stats[i - 1]
+            if max(prev_h, rh) > 1.45 * min(prev_h, rh):
+                effective_dy = max(0.0, r_top - prev_bot) + min(prev_h, rh)
+            else:
+                effective_dy = cy - prev_cy
+            ratio = effective_dy / max(1.0, line_pitch)
+            if ratio >= 1.52:
+                blanks = max(1, min(12, int(round(ratio)) - 1))
+                for _ in range(blanks):
+                    formatted_rows.append("")
+
+        parts = []
+        cur_col = 0
         last_item = None
         for b in r:
-            t = b["text"].strip()
+            t = _normalize_numeric_dashes(b["text"].strip())
             if not t:
                 continue
             if last_item is None:
-                row_str = prefix + t
+                x_snap = _snap_x(b["left"])
+                indent_px = max(0.0, x_snap - snapped_min_x)
+                if indent_px > char_w * 0.75 and len(row_stats) >= 2:
+                    target_col = max(1, min(110, int(round(indent_px / grid_char_w))))
+                    parts.append(" " * target_col)
+                    cur_col = target_col
             else:
-                h_gap = max(0.0, b["left"] - last_item["right"])
-                char_w = max(5.0, last_item["height"] * 0.48)
-                if h_gap > char_w * 2.8:
-                    spacing = "    "
-                elif h_gap > char_w * 0.25:
-                    spacing = " "
+                h_gap = b["left"] - last_item["right"]
+                if h_gap > char_w * 1.75:
+                    x_snap = _snap_x(b["left"])
+                    target_col = int(round(max(0.0, x_snap - snapped_min_x) / grid_char_w))
+                    if target_col > cur_col + 1:
+                        spaces = min(80, target_col - cur_col)
+                    else:
+                        spaces = max(2, min(80, int(round(h_gap / grid_char_w))))
+                    parts.append(" " * spaces)
+                    cur_col += spaces
+                elif h_gap > char_w * 0.18:
+                    prev_end = last_item["text"].strip()[-1]
+                    cur_start = t[0]
+                    if prev_end == "-" and cur_start.isdigit() and h_gap <= char_w * 0.45:
+                        pass
+                    else:
+                        parts.append(" ")
+                        cur_col += 1
                 else:
                     prev_end = last_item["text"].strip()[-1]
                     cur_start = t[0]
-                    glue = (cur_start in ".,;:)]}?!") or (prev_end in "([{\\/")
-                    spacing = "" if glue else " "
-                row_str += spacing + t
+                    glue = (
+                        (cur_start in ".,;:)]}?!")
+                        or (prev_end in "([{\\/")
+                        or (prev_end == "-" and cur_start.isdigit())
+                    )
+                    if not glue:
+                        parts.append(" ")
+                        cur_col += 1
+
+            parts.append(t)
+            cur_col += len(t)
             last_item = b
 
-        if row_str:
-            formatted_rows.append(row_str)
+        line_str = "".join(parts).rstrip()
+        if line_str:
+            formatted_rows.append(line_str)
 
-    output = "\n".join(formatted_rows).strip()
-    return fix_ocr_numeric_traps(output)
+    # Fjern kun tomme linjer i topp/bunn (bevar med vilje innrykk på linje 1 i 2D-rutenett!)
+    while formatted_rows and not formatted_rows[0]:
+        formatted_rows.pop(0)
+    while formatted_rows and not formatted_rows[-1]:
+        formatted_rows.pop()
+
+    output = "\n".join(formatted_rows)
+    return fix_ocr_numeric_traps(_normalize_numeric_dashes(output))
 
 
-def recognize_image_to_text(image_path: str) -> str:
+def recognize_image_with_boxes(image_path: str):
     if not os.path.exists(image_path):
         raise FileNotFoundError(f"FILE_NOT_FOUND: {image_path}")
 
@@ -543,6 +890,12 @@ def recognize_image_to_text(image_path: str) -> str:
             if not any(_box_2d_overlap_ratio(b1, b2) > 0.30 for b1 in boxes):
                 boxes.append(b2)
 
+    # Pass 2.5: OpenCV CC-redning av isolerte enkeltsifre / negative tall som DBNet hopper over!
+    cc_boxes = rescue_isolated_glyphs_cv2(engine, prep_img, boxes, scale, border_px)
+    for cb in cc_boxes:
+        if not any(_box_2d_overlap_ratio(b1, cb) > 0.25 for b1 in boxes):
+            boxes.append(cb)
+
     # Redningspass 3: hvis fortsatt helt tom og bildet ikke ble invertert, prøv invertert
     if not boxes and not was_dark:
         inv_img, inv_scale, inv_border, _ = preprocess_for_rapidocr(
@@ -550,8 +903,33 @@ def recognize_image_to_text(image_path: str) -> str:
         )
         res_inv, _ = engine(inv_img, use_cls=False, box_thresh=0.30, unclip_ratio=1.8)
         boxes = extract_boxes_from_rapidocr(res_inv, scale=inv_scale, border=inv_border)
+        if boxes:
+            cc_inv = rescue_isolated_glyphs_cv2(engine, inv_img, boxes, inv_scale, inv_border)
+            for cb in cc_inv:
+                if not any(_box_2d_overlap_ratio(b1, cb) > 0.25 for b1 in boxes):
+                    boxes.append(cb)
 
-    return reconstruct_layout(boxes)
+    for b in boxes:
+        b["text"] = fix_ocr_numeric_traps(_normalize_numeric_dashes(b["text"]))
+
+    text = reconstruct_layout(boxes)
+    export_boxes = [
+        {
+            "left": round(float(b["left"]), 2),
+            "top": round(float(b["top"]), 2),
+            "right": round(float(b["right"]), 2),
+            "bottom": round(float(b["bottom"]), 2),
+            "text": b["text"],
+            "score": round(float(b["score"]), 3),
+        }
+        for b in boxes
+    ]
+    return text, export_boxes
+
+
+def recognize_image_to_text(image_path: str) -> str:
+    text, _ = recognize_image_with_boxes(image_path)
+    return text
 
 
 def run_daemon_server():
@@ -579,9 +957,10 @@ def run_daemon_server():
         try:
             req = json.loads(line)
             path = req.get("path", "")
-            text = recognize_image_to_text(path)
+            text, boxes = recognize_image_with_boxes(path)
             sys.stdout.write(
-                json.dumps({"ok": True, "text": text}, ensure_ascii=False) + "\n"
+                json.dumps({"ok": True, "text": text, "boxes": boxes}, ensure_ascii=False)
+                + "\n"
             )
             sys.stdout.flush()
         except Exception as e:
@@ -591,11 +970,13 @@ def run_daemon_server():
             sys.stdout.flush()
 
 
-def run_ocr_on_file(image_path: str):
+def run_ocr_on_file(image_path: str, as_json: bool = False):
     try:
-        output = recognize_image_to_text(image_path)
-        if output:
-            print(output)
+        text, boxes = recognize_image_with_boxes(image_path)
+        if as_json:
+            print(json.dumps({"text": text, "boxes": boxes}, ensure_ascii=False))
+        elif text:
+            print(text)
     except FileNotFoundError as e:
         sys.stderr.write(f"{e}\n")
         sys.exit(2)
@@ -610,14 +991,14 @@ if __name__ == "__main__":
     elif len(sys.argv) >= 4 and sys.argv[1] == "--grab-clipboard":
         grab_clipboard_to_files(sys.argv[2], sys.argv[3])
     elif len(sys.argv) >= 2:
-        img_path = (
-            sys.argv[2]
-            if sys.argv[1] == "--ocr" and len(sys.argv) >= 3
-            else sys.argv[1]
-        )
-        run_ocr_on_file(img_path)
+        as_json = "--json" in sys.argv[1:]
+        args_clean = [a for a in sys.argv[1:] if a not in ("--json", "--ocr")]
+        if not args_clean:
+            sys.stderr.write("Mangler bildefil.\n")
+            sys.exit(1)
+        run_ocr_on_file(args_clean[0], as_json=as_json)
     else:
         sys.stderr.write(
-            "Bruk: ocr_engine.py --serve | --grab-clipboard <dest_img> <dest_thumb> | --ocr <image_path>\n"
+            "Bruk: ocr_engine.py --serve | --grab-clipboard <dest_img> <dest_thumb> | --ocr [--json] <image_path>\n"
         )
         sys.exit(1)

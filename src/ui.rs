@@ -527,13 +527,12 @@ impl HfAssistantApp {
                         return;
                     }
                     let text = if let Some(ref pre_text) = img.ocr_text {
-                        pre_text.trim().to_string()
+                        crate::ocr::trim_outer_newlines_preserving_indent(pre_text)
                     } else {
-                        crate::ocr::OcrEngine::recognize_file_with_mode(&img.path, ocr_mode)
+                        let raw = crate::ocr::OcrEngine::recognize_file_with_mode(&img.path, ocr_mode)
                             .map(|o| o.text)
-                            .unwrap_or_default()
-                            .trim()
-                            .to_string()
+                            .unwrap_or_default();
+                        crate::ocr::trim_outer_newlines_preserving_indent(&raw)
                     };
                     if num_images > 1 {
                         if text.is_empty() {

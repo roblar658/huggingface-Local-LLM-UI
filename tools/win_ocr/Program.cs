@@ -8,6 +8,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -57,9 +58,14 @@ class Program
 
             string? filePath = null;
             string? requestedLang = null;
+            bool outputJson = false;
             for (int i = 0; i < args.Length; i++)
             {
-                if (args[i] == "--lang" && i + 1 < args.Length)
+                if (args[i] == "--json")
+                {
+                    outputJson = true;
+                }
+                else if (args[i] == "--lang" && i + 1 < args.Length)
                 {
                     requestedLang = args[++i];
                 }
@@ -140,8 +146,34 @@ class Program
                     }
                 }
 
+                for (int i = 0; i < finalWords.Count; i++)
+                {
+                    var w = finalWords[i];
+                    w.Text = NormalizeNumericDashes(w.Text);
+                    finalWords[i] = w;
+                }
+
                 string text = ReconstructVisualLayout(finalWords);
                 text = PostProcessOcrText(text);
+
+                if (outputJson)
+                {
+                    var payload = new
+                    {
+                        text = text,
+                        boxes = finalWords.Select(w => new
+                        {
+                            left = Math.Round(w.Left, 2),
+                            top = Math.Round(w.Top, 2),
+                            right = Math.Round(w.Right, 2),
+                            bottom = Math.Round(w.Bottom, 2),
+                            text = w.Text,
+                            score = 0.90
+                        }).ToList()
+                    };
+                    Console.WriteLine(JsonSerializer.Serialize(payload));
+                    return 0;
+                }
 
                 if (string.IsNullOrWhiteSpace(text))
                 {
@@ -804,8 +836,16 @@ class Program
     }
 
     // =========================================================================
-    // 4. 2D VISUELL RAD-, TABELL- OG INNRYKK-REKONSTRUKSJON
+    // 4. 2D PROPORSJONAL ROMLIG LAYOUT-REKONSTRUKSJON (BÅDE BREDDE OG HØYDE!)
     // =========================================================================
+
+    static double Median(List<double> vals)
+    {
+        if (vals.Count == 0) return 0.0;
+        vals.Sort();
+        int mid = vals.Count / 2;
+        return vals.Count % 2 == 1 ? vals[mid] : 0.5 * (vals[mid - 1] + vals[mid]);
+    }
 
     static string ReconstructVisualLayout(List<WordBox> words)
     {
@@ -831,9 +871,9 @@ class Program
                 double ratio = minH > 0 ? ovH / minH : 0.0;
 
                 double rowCenterY = row.Average(x => x.CenterY);
-                bool centerClose = Math.Abs(wb.CenterY - rowCenterY) <= Math.Max(wb.Height, rH) * 0.45;
+                bool centerClose = Math.Abs(wb.CenterY - rowCenterY) <= minH * 0.65;
 
-                if (ratio > 0.35 || centerClose)
+                if (ratio > 0.32 || centerClose)
                 {
                     double score = ratio + (centerClose ? 0.25 : 0.0);
                     if (score > bestScore)
@@ -850,85 +890,227 @@ class Program
                 rows.Add(new List<WordBox> { wb });
         }
 
-        rows.Sort((a, b) => a.Average(x => x.CenterY).CompareTo(b.Average(x => x.CenterY)));
-
-        double avgHeight = words.Average(w => w.Height);
-        double avgCharW = Math.Max(5.0, avgHeight * 0.52);
-        double globalMinLeft = words.Min(w => w.Left);
-
-        var sb = new StringBuilder();
-        double? lastBottom = null;
-
+        // Beregn robuste rad-statistikker (median center_y og median høyde per rad)
+        var rowStats = new List<(List<WordBox> boxes, double cy, double h, double top, double bot)>(rows.Count);
         foreach (var row in rows)
         {
             row.Sort((a, b) => a.Left.CompareTo(b.Left));
-            double rTop = row.Min(x => x.Top);
-            double rBot = row.Max(x => x.Bottom);
+            double cy = Median(row.Select(b => b.CenterY).ToList());
+            double h = Math.Max(1.0, Median(row.Select(b => b.Height).ToList()));
+            rowStats.Add((row, cy, h, cy - 0.5 * h, cy + 0.5 * h));
+        }
+        rowStats.Sort((a, b) => a.cy.CompareTo(b.cy));
 
-            if (lastBottom.HasValue)
+        // 1. Estimer median bokstavhøyde og tegnbredde (charW) i originale piksler
+        double medH = rowStats.Count >= 3
+            ? Median(rowStats.Select(r => r.h).ToList())
+            : Median(words.Select(w => w.Height).ToList());
+        medH = Math.Max(6.0, medH);
+
+        var perChar = new List<double>();
+        foreach (var w in words)
+        {
+            int len = w.Text.Length;
+            if (len >= 3) perChar.Add(w.Width / len);
+        }
+        if (perChar.Count == 0)
+        {
+            foreach (var w in words)
             {
-                double vGap = rTop - lastBottom.Value;
-                // Kun sett inn tom linje ved reelt avsnittsgap (ikke vanlig linjeavstand i tabeller/kode)
-                if (vGap > avgHeight * 1.45)
+                int len = w.Text.Length;
+                if (len >= 2) perChar.Add(w.Width / len);
+            }
+        }
+
+        double charW;
+        if (perChar.Count > 0)
+        {
+            charW = Math.Clamp(Median(perChar), Math.Max(4.5, medH * 0.42), medH * 0.98);
+        }
+        else
+        {
+            double medW = Median(words.Select(w => w.Width).ToList());
+            charW = Math.Clamp(medW * 1.25, Math.Max(4.5, medH * 0.50), medH * 0.95);
+        }
+
+        double globalMinX = words.Min(w => w.Left);
+        double globalMaxX = words.Max(w => w.Right);
+        double rawCols = (globalMaxX - globalMinX) / charW;
+        const double maxGridCols = 110.0;
+        double gridCharW = rawCols <= maxGridCols
+            ? charW
+            : (globalMaxX - globalMinX) / maxGridCols;
+
+        // 2. Kolonne-snapping av venstreankere (eliminerer 1-3 px detektor-jitter på vertikalt justerte kolonner!)
+        var anchorXs = new List<double>();
+        foreach (var r in rowStats)
+        {
+            if (r.boxes.Count == 0) continue;
+            anchorXs.Add(r.boxes[0].Left);
+            for (int j = 1; j < r.boxes.Count; j++)
+            {
+                double hGap = r.boxes[j].Left - r.boxes[j - 1].Right;
+                if (hGap > charW * 1.75)
+                    anchorXs.Add(r.boxes[j].Left);
+            }
+        }
+        anchorXs.Sort();
+        var snappedClusters = new List<(double minX, double maxX, double medX)>();
+        double snapTol = charW * 0.45;
+        int idxA = 0;
+        while (idxA < anchorXs.Count)
+        {
+            var group = new List<double> { anchorXs[idxA] };
+            double startX = anchorXs[idxA];
+            idxA++;
+            while (idxA < anchorXs.Count && anchorXs[idxA] - startX <= snapTol)
+            {
+                group.Add(anchorXs[idxA]);
+                idxA++;
+            }
+            snappedClusters.Add((group[0], group[^1], Median(group)));
+        }
+
+        double SnapX(double x)
+        {
+            foreach (var c in snappedClusters)
+            {
+                if (x >= c.minX - 0.5 && x <= c.maxX + 0.5)
+                    return c.medX;
+            }
+            return x;
+        }
+        double snappedGlobalMinX = Math.Min(globalMinX, snappedClusters.Count > 0 ? snappedClusters[0].medX : globalMinX);
+
+        // 3. Estimer vertikal linjeavstand (linePitch) for eksakt proporsjonal høydebevaring
+        var normalDys = new List<double>();
+        for (int i = 1; i < rowStats.Count; i++)
+        {
+            double dy = rowStats[i].cy - rowStats[i - 1].cy;
+            if (dy >= medH * 0.85 && dy <= medH * 2.65)
+                normalDys.Add(dy);
+        }
+        double linePitch;
+        if (normalDys.Count > 0)
+        {
+            double minDy = normalDys.Min();
+            var unitCluster = normalDys.Where(d => d <= minDy * 1.38).ToList();
+            linePitch = Median(unitCluster);
+        }
+        else
+        {
+            linePitch = Math.Max(10.0, medH * 1.55);
+        }
+
+        var lines = new List<string>();
+        for (int i = 0; i < rowStats.Count; i++)
+        {
+            var cur = rowStats[i];
+            if (i > 0)
+            {
+                var prev = rowStats[i - 1];
+                double effectiveDy = Math.Max(prev.h, cur.h) > 1.45 * Math.Min(prev.h, cur.h)
+                    ? Math.Max(0.0, cur.top - prev.bot) + Math.Min(prev.h, cur.h)
+                    : (cur.cy - prev.cy);
+
+                double ratio = effectiveDy / Math.Max(1.0, linePitch);
+                if (ratio >= 1.52)
                 {
-                    sb.AppendLine();
+                    int blanks = Math.Clamp((int)Math.Round(ratio) - 1, 1, 12);
+                    for (int b = 0; b < blanks; b++)
+                        lines.Add("");
                 }
             }
-            lastBottom = rBot;
 
-            // Bevar innrykk (nyttig for Python/Rust-kode og punktlister)
-            double indentPx = row[0].Left - globalMinLeft;
-            if (indentPx > avgCharW * 1.8 && rows.Count >= 2)
-            {
-                int indentSpaces = Math.Min(24, (int)Math.Round(indentPx / avgCharW));
-                // Rund av til nærmeste 2 mellomrom for pen kodeinnrykk
-                indentSpaces = Math.Max(2, (indentSpaces / 2) * 2);
-                sb.Append(' ', indentSpaces);
-            }
+            var rowSb = new StringBuilder();
+            int curCol = 0;
+            WordBox? prevBox = null;
 
-            WordBox? prev = null;
-            foreach (var wb in row)
+            foreach (var wb in cur.boxes)
             {
-                if (prev.HasValue)
+                if (!prevBox.HasValue)
                 {
-                    double hGap = wb.Left - prev.Value.Right;
-                    if (hGap > avgCharW * 2.8)
+                    double xSnap = SnapX(wb.Left);
+                    double indentPx = Math.Max(0.0, xSnap - snappedGlobalMinX);
+                    if (indentPx > charW * 0.75 && rowStats.Count >= 2)
                     {
-                        // Tydelig tabellkolonne
-                        sb.Append("    ");
+                        int targetCol = Math.Clamp((int)Math.Round(indentPx / gridCharW), 1, 110);
+                        rowSb.Append(' ', targetCol);
+                        curCol = targetCol;
                     }
-                    else if (hGap > avgCharW * 0.15)
+                }
+                else
+                {
+                    double hGap = wb.Left - prevBox.Value.Right;
+                    if (hGap > charW * 1.75)
                     {
-                        sb.Append(' ');
+                        double xSnap = SnapX(wb.Left);
+                        int targetCol = (int)Math.Round(Math.Max(0.0, xSnap - snappedGlobalMinX) / gridCharW);
+                        int spaces = targetCol > curCol + 1
+                            ? Math.Min(80, targetCol - curCol)
+                            : Math.Clamp((int)Math.Round(hGap / gridCharW), 2, 80);
+                        rowSb.Append(' ', spaces);
+                        curCol += spaces;
+                    }
+                    else if (hGap > charW * 0.18)
+                    {
+                        char prevEnd = prevBox.Value.Text[^1];
+                        char curStart = wb.Text[0];
+                        if (prevEnd == '-' && char.IsDigit(curStart) && hGap <= charW * 0.45)
+                        {
+                            // Klistre minus-tegn rett foran tall (- 4 -> -4)
+                        }
+                        else
+                        {
+                            rowSb.Append(' ');
+                            curCol += 1;
+                        }
                     }
                     else
                     {
-                        // Svært tett inntil hverandre (f.eks. skilletegn eller deler av kodeuttrykk)
-                        char prevEnd = prev.Value.Text[^1];
+                        char prevEnd = prevBox.Value.Text[^1];
                         char curStart = wb.Text[0];
                         bool glue = curStart is '.' or ',' or ';' or ':' or ')' or ']' or '}' or '?' or '!'
-                                    || prevEnd is '(' or '[' or '{' or '\\' or '/';
+                                    || prevEnd is '(' or '[' or '{' or '\\' or '/'
+                                    || (prevEnd == '-' && char.IsDigit(curStart));
                         if (!glue)
-                            sb.Append(' ');
+                        {
+                            rowSb.Append(' ');
+                            curCol += 1;
+                        }
                     }
                 }
-                sb.Append(wb.Text);
-                prev = wb;
+
+                rowSb.Append(wb.Text);
+                curCol += wb.Text.Length;
+                prevBox = wb;
             }
-            sb.AppendLine();
+
+            lines.Add(rowSb.ToString().TrimEnd());
         }
 
-        return sb.ToString().TrimEnd();
+        // Trim kun tomme linjer i topp/bunn (bevar med vilje innrykk på rad 1 i 2D-rutenett!)
+        while (lines.Count > 0 && string.IsNullOrEmpty(lines[0])) lines.RemoveAt(0);
+        while (lines.Count > 0 && string.IsNullOrEmpty(lines[^1])) lines.RemoveAt(lines.Count - 1);
+        return string.Join(Environment.NewLine, lines);
+    }
+
+    static string NormalizeNumericDashes(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return text;
+        // Konverter tankestrek / minus-Unicode før tall til ASCII '-' (f.eks. "—4" -> "-4")
+        return Regex.Replace(text, @"(?<!\w)[\u2012\u2013\u2014\u2015\u2212](?=\d)", "-");
     }
 
     static string PostProcessOcrText(string text)
     {
         if (string.IsNullOrEmpty(text)) return text;
+        text = NormalizeNumericDashes(text);
         // Fiks vanlige OCR-artefakter i kode/tall: "else o." -> "else 0.", "= o;" -> "= 0;"
-        text = Regex.Replace(text, @"\b(else|return)\s+[oO]\b(?=[.;,\s]|$)", "$1 0");
-        text = Regex.Replace(text, @"=\s*[oO]\s*;", "= 0;");
-        // Fiks mellomrom før punktum/komma/semikolon som WinOCR av og til legger til på små fonter
-        text = Regex.Replace(text, @"(?<=\w)\s+([,;:.?!])(?=\s|$)", "$1");
+        text = Regex.Replace(text, @"\b(else|return)[ \t]+[oO]\b(?=[.;, \t]|$)", "$1 0");
+        text = Regex.Replace(text, @"=[ \t]*[oO][ \t]*;", "= 0;");
+        // Fiks enkeltmellomrom før skilletegn (kun horisontalt, aldri på tvers av linjer eller kolonner!)
+        text = Regex.Replace(text, @"(?<=\w) ([,;:.?!])(?=[ \t]|$)", "$1");
         return text;
     }
 

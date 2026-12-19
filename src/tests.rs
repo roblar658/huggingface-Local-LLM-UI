@@ -1049,7 +1049,158 @@ fn test_hybrid_ocr_fusion_norwegian_code_math_and_live_e2e() {
                 assert!(out.text.contains("Størrelse") && out.text.contains("7.8 GB") && out.text.contains("48.2 tok/s"));
             } else if name.starts_with("5_low_contrast") {
                 assert!(out.text.contains("åpne") && out.text.contains("C:\\dev.") && out.text.contains("prøv") && out.text.contains("403"));
+            } else if name.starts_with("6_user_kattis") {
+                assert!(out.text.contains("Sample Input 1") && out.text.contains("Sample Output 1"));
+                assert!(out.text.contains("5 200") && out.text.contains("4 4") && out.text.contains("4 -4"));
+                assert!(out.text.contains("3 1") && out.text.contains("-4 4") && out.text.contains("-4 -4"));
+                let hdr = out.text.lines().find(|l| l.contains("Sample Output 1")).unwrap();
+                let r1 = out.text.lines().find(|l| l.contains("5 200")).unwrap();
+                let c_out = hdr.find("Sample Output 1").unwrap();
+                let c_1 = r1.rfind('1').unwrap();
+                assert!(
+                    c_out >= 20 && (c_1 as isize - c_out as isize).abs() <= 4,
+                    "Kattis '1' (col {}) ikke justert under 'Sample Output 1' (col {})",
+                    c_1,
+                    c_out
+                );
+            } else if name.starts_with("7_sparse_2d_grid") {
+                let glines: Vec<&str> = out.text.lines().collect();
+                assert_eq!(glines.len(), 7, "Forventet 7 rader i spredt 2D-rutenett, fikk:\n{}", out.text);
+                assert!(glines[0].contains("12") && glines[0].contains("45"));
+                assert!(glines[1].trim() == "99" && glines[1].find("99").unwrap() >= 25);
+                assert!(glines[2].is_empty() && glines[3].is_empty());
+                assert!(glines[4].contains("7") && glines[4].contains("-8"));
+                assert!(glines[5].is_empty());
+                assert!(glines[6].contains("-3") && glines[6].contains("100"));
+            } else if name.starts_with("8_norwegian_kattis") {
+                assert!(out.text.contains("Eksempel på inndata 1") && out.text.contains("Eksempel på utdata 1"));
+                assert!(out.text.contains("5 200") && out.text.contains("4 4") && out.text.contains("4 -4"));
+                assert!(out.text.contains("-4 4") && out.text.contains("-4 -4"));
+                let hdr = out.text.lines().find(|l| l.contains("Eksempel på utdata 1")).unwrap();
+                let r1 = out.text.lines().find(|l| l.contains("5 200")).unwrap();
+                let c_out = hdr.find("Eksempel på utdata 1").unwrap();
+                let c_1 = r1.rfind('1').unwrap();
+                assert!(c_out >= 20 && (c_1 as isize - c_out as isize).abs() <= 4);
             }
         }
     }
+}
+
+#[test]
+fn test_ocr_2d_spatial_distance_preservation_and_box_fusion() {
+    use crate::ocr::{
+        fuse_ocr_boxes_2d, reconstruct_2d_spatial_layout, trim_outer_newlines_preserving_indent,
+        OcrBox,
+    };
+
+    let mk = |l: f64, t: f64, r: f64, b: f64, txt: &str| OcrBox {
+        left: l,
+        top: t,
+        right: r,
+        bottom: b,
+        text: txt.to_string(),
+        score: 0.9,
+    };
+
+    // 1. Kattis side-by-side Sample Input 1 / Sample Output 1 + 2D-fusjon mellom WinOCR og RapidOCR
+    let win_boxes = vec![
+        mk(10.5, 7.0, 77.0, 26.5, "Sample"),
+        mk(81.0, 8.5, 131.5, 26.5, "Input"),
+        mk(135.5, 10.5, 144.5, 22.5, "1"),
+        mk(332.5, 7.0, 399.0, 26.5, "Sample"),
+        mk(403.0, 9.0, 465.5, 26.5, "Output"),
+        mk(469.5, 10.5, 478.5, 22.5, "1"),
+        mk(24.5, 74.5, 33.5, 85.5, "5"),
+        mk(43.5, 74.5, 71.5, 85.5, "200"),
+        mk(346.5, 74.5, 355.5, 85.5, "1"),
+        mk(24.5, 98.5, 32.5, 109.5, "4"),
+        mk(44.5, 98.5, 52.0, 109.5, "4"),
+        mk(24.5, 122.5, 32.5, 133.5, "4"),
+        mk(43.5, 122.5, 61.5, 133.5, "—4"), // em-dash skal normaliseres til '-4'
+        mk(24.5, 146.5, 33.5, 157.5, "3"),
+        mk(44.5, 146.5, 52.5, 157.5, "1"),
+        // WinOCR mangler de to nederste radene '-4 4' og '-4 -4'!
+    ];
+    let rapid_boxes = vec![
+        mk(9.4, 6.9, 145.0, 26.9, "Sample Input 1"),
+        mk(331.2, 6.9, 478.8, 27.5, "Sample Output 1"),
+        mk(41.2, 73.1, 73.1, 89.4, "200"),
+        mk(39.4, 120.6, 63.8, 136.9, "-4"),
+        mk(23.1, 168.1, 65.6, 186.2, "-4 4"),
+        mk(22.5, 191.2, 74.4, 210.0, "-4 -4"),
+        // Simulerer at RapidOCR uten CC mangler '5', '1', '4 4', '3 1' -> skal reddes 2D fra WinOCR!
+    ];
+    let win_txt = reconstruct_2d_spatial_layout(&win_boxes);
+    let rap_txt = reconstruct_2d_spatial_layout(&rapid_boxes);
+    let (fused, label) = fuse_ocr_boxes_2d(&win_boxes, &win_txt, &rapid_boxes, &rap_txt);
+    println!("FUSED KATTIS ({}):\n{}\n---", label, fused);
+
+    // Alle tall og rader må være til stede uten duplikater eller tankestrek
+    assert!(fused.contains("Sample Input 1") && fused.contains("Sample Output 1"));
+    assert_eq!(fused.matches("Sample Input 1").count(), 1);
+    assert!(fused.contains("5 200"));
+    assert!(fused.contains("4 4"));
+    assert!(fused.contains("4 -4") && !fused.contains("—4"));
+    assert!(fused.contains("3 1"));
+    assert!(fused.contains("-4 4"));
+    assert!(fused.contains("-4 -4"));
+
+    // Sjekk at horisontal avstand bevares: '1' står rett under 'Sample Output 1' (ikke bare 4 mellomrom!)
+    let header_line = fused.lines().find(|l| l.contains("Sample Output 1")).unwrap();
+    let row1_line = fused.lines().find(|l| l.contains("5 200")).unwrap();
+    let col_out = header_line.find("Sample Output 1").unwrap();
+    let col_one = row1_line.rfind('1').unwrap();
+    assert!(
+        col_out >= 20 && (col_one as isize - col_out as isize).abs() <= 4,
+        "Forventet at '1' (col {}) ligger vertikalt justert under 'Sample Output 1' (col {})",
+        col_one,
+        col_out
+    );
+
+    // 2. Spredt 2D tall-rutenett: bevar BÅDE horisontale kolonner OG flere tomme høyderader!
+    let sparse_boxes = vec![
+        // Rad 0 (y=10..22, cy=16): 12 til venstre, 45 ved x=160
+        mk(10.0, 10.0, 30.0, 22.0, "12"),
+        mk(160.0, 10.0, 180.0, 22.0, "45"),
+        // Rad 1 (y=34..46, cy=40, dy=24 -> 0 tomme linjer): KUN 99 langt til høyre (x=260)
+        mk(260.0, 34.0, 280.0, 46.0, "99"),
+        // Rad 2 (y=106..118, cy=112, dy=72 = 3*24 -> 2 tomme linjer!): 7 (x=80), 8 (x=160)
+        mk(80.0, 106.0, 90.0, 118.0, "7"),
+        mk(160.0, 106.0, 170.0, 118.0, "8"),
+        // Rad 3 (y=154..166, cy=160, dy=48 = 2*24 -> 1 tom linje!): 3 (x=10), 100 (x=250)
+        mk(10.0, 154.0, 20.0, 166.0, "3"),
+        mk(250.0, 154.0, 280.0, 166.0, "100"),
+    ];
+    let grid = reconstruct_2d_spatial_layout(&sparse_boxes);
+    println!("SPARSE 2D GRID:\n{}\n---", grid);
+    let glines: Vec<&str> = grid.lines().collect();
+    // Forventet nøyaktig 7 linjer: rad0, rad1, "", "", rad2, "", rad3
+    assert_eq!(glines.len(), 7, "Forventet 7 linjer inkl. eksakte tomme høyderader, fikk:\n{}", grid);
+    assert!(glines[0].starts_with("12"));
+    assert!(glines[1].trim() == "99" && glines[1].find("99").unwrap() >= 20);
+    assert!(glines[2].is_empty() && glines[3].is_empty(), "Forventet 2 tomme linjer for dy=72");
+    assert!(glines[5].is_empty(), "Forventet 1 tom linje for dy=48");
+    let col_45 = glines[0].find("45").unwrap();
+    let col_8 = glines[4].find('8').unwrap();
+    assert!(
+        (col_45 as isize - col_8 as isize).abs() <= 1,
+        "'45' (col {}) og '8' (col {}) ved x=160 skal stå i samme kolonne!",
+        col_45,
+        col_8
+    );
+
+    // 3. Pyramide / topp-rad som starter til høyre -> innrykk på linje 1 MÅ bevares!
+    let pyr = vec![
+        mk(100.0, 10.0, 110.0, 22.0, "1"),
+        mk(10.0, 34.0, 20.0, 46.0, "2"),
+        mk(190.0, 34.0, 200.0, 46.0, "3"),
+    ];
+    let pyr_txt = trim_outer_newlines_preserving_indent(&reconstruct_2d_spatial_layout(&pyr));
+    let plines: Vec<&str> = pyr_txt.lines().collect();
+    assert_eq!(plines.len(), 2);
+    assert!(
+        plines[0].find('1').unwrap() >= 6,
+        "Innrykk på rad 1 i 2D-rutenett ble strippet! Linje 0: {:?}",
+        plines[0]
+    );
 }
