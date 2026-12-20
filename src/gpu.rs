@@ -155,6 +155,7 @@ type FnCuDeviceGet = unsafe extern "system" fn(*mut i32, i32) -> i32;
 type FnCuDeviceGetName = unsafe extern "system" fn(*mut u8, i32, i32) -> i32;
 type FnCuCtxCreate = unsafe extern "system" fn(*mut usize, u32, i32) -> i32;
 type FnCuCtxSetCurrent = unsafe extern "system" fn(usize) -> i32;
+type FnCuCtxSynchronize = unsafe extern "system" fn() -> i32;
 type FnCuMemGetInfo = unsafe extern "system" fn(*mut usize, *mut usize) -> i32;
 type FnCuMemAlloc = unsafe extern "system" fn(*mut u64, usize) -> i32;
 type FnCuMemFree = unsafe extern "system" fn(u64) -> i32;
@@ -163,6 +164,7 @@ type FnCuMemFreeHost = unsafe extern "system" fn(*mut c_void) -> i32;
 type FnCuMemcpyHtoD = unsafe extern "system" fn(u64, *const c_void, usize) -> i32;
 type FnCuMemcpyDtoH = unsafe extern "system" fn(*mut c_void, u64, usize) -> i32;
 type FnCuMemcpyDtoD = unsafe extern "system" fn(u64, u64, usize) -> i32;
+type FnCuMemcpyDtoDAsync = unsafe extern "system" fn(u64, u64, usize, usize) -> i32;
 type FnCuMemcpyHtoDAsync = unsafe extern "system" fn(u64, *const c_void, usize, usize) -> i32;
 type FnCuMemcpyDtoHAsync = unsafe extern "system" fn(*mut c_void, u64, usize, usize) -> i32;
 type FnCuStreamCreate = unsafe extern "system" fn(*mut usize, u32) -> i32;
@@ -183,7 +185,6 @@ type FnCuLaunchKernel = unsafe extern "system" fn(
     *mut *mut c_void,
 ) -> i32;
 
-const CU_STREAM_NON_BLOCKING: u32 = 1;
 const CU_MEMHOSTALLOC_WRITECOMBINED: u32 = 4;
 
 struct CudaWorkspace {
@@ -220,6 +221,7 @@ pub struct CudaEngine {
     ctx: usize,
     stream: usize,
     cu_ctx_set_current: FnCuCtxSetCurrent,
+    cu_ctx_sync: Option<FnCuCtxSynchronize>,
     cu_mem_get_info: FnCuMemGetInfo,
     cu_mem_alloc: FnCuMemAlloc,
     cu_mem_free: FnCuMemFree,
@@ -228,6 +230,7 @@ pub struct CudaEngine {
     cu_memcpy_htod: FnCuMemcpyHtoD,
     cu_memcpy_dtoh: FnCuMemcpyDtoH,
     cu_memcpy_dtod: Option<FnCuMemcpyDtoD>,
+    cu_memcpy_dtod_async: Option<FnCuMemcpyDtoDAsync>,
     cu_memcpy_htod_async: Option<FnCuMemcpyHtoDAsync>,
     cu_memcpy_dtoh_async: Option<FnCuMemcpyDtoHAsync>,
     cu_stream_sync: Option<FnCuStreamSynchronize>,
@@ -370,8 +373,8 @@ impl CudaKvCacheF16 {
         let new_cap = (need_tokens.next_power_of_two()).max(self.cap_tokens * 2).max(256);
         let new_side_bytes = new_cap * self.kv_dim * 2;
         let new_total_bytes = new_side_bytes * 2;
-        let extra = new_total_bytes.saturating_sub(self.byte_len);
-        if !self.engine.can_safely_alloc_runtime(extra) {
+        // Under reallokering eksisterer både ny og gammel buffer samtidig før gammel frigjøres!
+        if !self.engine.can_safely_alloc_runtime(new_total_bytes) {
             return false;
         }
         unsafe {
@@ -387,17 +390,41 @@ impl CudaKvCacheF16 {
                 let _ = (self.engine.cu_mem_free)(new_k);
                 return false;
             }
-            // Kopier eksisterende tokens direkte i VRAM via cuMemcpyDtoD (0.2 ms vs 30 ms CPU-bounce!)
+            // KRITISK: Synkroniser kopiering PÅ SAMME STRØM før gammel buffer frigjøres og før
+            // etterfølgende kjerner leser new_k/new_v! (cuMemcpyDtoD_v2 er ellers asynkron mot host!)
             if self.len_tokens > 0 && self.d_k != 0 && self.d_v != 0 {
-                if let Some(sync) = self.engine.cu_stream_sync {
-                    if self.engine.stream != 0 {
-                        let _ = sync(self.engine.stream);
-                    }
-                }
                 let copy_bytes = self.len_tokens * self.kv_dim * 2;
-                let ok_v = if let Some(dtod) = self.engine.cu_memcpy_dtod {
-                    dtod(new_k, self.d_k, copy_bytes) == 0 && dtod(new_v, self.d_v, copy_bytes) == 0
+                let ok_v = if let (Some(dtod_async), Some(sync)) =
+                    (self.engine.cu_memcpy_dtod_async, self.engine.cu_stream_sync)
+                {
+                    dtod_async(new_k, self.d_k, copy_bytes, self.engine.stream) == 0
+                        && dtod_async(new_v, self.d_v, copy_bytes, self.engine.stream) == 0
+                        && sync(self.engine.stream) == 0
+                } else if let Some(dtod) = self.engine.cu_memcpy_dtod {
+                    if let Some(sync) = self.engine.cu_stream_sync {
+                        if self.engine.stream != 0 {
+                            let _ = sync(self.engine.stream);
+                        }
+                    }
+                    let ok = dtod(new_k, self.d_k, copy_bytes) == 0
+                        && dtod(new_v, self.d_v, copy_bytes) == 0;
+                    if ok {
+                        if let Some(ctx_sync) = self.engine.cu_ctx_sync {
+                            ctx_sync() == 0
+                        } else if let Some(sync) = self.engine.cu_stream_sync {
+                            sync(0) == 0
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    }
                 } else {
+                    if let Some(sync) = self.engine.cu_stream_sync {
+                        if self.engine.stream != 0 {
+                            let _ = sync(self.engine.stream);
+                        }
+                    }
                     let mut tmp = vec![0u8; copy_bytes];
                     (self.engine.cu_memcpy_dtoh)(tmp.as_mut_ptr() as *mut c_void, self.d_k, copy_bytes) == 0
                         && (self.engine.cu_memcpy_htod)(new_k, tmp.as_ptr() as *const c_void, copy_bytes) == 0
@@ -456,9 +483,17 @@ impl CudaKvCacheF16 {
             if !self.engine.ensure_ctx_current() {
                 return false;
             }
+            if let Some(sync) = self.engine.cu_stream_sync {
+                if self.engine.stream != 0 {
+                    let _ = sync(self.engine.stream);
+                }
+            }
             let ok = (self.engine.cu_memcpy_htod)(self.d_k, k16.as_ptr() as *const c_void, bytes) == 0
                 && (self.engine.cu_memcpy_htod)(self.d_v, v16.as_ptr() as *const c_void, bytes) == 0;
             if ok {
+                if let Some(ctx_sync) = self.engine.cu_ctx_sync {
+                    let _ = ctx_sync();
+                }
                 self.len_tokens = n_tok;
             }
             ok
@@ -645,12 +680,14 @@ impl CudaEngine {
             let cu_device_get_name = load_sym!("cuDeviceGetName", FnCuDeviceGetName);
             let cu_ctx_create = load_sym!("cuCtxCreate_v2", FnCuCtxCreate);
             let cu_ctx_set_current = load_sym!("cuCtxSetCurrent", FnCuCtxSetCurrent);
+            let cu_ctx_sync = load_opt_sym!("cuCtxSynchronize", FnCuCtxSynchronize);
             let cu_mem_get_info = load_sym!("cuMemGetInfo_v2", FnCuMemGetInfo);
             let cu_mem_alloc = load_sym!("cuMemAlloc_v2", FnCuMemAlloc);
             let cu_mem_free = load_sym!("cuMemFree_v2", FnCuMemFree);
             let cu_memcpy_htod = load_sym!("cuMemcpyHtoD_v2", FnCuMemcpyHtoD);
             let cu_memcpy_dtoh = load_sym!("cuMemcpyDtoH_v2", FnCuMemcpyDtoH);
             let cu_memcpy_dtod = load_opt_sym!("cuMemcpyDtoD_v2", FnCuMemcpyDtoD);
+            let cu_memcpy_dtod_async = load_opt_sym!("cuMemcpyDtoDAsync_v2", FnCuMemcpyDtoDAsync);
             let cu_module_load_data = load_sym!("cuModuleLoadData", FnCuModuleLoadData);
             let cu_module_get_function = load_sym!("cuModuleGetFunction", FnCuModuleGetFunction);
             let cu_launch_kernel = load_sym!("cuLaunchKernel", FnCuLaunchKernel);
@@ -684,9 +721,11 @@ impl CudaEngine {
                 return None;
             }
 
+            // Bruk standard-synkronisert strøm (flags = 0) slik at strøm-0 HtoD/DtoH alltid er
+            // 100 % ordnet mot inferensstrømmen (ingen race conditions mot CU_STREAM_NON_BLOCKING!).
             let mut stream = 0usize;
             if let Some(create_stream) = cu_stream_create {
-                if create_stream(&mut stream, CU_STREAM_NON_BLOCKING) != 0 {
+                if create_stream(&mut stream, 0) != 0 {
                     stream = 0;
                 }
             }
@@ -833,6 +872,7 @@ impl CudaEngine {
                 ctx,
                 stream,
                 cu_ctx_set_current,
+                cu_ctx_sync,
                 cu_mem_get_info,
                 cu_mem_alloc,
                 cu_mem_free,
@@ -840,6 +880,7 @@ impl CudaEngine {
                 cu_memcpy_htod,
                 cu_memcpy_dtoh,
                 cu_memcpy_dtod,
+                cu_memcpy_dtod_async,
                 cu_memcpy_htod_async,
                 cu_memcpy_dtoh_async,
                 cu_stream_sync,
@@ -1052,8 +1093,8 @@ impl CudaEngine {
                     let nvml_free = (tel.vram_free_mb as usize) * 1024 * 1024;
                     let nvml_total = (tel.vram_total_mb as usize) * 1024 * 1024;
                     total_vram = total_vram.max(nvml_total);
-                    // NVML rapporterer ekte fysisk VRAM -> behold alltid ~520–720 MB dedikert VRAM til OS + KV-cache!
-                    let res = (total_vram / 15).clamp(480 * 1024 * 1024, 720 * 1024 * 1024);
+                    // NVML rapporterer ekte fysisk VRAM -> behold alltid ~560–760 MB dedikert VRAM til GUI + OS + KV-cache!
+                    let res = (total_vram / 14).clamp(520 * 1024 * 1024, 760 * 1024 * 1024);
                     (nvml_free, res)
                 } else {
                     (cu_free, 220 * 1024 * 1024)
@@ -1100,7 +1141,7 @@ impl CudaEngine {
                     let nvml_free = (tel.vram_free_mb as usize) * 1024 * 1024;
                     let nvml_total = (tel.vram_total_mb as usize) * 1024 * 1024;
                     total_vram = total_vram.max(nvml_total);
-                    (nvml_free, (total_vram / 32).clamp(240 * 1024 * 1024, 380 * 1024 * 1024))
+                    (nvml_free, (total_vram / 48).clamp(160 * 1024 * 1024, 260 * 1024 * 1024))
                 } else {
                     (cu_free, 128 * 1024 * 1024)
                 }
@@ -2830,6 +2871,25 @@ pub struct CudaDecodeSession<'a> {
     engine: &'a CudaEngine,
     ws: MutexGuard<'a, CudaWorkspace>,
     precomputed_attn_norm: bool,
+    /// Skrivepeker inn i `ws.h_x_pinned` slik at flere asynkrone HtoD (f.eks. x + 42 PLE-lag)
+    /// ALDRI overskriver samme pinned host-minne mens tidligere DMA fortsatt står i kø!
+    h_x_write_off: usize,
+    needs_sync_on_drop: bool,
+}
+
+impl<'a> Drop for CudaDecodeSession<'a> {
+    fn drop(&mut self) {
+        if self.needs_sync_on_drop {
+            self.needs_sync_on_drop = false;
+            unsafe {
+                if let Some(sync) = self.engine.cu_stream_sync {
+                    if self.engine.stream != 0 {
+                        let _ = sync(self.engine.stream);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl CudaEngine {
@@ -2848,15 +2908,44 @@ impl CudaEngine {
                 return None;
             }
         }
+        let aligned_off = (x_bytes + 255) & !255;
         Some(CudaDecodeSession {
             engine: self,
             ws,
             precomputed_attn_norm: false,
+            h_x_write_off: aligned_off,
+            needs_sync_on_drop: true,
         })
     }
 }
 
 impl<'a> CudaDecodeSession<'a> {
+    /// Asynkron pinned HtoD fra et unikt, ubrukt offset i `ws.h_x_pinned` (0 race conditions!).
+    #[inline(always)]
+    unsafe fn htod_staged_async(&mut self, d_dst: u64, src: &[f32]) -> bool {
+        let bytes = src.len() * 4;
+        if let (Some(htod_async), true) = (
+            self.engine.cu_memcpy_htod_async,
+            self.engine.stream != 0
+                && !self.ws.h_x_pinned.is_null()
+                && bytes <= self.ws.h_x_cap_bytes,
+        ) {
+            if self.h_x_write_off + bytes > self.ws.h_x_cap_bytes {
+                if let Some(sync) = self.engine.cu_stream_sync {
+                    if sync(self.engine.stream) != 0 {
+                        return false;
+                    }
+                }
+                self.h_x_write_off = 0;
+            }
+            let ptr = (self.ws.h_x_pinned as *mut u8).add(self.h_x_write_off);
+            std::ptr::copy_nonoverlapping(src.as_ptr() as *const u8, ptr, bytes);
+            self.h_x_write_off += (bytes + 255) & !255;
+            htod_async(d_dst, ptr as *const c_void, bytes, self.engine.stream) == 0
+        } else {
+            (self.engine.cu_memcpy_htod)(d_dst, src.as_ptr() as *const c_void, bytes) == 0
+        }
+    }
     #[inline(always)]
     unsafe fn launch_rms_norm(
         &self,
@@ -3087,7 +3176,7 @@ impl<'a> CudaDecodeSession<'a> {
         d_q_norm: u64,
         d_k_norm: u64,
         d_freq_factors: u64,
-        own_kv: Option<&mut CudaKvCacheF16>,
+        mut own_kv: Option<&mut CudaKvCacheF16>,
         n_heads: usize,
         n_kv_heads: usize,
         head_dim: usize,
@@ -3096,13 +3185,10 @@ impl<'a> CudaDecodeSession<'a> {
         rope_base: f32,
         eps: f32,
     ) -> bool {
-        let (has_kv_i, d_kc, d_vc) = match own_kv {
+        let (has_kv_i, d_kc, d_vc) = match own_kv.as_deref_mut() {
             Some(kv) => {
                 if !kv.ensure_capacity(pos + 1) {
                     return false;
-                }
-                if pos + 1 > kv.len_tokens {
-                    kv.len_tokens = pos + 1;
                 }
                 (1i32, kv.d_k, kv.d_v)
             }
@@ -3144,7 +3230,7 @@ impl<'a> CudaDecodeSession<'a> {
         ];
         let grid_x = (n_heads + if has_kv_i != 0 { 2 * n_kv_heads } else { 0 }) as u32;
         let smem_bytes = (head_dim * 4) as u32;
-        (self.engine.cu_launch_kernel)(
+        let ok = (self.engine.cu_launch_kernel)(
             self.engine.fn_gemma4_qkv_norm_rope_kv,
             grid_x,
             1,
@@ -3156,7 +3242,15 @@ impl<'a> CudaDecodeSession<'a> {
             self.engine.stream,
             params.as_mut_ptr(),
             std::ptr::null_mut(),
-        ) == 0
+        ) == 0;
+        if ok {
+            if let Some(kv) = own_kv {
+                if pos + 1 > kv.len_tokens {
+                    kv.len_tokens = pos + 1;
+                }
+            }
+        }
+        ok
     }
 
     #[inline(always)]
@@ -3686,7 +3780,7 @@ impl<'a> CudaDecodeSession<'a> {
                     0,
                     args.n_embd,
                     args.rms_eps,
-                ) || !self.engine.htod_fast(&self.ws, self.ws.d_inter2, &ple_slice[..n_ple])
+                ) || !self.htod_staged_async(self.ws.d_inter2, &ple_slice[..n_ple])
                 {
                     return false;
                 }
@@ -4025,7 +4119,11 @@ impl<'a> CudaDecodeSession<'a> {
     }
 
     pub fn download_state_x(&mut self, dst: &mut [f32]) -> bool {
-        unsafe { self.engine.dtoh_fast(&self.ws, dst, self.ws.d_state_x) }
+        let ok = unsafe { self.engine.dtoh_fast(&self.ws, dst, self.ws.d_state_x) };
+        if ok {
+            self.needs_sync_on_drop = false;
+        }
+        ok
     }
 
     /// Kjører avsluttende RMSNorm + Output-head matmul (262k vokab) + GPU Logit Softcapping
@@ -4105,6 +4203,7 @@ impl<'a> CudaDecodeSession<'a> {
             if !self.engine.dtoh_fast(&self.ws, &mut logits, self.ws.d_out) {
                 return None;
             }
+            self.needs_sync_on_drop = false;
             Some(logits)
         }
     }

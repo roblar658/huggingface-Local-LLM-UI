@@ -544,6 +544,38 @@ fn test_gemma4_ple_swa_kv_shared_pruning_and_prefix_cache() {
         reuse_diff
     );
 
+    // 3b. KRITISK REGRESJONSTEST: Krysser GPU FP16 KV-cache doblingsgrensen (pos = 255 -> 256 -> 280)!
+    // Verifiserer at GPU KV-cache-vekst (cuMemcpyDtoDAsync + strømsynk) IKKE korrumperer eksisterende KV-tokens!
+    {
+        let mut eng_gpu = Gemma4NativeEngine::from_gguf(&gguf).expect("load gpu kv growth");
+        let mut eng_cpu = Gemma4NativeEngine::from_gguf(&gguf).expect("load cpu kv growth");
+        eng_cpu.force_split_for_test(0, false, None, false);
+
+        // Prefill 250 tokens -> deretter dekod 20 tokens (krysser pos 255 -> 256 -> 257 -> 269!)
+        let prefill_toks: Vec<u32> = (0..250).map(|i| ((i * 7) % 15) as u32 + 1).collect();
+        let _ = eng_gpu.forward(&prefill_toks, 0, false, None).unwrap();
+        let _ = eng_cpu.forward(&prefill_toks, 0, false, None).unwrap();
+
+        for step in 0..20usize {
+            let pos = 250 + step;
+            let tok = ((pos * 11) % 15) as u32 + 1;
+            let lg = eng_gpu.forward(&[tok], pos, true, None).unwrap();
+            let lc = eng_cpu.forward(&[tok], pos, true, None).unwrap();
+            let d = lg
+                .iter()
+                .zip(lc.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                d < 5e-3,
+                "GPU FP16 KV-cache korrupsjon ved pos={} (step={}): max_diff={}",
+                pos,
+                step,
+                d
+            );
+        }
+    }
+
     // 4. Verifiser LocalLlm med innebygd GGUF-tokenizer (offline!) + EOS-sikkerhet (<bos>=2 er IKKE EOS!)
     let llm = LocalLlm::load_optional_tokenizer(&path, None).expect("load LocalLlm offline");
     assert_eq!(llm.architecture, "gemma4");
@@ -1433,4 +1465,46 @@ fn bench_gpu_kernels_and_real_gguf_profile() {
             );
         }
     }
+}
+
+#[test]
+#[ignore]
+fn repro_gemma4_long_generation_past_256() {
+    use crate::inference::LocalLlm;
+    let path_str = std::env::var("BENCH_GGUF").expect("BENCH_GGUF må settes");
+    let mut llm = LocalLlm::load_optional_tokenizer(std::path::Path::new(&path_str), None)
+        .expect("load gguf");
+    let kattis_prompt = "Løs denne Kattis-oppgaven (Boat Parts) i Python på norsk med forklaring:\n\
+        Boating season is over for this year, and Paradox has been replacing parts on his boat.\n\
+        He has P parts on his boat. The boating season lasted N days. On each day i, Paradox bought\n\
+        a single part w_i to replace that part on his boat. He wants to know on which day he had\n\
+        replaced all the parts from the previous season, or print 'paradox avoided' if he never\n\
+        replaced all P parts. Input: first line contains P and N (1 <= P <= N <= 1000). Next N\n\
+        lines contain one word each, the part replaced on day i. Output: the first day on which all\n\
+        P distinct parts have been replaced, or 'paradox avoided'.\n\
+        Sample Input 1:\n3 5\noar\nkeel\noar\nmast\nkeel\nSample Output 1:\n4\n\
+        Forklar tankegangen nøye først og skriv deretter komplett Python-kode med kommentarer.";
+    let hist = vec![crate::chat_template::ChatMessage {
+        role: "user".to_string(),
+        content: kattis_prompt.to_string(),
+    }];
+    let ans = llm
+        .generate_messages_with_callback_and_status(
+            "Du er en hjelpsom programmeringsassistent som svarer på norsk.",
+            false,
+            &hist,
+            400,
+            0.2,
+            0.95,
+            None,
+            |_| {},
+            |_| true,
+        )
+        .expect("long generate");
+    println!("LONG GEN STATS: {}", llm.last_stats.format_badge());
+    println!("LONG GEN OUTPUT:\n{}", ans);
+    assert!(
+        !ans.contains("våpen våpen") && !ans.contains("skal vil bør kan"),
+        "Genereringen degenererte!"
+    );
 }

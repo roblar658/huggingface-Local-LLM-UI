@@ -1383,32 +1383,73 @@ impl Gemma4NativeEngine {
             }
 
             if gpu_prefix > 0 {
-                // Synk prefill KV-cache fra CPU til GPU FP16 KV-cache kun dersom gpu_kv ligger etter start_pos
-                let mut kv_sync_ok = true;
-                for il in 0..gpu_prefix {
-                    let blk = &mut self.blocks[il];
-                    if blk.has_kv {
-                        if let Some(ref mut gkv) = blk.gpu_kv {
-                            if gkv.len_tokens != start_pos {
+                // ATOMISK forhåndssjekk + kapasitetsvekst for ALLE GPU-lag 0..gpu_prefix FØR lag 0 starter!
+                // Dersom VRAM går tomt under KV-dobling (f.eks. 256 -> 512 -> 1024 tokens), avlastes
+                // øverste GPU-lag tapsløst til CPU (lagrer all KV-historikk + frigjør ~130 MB VRAM)!
+                let mut kv_sync_ok = false;
+                while gpu_prefix > 0 {
+                    let mut all_ready = true;
+                    for il in 0..gpu_prefix {
+                        let blk = &mut self.blocks[il];
+                        if !blk.has_kv {
+                            continue;
+                        }
+                        let ok_blk = if let Some(ref mut gkv) = blk.gpu_kv {
+                            let synced = if gkv.len_tokens != start_pos {
                                 let cpu_toks = blk.k_cache.len() / (blk.n_kv_heads * blk.head_dim);
-                                if cpu_toks == start_pos {
-                                    if !gkv.sync_from_cpu_f32(&blk.k_cache, &blk.v_cache) {
-                                        kv_sync_ok = false;
-                                        break;
+                                cpu_toks == start_pos
+                                    && gkv.sync_from_cpu_f32(&blk.k_cache, &blk.v_cache)
+                            } else {
+                                true
+                            };
+                            synced && gkv.ensure_capacity(start_pos + 1)
+                        } else {
+                            false
+                        };
+                        if !ok_blk {
+                            all_ready = false;
+                            break;
+                        }
+                    }
+                    if all_ready {
+                        kv_sync_ok = true;
+                        break;
+                    }
+                    // Frigjør øverste GPU-lag tapsløst til CPU og prøv igjen!
+                    let evict_idx = gpu_prefix - 1;
+                    self.blocks[evict_idx].evict_non_experts_from_gpu();
+                    gpu_prefix -= 1;
+                    for j in gpu_prefix..n_layers {
+                        if !self.blocks[j].has_kv && self.blocks[j].kv_source < gpu_prefix {
+                            let cut = self.blocks[j].kv_source;
+                            for k in cut..gpu_prefix {
+                                let blk_k = &mut self.blocks[k];
+                                if blk_k.has_kv {
+                                    if let Some(ref gkv) = blk_k.gpu_kv {
+                                        let _ = gkv.download_tail_to_cpu_f32(
+                                            &mut blk_k.k_cache,
+                                            &mut blk_k.v_cache,
+                                        );
                                     }
-                                } else {
-                                    kv_sync_ok = false;
-                                    break;
                                 }
                             }
-                        } else {
-                            kv_sync_ok = false;
-                            break;
+                            gpu_prefix = cut;
                         }
                     }
                 }
 
-                if kv_sync_ok {
+                if !kv_sync_ok {
+                    // Tapsløs fallback til CPU: last ned evt. GPU KV-cache-haler før CPU-løkken!
+                    for blk in &mut self.blocks {
+                        if blk.has_kv {
+                            if let Some(ref gkv) = blk.gpu_kv {
+                                let _ = gkv.download_tail_to_cpu_f32(&mut blk.k_cache, &mut blk.v_cache);
+                            }
+                        }
+                    }
+                }
+
+                if kv_sync_ok && gpu_prefix > 0 {
                     if let Some(cuda) = crate::gpu::CudaEngine::global() {
                         if let Some(mut session) = cuda.begin_decode_session(&x) {
                             let mut all_gpu_ok = true;
@@ -1587,6 +1628,33 @@ impl Gemma4NativeEngine {
                                 // Hybrid-overgang fra GPU-prefiks til gjenværende CPU-lag: kun ÉN 15 KB DtoH!
                                 if !session.download_state_x(&mut x) {
                                     start_layer = 0;
+                                }
+                                // Sikkerhetsnett: hvis noen gjenværende lag hadde nyere GPU KV-hale (f.eks. ved
+                                // uventet midt-lag-avbrudd), synk dem tapsløst til CPU før CPU-løkken!
+                                if !all_gpu_ok {
+                                    drop(session);
+                                    for blk in &mut self.blocks[start_layer..] {
+                                        if blk.has_kv {
+                                            if let Some(ref gkv) = blk.gpu_kv {
+                                                let _ = gkv.download_tail_to_cpu_f32(
+                                                    &mut blk.k_cache,
+                                                    &mut blk.v_cache,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if !all_gpu_ok {
+                                drop(session);
+                                for blk in &mut self.blocks {
+                                    if blk.has_kv {
+                                        if let Some(ref gkv) = blk.gpu_kv {
+                                            let _ = gkv.download_tail_to_cpu_f32(
+                                                &mut blk.k_cache,
+                                                &mut blk.v_cache,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
