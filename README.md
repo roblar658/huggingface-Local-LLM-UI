@@ -4,6 +4,8 @@ En Windows-applikasjon i Rust for utforsking, nedlasting og lokal kjøring av mo
 
 <img width="959" height="545" alt="image" src="https://github.com/user-attachments/assets/e70e31c5-e2d2-4768-b2e6-8ca58b187df7" />
 
+<img width="959" height="547" alt="image" src="https://github.com/user-attachments/assets/03337a93-11ab-40eb-be8d-3d0ab4f6fdf4" />
+
 
 
 ---
