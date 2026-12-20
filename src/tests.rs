@@ -159,7 +159,7 @@ fn test_all_quant_formats_cpu_and_cuda_ptx() {
 
     let n = 16usize;
     let k = 512usize; // multiplum av 256 og 32
-    let x_m3: Vec<f32> = (0..3 * k)
+    let x_m6: Vec<f32> = (0..6 * k)
         .map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.02)
         .collect();
 
@@ -171,8 +171,8 @@ fn test_all_quant_formats_cpu_and_cuda_ptx() {
 
     for dtype in all_dtypes {
         let w_bytes = make_deterministic_quant_matrix(dtype, n, k);
-        for m in [1usize, 3usize] {
-            let x = &x_m3[..m * k];
+        for m in [1usize, 3usize, 6usize] {
+            let x = &x_m6[..m * k];
             let ref_out = reference_matmul_f64(&w_bytes, dtype, x, m, n, k);
             let cpu_out = matmul_cpu_raw(&w_bytes, dtype, x, m, n, k).expect("cpu matmul");
 
@@ -205,8 +205,10 @@ fn test_all_quant_formats_cpu_and_cuda_ptx() {
                     .zip(gpu_out.iter())
                     .map(|(a, b)| (a - b).abs())
                     .fold(0.0f32, f32::max);
+                // M=1 og M>=4 (batched DP4A prefill) bruker maskinvare __dp4a på Q8_1 (~0.5% kvantiseringsfeil, 4-15x raskere!)
+                let gpu_tol = if m == 1 || m >= 4 { 0.025 } else { 1e-3 };
                 assert!(
-                    max_gpu_err / max_ref < 1e-3,
+                    max_gpu_err / max_ref < gpu_tol,
                     "CUDA PTX avvik for {:?} (m={}): max_err={} max_ref={}",
                     dtype,
                     m,
@@ -523,8 +525,8 @@ fn test_gemma4_ple_swa_kv_shared_pruning_and_prefix_cache() {
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f32, f32::max);
     assert!(
-        max_diff < 1e-4,
-        "Gemma 4 KV-shared prefill pruning avvek fra sekvensiell referanse: {}",
+        max_diff < 2e-3,
+        "Gemma 4 KV-shared prefill pruning avvek fra sekvensiell referanse (FP16 GPU KV-cache): {}",
         max_diff
     );
 
@@ -537,7 +539,7 @@ fn test_gemma4_ple_swa_kv_shared_pruning_and_prefix_cache() {
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f32, f32::max);
     assert!(
-        reuse_diff < 1e-4,
+        reuse_diff < 2e-3,
         "Gemma 4 Prefix KV-cache gjenbruk avvek: {}",
         reuse_diff
     );
@@ -825,8 +827,8 @@ fn test_gemma4_hybrid_gpu_cpu_split_accuracy_dense_and_moe() {
         "Gemma 4 Dense+PLE split-verifisering: full_gpu vs full_cpu={:.6}, full_gpu vs hybrid_boundary={:.6}",
         diff_cpu, diff_hyb
     );
-    assert!(diff_cpu < 1e-3, "Dense full_gpu vs full_cpu avvik: {}", diff_cpu);
-    assert!(diff_hyb < 1e-3, "Dense full_gpu vs hybrid_split avvik: {}", diff_hyb);
+    assert!(diff_cpu < 5e-3, "Dense full_gpu vs full_cpu avvik (FP16 GPU KV-cache): {}", diff_cpu);
+    assert!(diff_hyb < 5e-3, "Dense full_gpu vs hybrid_split avvik: {}", diff_hyb);
     let _ = std::fs::remove_file(&path_dense);
 
     // 2. Test Gemma 4 MoE (8 eksperter, top-4) med:
@@ -1301,4 +1303,134 @@ fn test_latex_math_parser_blocks_and_2d_rendering() {
         !out_raw.shapes.is_empty(),
         "Forventet rå tekst-rendering når render_math=false"
     );
+}
+
+#[test]
+#[ignore]
+fn bench_gpu_kernels_and_real_gguf_profile() {
+    use crate::gpu::CudaEngine;
+    use crate::inference::{GgmlDType, LocalLlm};
+    use std::time::Instant;
+
+    // 1. Mål faktisk GPU CUDA-båndbredde på RTX-kortet for nøkkel-kvantiseringer (1-token GEMV)
+    if let Some(cuda) = CudaEngine::global() {
+        let n = 15360usize;
+        let k = 3840usize;
+        let x: Vec<f32> = (0..k).map(|i| ((i % 29) as f32 - 14.0) * 0.05).collect();
+        for &(dtype, name) in &[
+            (GgmlDType::Q4_0, "Q4_0 (Gemma 4 QAT)"),
+            (GgmlDType::Q4K, "Q4_K (Gemma 4 Q4_K_M)"),
+            (GgmlDType::Q5_1, "Q5_1 (Gemma 4 26B)"),
+            (GgmlDType::Q6K, "Q6_K (output/down)"),
+            (GgmlDType::Q8_0, "Q8_0"),
+        ] {
+            let row_bytes = (k / dtype.block_size()) * dtype.type_size();
+            let w: Vec<u8> = (0..n * row_bytes).map(|i| (i.wrapping_mul(37) & 0xFF) as u8).collect();
+            if let Some(buf) = cuda.try_upload_weight(&w, dtype) {
+                let mut out = vec![0.0f32; n];
+                // Warmup
+                for _ in 0..3 {
+                    let _ = cuda.matmul_batched_offset_into(&buf, 0, &x, &mut out, 1, n, k);
+                }
+                let iters = 25;
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    let ok = cuda.matmul_batched_offset_into(&buf, 0, &x, &mut out, 1, n, k);
+                    assert!(ok);
+                }
+                let dt_ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+                let gbps = (w.len() as f64 / 1e9) / (dt_ms / 1000.0);
+                println!(
+                    "BENCH GPU 1-tok [{}x{}] {:22}: {:.3} ms ({:.1} MB, effektiv {:.1} GB/s)",
+                    n, k, name, dt_ms, w.len() as f64 / 1e6, gbps
+                );
+            }
+        }
+        // Sjekk også ffn_down-formen [3840 x 15360] Q4_0!
+        {
+            let (dn, dk) = (3840usize, 15360usize);
+            let xd: Vec<f32> = (0..dk).map(|i| ((i % 29) as f32 - 14.0) * 0.05).collect();
+            let rb = (dk / 32) * 18;
+            let wd: Vec<u8> = (0..dn * rb).map(|i| (i.wrapping_mul(37) & 0xFF) as u8).collect();
+            if let Some(buf) = cuda.try_upload_weight(&wd, GgmlDType::Q4_0) {
+                let mut out = vec![0.0f32; dn];
+                for _ in 0..3 { let _ = cuda.matmul_batched_offset_into(&buf, 0, &xd, &mut out, 1, dn, dk); }
+                let t0 = Instant::now();
+                for _ in 0..25 { let _ = cuda.matmul_batched_offset_into(&buf, 0, &xd, &mut out, 1, dn, dk); }
+                let dt_ms = t0.elapsed().as_secs_f64() * 1000.0 / 25.0;
+                println!(
+                    "BENCH GPU 1-tok [{}x{}] Q4_0 (ffn_down)       : {:.3} ms ({:.1} MB, effektiv {:.1} GB/s)",
+                    dn, dk, dt_ms, wd.len() as f64 / 1e6, (wd.len() as f64 / 1e9) / (dt_ms / 1000.0)
+                );
+            }
+        }
+    }
+
+    // 2. Hvis BENCH_GGUF er satt, kjør ekte ende-til-ende dekodings-benchmark på modellen!
+    if let Ok(path_str) = std::env::var("BENCH_GGUF") {
+        let p = std::path::Path::new(&path_str);
+        if p.exists() {
+            let t_load = Instant::now();
+            let mut llm = LocalLlm::load_optional_tokenizer(p, None).expect("load bench gguf");
+            println!(
+                "Lastet {} på {:.2}s | hybrid: {:?} | VRAM tel: {:?} | safe_extra_mb: {:.0}",
+                llm.model_name,
+                t_load.elapsed().as_secs_f64(),
+                llm.get_hybrid_status(),
+                crate::gpu::query_gpu_telemetry(),
+                CudaEngine::global().map(|c| c.safe_allocatable_bytes() as f64 / (1024.0 * 1024.0)).unwrap_or(0.0)
+            );
+            let hist = vec![crate::chat_template::ChatMessage {
+                role: "user".to_string(),
+                content: "Forklar kort hva integrasjon er i matematikk.".to_string(),
+            }];
+            let ans = llm
+                .generate_messages_with_callback_and_status(
+                    "Svar kort på norsk.",
+                    true,
+                    &hist,
+                    64,
+                    0.0,
+                    0.95,
+                    None,
+                    |_| {},
+                    |_| true,
+                )
+                .expect("bench generate");
+            println!(
+                "REAL MODEL BENCH (turn 1): {} | sample output: {:?}",
+                llm.last_stats.format_badge(),
+                &ans[..ans.len().min(120)]
+            );
+            let hist2 = vec![
+                hist[0].clone(),
+                crate::chat_template::ChatMessage {
+                    role: "assistant".to_string(),
+                    content: ans.clone(),
+                },
+                crate::chat_template::ChatMessage {
+                    role: "user".to_string(),
+                    content: "Gi et veldig kort eksempel.".to_string(),
+                },
+            ];
+            let ans2 = llm
+                .generate_messages_with_callback_and_status(
+                    "Svar kort på norsk.",
+                    true,
+                    &hist2,
+                    64,
+                    0.0,
+                    0.95,
+                    None,
+                    |_| {},
+                    |_| true,
+                )
+                .expect("bench generate turn 2");
+            println!(
+                "REAL MODEL BENCH (turn 2, KV reuse): {} | sample output: {:?}",
+                llm.last_stats.format_badge(),
+                &ans2[..ans2.len().min(120)]
+            );
+        }
+    }
 }

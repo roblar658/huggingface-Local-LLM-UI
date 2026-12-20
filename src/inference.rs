@@ -1038,6 +1038,37 @@ impl<'a> PreQuantInput<'a> {
     }
 
     #[inline(always)]
+    fn dot_4rows_1tok(
+        &self,
+        w_bytes: &[u8],
+        dtype: GgmlDType,
+        row_bytes: usize,
+        col: usize,
+        dequant_buf: &mut Vec<f32>,
+    ) -> (f32, f32, f32, f32) {
+        let w0 = &w_bytes[col * row_bytes..(col + 1) * row_bytes];
+        let w1 = &w_bytes[(col + 1) * row_bytes..(col + 2) * row_bytes];
+        let w2 = &w_bytes[(col + 2) * row_bytes..(col + 3) * row_bytes];
+        let w3 = &w_bytes[(col + 3) * row_bytes..(col + 4) * row_bytes];
+        match dtype {
+            GgmlDType::Q4_0 => {
+                if let Some(ref q8_0) = self.x_q8_0 {
+                    return unsafe { vec_dot_q4_0_q8_0_4row_avx2(w0, w1, w2, w3, q8_0) };
+                }
+            }
+            GgmlDType::Q4K => {
+                if let Some(ref q8k) = self.x_q8k {
+                    return unsafe { vec_dot_q4k_q8k_4row_avx2(w0, w1, w2, w3, q8k) };
+                }
+            }
+            _ => {}
+        }
+        let (r0, r1) = self.dot_2rows_1tok(w_bytes, dtype, row_bytes, col, dequant_buf);
+        let (r2, r3) = self.dot_2rows_1tok(w_bytes, dtype, row_bytes, col + 2, dequant_buf);
+        (r0, r1, r2, r3)
+    }
+
+    #[inline(always)]
     fn dot_2rows_1tok(
         &self,
         w_bytes: &[u8],
@@ -1114,6 +1145,7 @@ impl<'a> PreQuantInput<'a> {
 }
 
 /// Kjører CPU AVX2+FMA+F16C matmul på pre-kvantisert 1-token `Q8_K`-vektor direkte inn i `out`.
+/// Bruker 4-raders AVX2-kjerne for `Q4K` (halverer X-lastinger og øker DRAM-strømming), ellers 2-raders!
 fn matmul_cpu_q8k_1tok_into(
     w_bytes: &[u8],
     dtype: GgmlDType,
@@ -1121,12 +1153,33 @@ fn matmul_cpu_q8k_1tok_into(
     row_bytes: usize,
     out: &mut [f32],
 ) {
-    out.par_chunks_mut(64)
+    let chunk_rows = if out.len() >= 1024 { 128 } else { 64 };
+    out.par_chunks_mut(chunk_rows)
         .enumerate()
         .for_each(|(chunk_idx, out_chunk)| {
-            let base_col = chunk_idx * 64;
+            let base_col = chunk_idx * chunk_rows;
             let len = out_chunk.len();
             let mut i = 0;
+            #[cfg(target_arch = "x86_64")]
+            if dtype == GgmlDType::Q4K
+                && std::is_x86_feature_detected!("avx2")
+                && std::is_x86_feature_detected!("fma")
+            {
+                while i + 3 < len {
+                    let col = base_col + i;
+                    let w0 = &w_bytes[col * row_bytes..(col + 1) * row_bytes];
+                    let w1 = &w_bytes[(col + 1) * row_bytes..(col + 2) * row_bytes];
+                    let w2 = &w_bytes[(col + 2) * row_bytes..(col + 3) * row_bytes];
+                    let w3 = &w_bytes[(col + 3) * row_bytes..(col + 4) * row_bytes];
+                    let (r0, r1, r2, r3) =
+                        unsafe { vec_dot_q4k_q8k_4row_avx2(w0, w1, w2, w3, x_q8k) };
+                    out_chunk[i] = r0;
+                    out_chunk[i + 1] = r1;
+                    out_chunk[i + 2] = r2;
+                    out_chunk[i + 3] = r3;
+                    i += 4;
+                }
+            }
             while i + 1 < len {
                 let col = base_col + i;
                 let w0 = &w_bytes[col * row_bytes..(col + 1) * row_bytes];
@@ -1145,6 +1198,7 @@ fn matmul_cpu_q8k_1tok_into(
 }
 
 /// Kjører CPU AVX2+FMA+F16C matmul på pre-kvantisert 1-token `Q8_0`-vektor direkte inn i `out`.
+/// Bruker 4-raders AVX2+F16C-kjerne for `Q4_0` (Gemma 4 QAT) for maksimal DDR5-båndbredde!
 fn matmul_cpu_q8_0_1tok_into(
     w_bytes: &[u8],
     dtype: GgmlDType,
@@ -1152,12 +1206,34 @@ fn matmul_cpu_q8_0_1tok_into(
     row_bytes: usize,
     out: &mut [f32],
 ) {
-    out.par_chunks_mut(64)
+    let chunk_rows = if out.len() >= 1024 { 128 } else { 64 };
+    out.par_chunks_mut(chunk_rows)
         .enumerate()
         .for_each(|(chunk_idx, out_chunk)| {
-            let base_col = chunk_idx * 64;
+            let base_col = chunk_idx * chunk_rows;
             let len = out_chunk.len();
             let mut i = 0;
+            #[cfg(target_arch = "x86_64")]
+            if dtype == GgmlDType::Q4_0
+                && std::is_x86_feature_detected!("avx2")
+                && std::is_x86_feature_detected!("fma")
+                && std::is_x86_feature_detected!("f16c")
+            {
+                while i + 3 < len {
+                    let col = base_col + i;
+                    let w0 = &w_bytes[col * row_bytes..(col + 1) * row_bytes];
+                    let w1 = &w_bytes[(col + 1) * row_bytes..(col + 2) * row_bytes];
+                    let w2 = &w_bytes[(col + 2) * row_bytes..(col + 3) * row_bytes];
+                    let w3 = &w_bytes[(col + 3) * row_bytes..(col + 4) * row_bytes];
+                    let (r0, r1, r2, r3) =
+                        unsafe { vec_dot_q4_0_q8_0_4row_avx2(w0, w1, w2, w3, x_q8_0) };
+                    out_chunk[i] = r0;
+                    out_chunk[i + 1] = r1;
+                    out_chunk[i + 2] = r2;
+                    out_chunk[i + 3] = r3;
+                    i += 4;
+                }
+            }
             while i + 1 < len {
                 let col = base_col + i;
                 let w0 = &w_bytes[col * row_bytes..(col + 1) * row_bytes];
@@ -1407,10 +1483,10 @@ fn matmul_group_cpu_same_input(
             total_rows += n;
         }
         let mut flat = vec![0.0f32; total_rows];
-        flat.par_chunks_mut(64)
+        flat.par_chunks_mut(128)
             .enumerate()
             .for_each(|(chunk_idx, out_chunk)| {
-                let mut global_row = chunk_idx * 64;
+                let mut global_row = chunk_idx * 128;
                 let mut local_i = 0usize;
                 let chunk_len = out_chunk.len();
                 let mut deq_buf = Vec::new();
@@ -1428,6 +1504,15 @@ fn matmul_group_cpu_same_input(
                     let w_row_idx = global_row - start;
                     let avail = (n - w_row_idx).min(chunk_len - local_i);
                     let mut j = 0usize;
+                    while j + 3 < avail {
+                        let (r0, r1, r2, r3) =
+                            pq.dot_4rows_1tok(w_bytes, w.dtype, rb, w_row_idx + j, &mut deq_buf);
+                        out_chunk[local_i + j] = r0;
+                        out_chunk[local_i + j + 1] = r1;
+                        out_chunk[local_i + j + 2] = r2;
+                        out_chunk[local_i + j + 3] = r3;
+                        j += 4;
+                    }
                     while j + 1 < avail {
                         let (r0, r1) =
                             pq.dot_2rows_1tok(w_bytes, w.dtype, rb, w_row_idx + j, &mut deq_buf);
@@ -1641,22 +1726,38 @@ fn ffn_gated_cpu_1tok(
                 .enumerate()
                 .for_each(|(blk_idx, q_blk)| {
                     let base = blk_idx * 256;
-                    let mut act = [0.0f32; 256];
+                    let mut g_buf = [0.0f32; 256];
+                    let mut u_buf = [0.0f32; 256];
                     let mut deq = Vec::new();
                     let mut r = 0;
                     while r < 256 {
-                        let (g0, g1) =
-                            pq.dot_2rows_1tok(g_bytes, w_gate.dtype, g_rb, base + r, &mut deq);
-                        let (u0, u1) =
-                            pq.dot_2rows_1tok(u_bytes, w_up.dtype, u_rb, base + r, &mut deq);
-                        if use_gelu {
-                            act[r] = gelu_tanh(g0) * u0;
-                            act[r + 1] = gelu_tanh(g1) * u1;
-                        } else {
-                            act[r] = silu(g0) * u0;
-                            act[r + 1] = silu(g1) * u1;
+                        let (g0, g1, g2, g3) =
+                            pq.dot_4rows_1tok(g_bytes, w_gate.dtype, g_rb, base + r, &mut deq);
+                        g_buf[r] = g0;
+                        g_buf[r + 1] = g1;
+                        g_buf[r + 2] = g2;
+                        g_buf[r + 3] = g3;
+                        r += 4;
+                    }
+                    let mut r = 0;
+                    while r < 256 {
+                        let (u0, u1, u2, u3) =
+                            pq.dot_4rows_1tok(u_bytes, w_up.dtype, u_rb, base + r, &mut deq);
+                        u_buf[r] = u0;
+                        u_buf[r + 1] = u1;
+                        u_buf[r + 2] = u2;
+                        u_buf[r + 3] = u3;
+                        r += 4;
+                    }
+                    let mut act = [0.0f32; 256];
+                    if use_gelu {
+                        for i in 0..256 {
+                            act[i] = gelu_tanh(g_buf[i]) * u_buf[i];
                         }
-                        r += 2;
+                    } else {
+                        for i in 0..256 {
+                            act[i] = silu(g_buf[i]) * u_buf[i];
+                        }
                     }
                     quantize_row_q8_k(&act, std::slice::from_mut(q_blk));
                 });
@@ -1666,28 +1767,45 @@ fn ffn_gated_cpu_1tok(
             let nb_down = ffn_inter / 32;
             let mut inter_q8_0 = vec![BlockQ8_0::zeroed(); nb_down];
             inter_q8_0
-                .par_chunks_mut(8)
+                .par_chunks_mut(16)
                 .enumerate()
                 .for_each(|(chunk_idx, q_chunk)| {
-                    let chunk_base = chunk_idx * 256;
+                    let chunk_base = chunk_idx * 512;
                     let mut deq = Vec::new();
+                    let mut g_buf = [0.0f32; 32];
+                    let mut u_buf = [0.0f32; 32];
+                    let mut act = [0.0f32; 32];
                     for (sub, q_blk) in q_chunk.iter_mut().enumerate() {
                         let base = chunk_base + sub * 32;
-                        let mut act = [0.0f32; 32];
+                        // Sekvensiell 4-raders skann av gate og deretter up gir ren hardware-prefetching!
                         let mut r = 0;
                         while r < 32 {
-                            let (g0, g1) =
-                                pq.dot_2rows_1tok(g_bytes, w_gate.dtype, g_rb, base + r, &mut deq);
-                            let (u0, u1) =
-                                pq.dot_2rows_1tok(u_bytes, w_up.dtype, u_rb, base + r, &mut deq);
-                            if use_gelu {
-                                act[r] = gelu_tanh(g0) * u0;
-                                act[r + 1] = gelu_tanh(g1) * u1;
-                            } else {
-                                act[r] = silu(g0) * u0;
-                                act[r + 1] = silu(g1) * u1;
+                            let (g0, g1, g2, g3) =
+                                pq.dot_4rows_1tok(g_bytes, w_gate.dtype, g_rb, base + r, &mut deq);
+                            g_buf[r] = g0;
+                            g_buf[r + 1] = g1;
+                            g_buf[r + 2] = g2;
+                            g_buf[r + 3] = g3;
+                            r += 4;
+                        }
+                        let mut r = 0;
+                        while r < 32 {
+                            let (u0, u1, u2, u3) =
+                                pq.dot_4rows_1tok(u_bytes, w_up.dtype, u_rb, base + r, &mut deq);
+                            u_buf[r] = u0;
+                            u_buf[r + 1] = u1;
+                            u_buf[r + 2] = u2;
+                            u_buf[r + 3] = u3;
+                            r += 4;
+                        }
+                        if use_gelu {
+                            for i in 0..32 {
+                                act[i] = gelu_tanh(g_buf[i]) * u_buf[i];
                             }
-                            r += 2;
+                        } else {
+                            for i in 0..32 {
+                                act[i] = silu(g_buf[i]) * u_buf[i];
+                            }
                         }
                         quantize_row_q8_0(&act, std::slice::from_mut(q_blk));
                     }
@@ -3676,6 +3794,94 @@ unsafe fn vec_dot_q4_0_q8_0_2row_avx2(
     )
 }
 
+/// 4-raders AVX2 + FMA + F16C `Q4_0`-kjerne: laster `x_vec` ÉN gang for 4 rader samtidig
+/// (halverer X-registerpress og mater 4 uavhengige DRAM-strømmer på Intel P-cores).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn vec_dot_q4_0_q8_0_4row_avx2(
+    w0_bytes: &[u8],
+    w1_bytes: &[u8],
+    w2_bytes: &[u8],
+    w3_bytes: &[u8],
+    x_blocks: &[BlockQ8_0],
+) -> (f32, f32, f32, f32) {
+    use std::arch::x86_64::*;
+    let mask_0f = _mm_set1_epi8(0x0F);
+    let ones_16 = _mm256_set1_epi16(1);
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut acc2 = _mm256_setzero_ps();
+    let mut acc3 = _mm256_setzero_ps();
+    let mut off0 = 0.0f32;
+    let mut off1 = 0.0f32;
+    let mut off2 = 0.0f32;
+    let mut off3 = 0.0f32;
+    let p0_base = w0_bytes.as_ptr();
+    let p1_base = w1_bytes.as_ptr();
+    let p2_base = w2_bytes.as_ptr();
+    let p3_base = w3_bytes.as_ptr();
+    let nb = x_blocks.len();
+
+    for blk_idx in 0..nb {
+        let x_blk = x_blocks.get_unchecked(blk_idx);
+        if x_blk.d == 0.0 {
+            continue;
+        }
+        let off_b = blk_idx * 18;
+        let b0 = p0_base.add(off_b);
+        let b1 = p1_base.add(off_b);
+        let b2 = p2_base.add(off_b);
+        let b3 = p3_base.add(off_b);
+        if blk_idx + 4 < nb {
+            _mm_prefetch(b0.add(72) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b1.add(72) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b2.add(72) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b3.add(72) as *const i8, _MM_HINT_T0);
+        }
+        let x_vec = _mm256_loadu_si256(x_blk.qs.as_ptr() as *const __m256i);
+        let xd = x_blk.d;
+        let bs = x_blk.bsum as f32;
+
+        macro_rules! step_q40 {
+            ($b:expr, $acc:expr, $off:expr) => {{
+                let d = f16_to_f32_hw(u16::from_le_bytes([*$b, *$b.add(1)])) * xd;
+                let q = _mm_loadu_si128($b.add(2) as *const __m128i);
+                let w = _mm256_set_m128i(
+                    _mm_and_si128(_mm_srli_epi16(q, 4), mask_0f),
+                    _mm_and_si128(q, mask_0f),
+                );
+                let p = _mm256_madd_epi16(_mm256_maddubs_epi16(w, x_vec), ones_16);
+                $acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(p), $acc);
+                $off += d * bs;
+            }};
+        }
+        step_q40!(b0, acc0, off0);
+        step_q40!(b1, acc1, off1);
+        step_q40!(b2, acc2, off2);
+        step_q40!(b3, acc3, off3);
+    }
+    (
+        hsum_ps_avx2(acc0) - 8.0f32 * off0,
+        hsum_ps_avx2(acc1) - 8.0f32 * off1,
+        hsum_ps_avx2(acc2) - 8.0f32 * off2,
+        hsum_ps_avx2(acc3) - 8.0f32 * off3,
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn vec_dot_q4k_q8k_4row_avx2(
+    w0_bytes: &[u8],
+    w1_bytes: &[u8],
+    w2_bytes: &[u8],
+    w3_bytes: &[u8],
+    x_blocks: &[BlockQ8K],
+) -> (f32, f32, f32, f32) {
+    let (r0, r1) = vec_dot_q4k_q8k_2row_avx2(w0_bytes, w1_bytes, x_blocks);
+    let (r2, r3) = vec_dot_q4k_q8k_2row_avx2(w2_bytes, w3_bytes, x_blocks);
+    (r0, r1, r2, r3)
+}
+
 /// AVX2 + FMA + F16C prikkprodukt for `Q4_1` (20 bytes per 32 vekter, 0 indre `hsum`).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
@@ -4914,49 +5120,67 @@ impl SelfMadeSampler {
         ((x >> 40) as u32 as f32) / ((1u32 << 24) as f32)
     }
 
-    pub fn sample_with_history(&mut self, logits: &[f32], recent_tokens: &[u32]) -> u32 {
+    /// Null-kopi hurtigsampling direkte på `mut logits` (unngår 1.05 MB `logits.to_vec()`-kloning
+    /// hvert eneste token på Gemma 4 sin 262k ordliste + 8-breddes unrolled maks-skann!).
+    pub fn sample_with_history_mut(&mut self, logits: &mut [f32], recent_tokens: &[u32]) -> u32 {
         if logits.is_empty() {
             return 0;
         }
 
-        // Påfør repetisjonsstraff KUN på unike nylige tokens (siste 64) for O(64) overhead!
-        let apply_rep = self.repeat_penalty > 1.001 && !recent_tokens.is_empty();
-        let window_start = recent_tokens.len().saturating_sub(64);
-        let window = &recent_tokens[window_start..];
-
-        let adjusted: Option<Vec<f32>> = if apply_rep {
-            let mut buf = logits.to_vec();
+        // Påfør repetisjonsstraff IN-PLACE på maks 64 unike nylige tokens (0 bytes kopiert!)
+        if self.repeat_penalty > 1.001 && !recent_tokens.is_empty() {
+            let window_start = recent_tokens.len().saturating_sub(64);
+            let window = &recent_tokens[window_start..];
             let pen = self.repeat_penalty;
-            // Bruk liten dedup-liste for de siste 64 tokens
             let mut seen = [u32::MAX; 64];
             let mut seen_len = 0usize;
             for &tok in window {
                 let idx = tok as usize;
-                if idx < buf.len() && !seen[..seen_len].contains(&tok) {
+                if idx < logits.len() && !seen[..seen_len].contains(&tok) {
                     if seen_len < 64 {
                         seen[seen_len] = tok;
                         seen_len += 1;
                     }
-                    if buf[idx] > 0.0 {
-                        buf[idx] /= pen;
+                    if logits[idx] > 0.0 {
+                        logits[idx] /= pen;
                     } else {
-                        buf[idx] *= pen;
+                        logits[idx] *= pen;
                     }
                 }
             }
-            Some(buf)
-        } else {
-            None
-        };
-        let effective_logits: &[f32] = adjusted.as_deref().unwrap_or(logits);
+        }
+
+        let effective_logits: &[f32] = logits;
 
         if self.temperature <= 1e-5 {
             let mut best_id = 0usize;
             let mut best_val = f32::NEG_INFINITY;
-            for (i, &v) in effective_logits.iter().enumerate() {
+            let chunks = effective_logits.chunks_exact(8);
+            let rem_start = chunks.len() * 8;
+            for (ci, ch) in chunks.enumerate() {
+                let mut m = ch[0];
+                if ch[1] > m { m = ch[1]; }
+                if ch[2] > m { m = ch[2]; }
+                if ch[3] > m { m = ch[3]; }
+                if ch[4] > m { m = ch[4]; }
+                if ch[5] > m { m = ch[5]; }
+                if ch[6] > m { m = ch[6]; }
+                if ch[7] > m { m = ch[7]; }
+                if m > best_val && m.is_finite() {
+                    let base = ci * 8;
+                    for j in 0..8 {
+                        let v = ch[j];
+                        if v.is_finite() && v > best_val {
+                            best_val = v;
+                            best_id = base + j;
+                        }
+                    }
+                }
+            }
+            for (j, &v) in effective_logits[rem_start..].iter().enumerate() {
                 if v.is_finite() && v > best_val {
                     best_val = v;
-                    best_id = i;
+                    best_id = rem_start + j;
                 }
             }
             return best_id as u32;
@@ -4964,7 +5188,20 @@ impl SelfMadeSampler {
 
         let inv_temp = 1.0f32 / self.temperature;
         let mut max_logit = f32::NEG_INFINITY;
-        for &v in effective_logits {
+        for ch in effective_logits.chunks_exact(8) {
+            let mut m = ch[0];
+            if ch[1] > m { m = ch[1]; }
+            if ch[2] > m { m = ch[2]; }
+            if ch[3] > m { m = ch[3]; }
+            if ch[4] > m { m = ch[4]; }
+            if ch[5] > m { m = ch[5]; }
+            if ch[6] > m { m = ch[6]; }
+            if ch[7] > m { m = ch[7]; }
+            if m > max_logit && m.is_finite() {
+                max_logit = m;
+            }
+        }
+        for &v in &effective_logits[(effective_logits.len() / 8) * 8..] {
             if v.is_finite() && v > max_logit {
                 max_logit = v;
             }
@@ -4977,7 +5214,7 @@ impl SelfMadeSampler {
         let cutoff = max_logit - (14.0f32 * self.temperature);
         let mut candidates: Vec<(u32, f32)> = Vec::with_capacity(256);
         for (i, &v) in effective_logits.iter().enumerate() {
-            if v.is_finite() && v >= cutoff {
+            if v >= cutoff && v.is_finite() {
                 candidates.push((i as u32, v));
             }
         }
@@ -5819,6 +6056,15 @@ impl Qwen35NativeEngine {
 //    (Gemma 2 / Gemma 3 / Qwen 3 / Qwen 2.5 / Llama 3 / Mistral / Phi-3/4 / DeepSeek)
 // ============================================================================
 
+struct StandardGpuNorms {
+    attn_norm: Arc<crate::gpu::CudaF32Buffer>,
+    attn_q_norm: Option<Arc<crate::gpu::CudaF32Buffer>>,
+    attn_k_norm: Option<Arc<crate::gpu::CudaF32Buffer>>,
+    attn_post_norm: Option<Arc<crate::gpu::CudaF32Buffer>>,
+    ffn_norm: Arc<crate::gpu::CudaF32Buffer>,
+    ffn_post_norm: Option<Arc<crate::gpu::CudaF32Buffer>>,
+}
+
 struct StandardBlock {
     is_swa: bool,
     attn_norm: Vec<f32>,
@@ -5840,6 +6086,8 @@ struct StandardBlock {
     ffn_post_norm: Option<Vec<f32>>,
     k_cache: Vec<f32>,
     v_cache: Vec<f32>,
+    gpu_norms: Option<StandardGpuNorms>,
+    gpu_kv: Option<crate::gpu::CudaKvCacheF16>,
 }
 
 impl StandardBlock {
@@ -5923,10 +6171,60 @@ impl StandardBlock {
             self.evict_from_gpu();
             return false;
         }
+        self.try_upload_gpu_norms(&cuda);
         true
     }
 
+    fn try_upload_gpu_norms(&mut self, cuda: &Arc<crate::gpu::CudaEngine>) {
+        if self.gpu_norms.is_some() {
+            return;
+        }
+        let Some(attn_norm) = cuda.try_upload_f32(&self.attn_norm) else { return };
+        let Some(ffn_norm) = cuda.try_upload_f32(&self.ffn_norm) else { return };
+        let attn_q_norm = self.attn_q_norm.as_deref().and_then(|v| cuda.try_upload_f32(v));
+        let attn_k_norm = self.attn_k_norm.as_deref().and_then(|v| cuda.try_upload_f32(v));
+        let attn_post_norm = self.attn_post_norm.as_deref().and_then(|v| cuda.try_upload_f32(v));
+        let ffn_post_norm = self.ffn_post_norm.as_deref().and_then(|v| cuda.try_upload_f32(v));
+        if (self.attn_q_norm.is_some() && attn_q_norm.is_none())
+            || (self.attn_k_norm.is_some() && attn_k_norm.is_none())
+            || (self.attn_post_norm.is_some() && attn_post_norm.is_none())
+            || (self.ffn_post_norm.is_some() && ffn_post_norm.is_none())
+        {
+            return;
+        }
+        self.gpu_norms = Some(StandardGpuNorms {
+            attn_norm,
+            attn_q_norm,
+            attn_k_norm,
+            attn_post_norm,
+            ffn_norm,
+            ffn_post_norm,
+        });
+    }
+
+    fn is_gpu_resident_ready(&self) -> bool {
+        self.is_on_gpu()
+            && self.gpu_norms.is_some()
+            && self.gpu_kv.is_some()
+            && self.attn_qkv.is_none()
+            && self.attn_q_bias.is_none()
+            && self.attn_k_bias.is_none()
+            && self.attn_v_bias.is_none()
+            && self.attn_q.as_ref().map(|w| w.gpu_buf.is_some()).unwrap_or(false)
+            && self.attn_k.as_ref().map(|w| w.gpu_buf.is_some()).unwrap_or(false)
+            && self.attn_v.as_ref().map(|w| w.gpu_buf.is_some()).unwrap_or(false)
+            && self.attn_output.gpu_buf.is_some()
+            && self.ffn_gate.gpu_buf.is_some()
+            && self.ffn_up.gpu_buf.is_some()
+            && self.ffn_down.gpu_buf.is_some()
+    }
+
     pub fn evict_from_gpu(&mut self) {
+        if let Some(ref gkv) = self.gpu_kv {
+            let _ = gkv.download_tail_to_cpu_f32(&mut self.k_cache, &mut self.v_cache);
+        }
+        self.gpu_kv = None;
+        self.gpu_norms = None;
         if let Some(ref mut w) = self.attn_qkv {
             w.evict_from_gpu();
         }
@@ -5949,6 +6247,7 @@ impl StandardBlock {
 pub struct StandardNativeEngine {
     tok_embeddings: MmapWeight,
     output_norm: Vec<f32>,
+    output_norm_gpu: Option<Arc<crate::gpu::CudaF32Buffer>>,
     output: MmapWeight,
     blocks: Vec<StandardBlock>,
     n_embd: usize,
@@ -6117,12 +6416,15 @@ impl StandardNativeEngine {
                 ffn_post_norm,
                 k_cache: Vec::new(),
                 v_cache: Vec::new(),
+                gpu_norms: None,
+                gpu_kv: None,
             });
         }
 
         let mut engine = Self {
             tok_embeddings,
             output_norm,
+            output_norm_gpu: None,
             output,
             blocks,
             n_embd,
@@ -6144,6 +6446,8 @@ impl StandardNativeEngine {
 
         if let Some(cuda) = crate::gpu::CudaEngine::global() {
             println!("Starter dynamisk lag-allokering på GPU ({}) ...", cuda.device_name);
+            engine.output_norm_gpu = cuda.try_upload_f32(&engine.output_norm);
+            let kv_dim = engine.n_kv_heads * engine.head_dim;
             let safe_vram = cuda.safe_allocatable_bytes();
             if engine.output.byte_len <= safe_vram / 2 {
                 let _ = engine.output.try_promote_to_gpu();
@@ -6169,9 +6473,24 @@ impl StandardNativeEngine {
                     );
                     break;
                 }
+                if blk.gpu_kv.is_none() {
+                    blk.gpu_kv = cuda.try_alloc_kv_cache_f16(kv_dim, 256);
+                }
             }
             if engine.output.gpu_buf.is_none() {
                 let _ = engine.output.try_promote_to_gpu();
+            }
+            let zero_sync_layers = engine
+                .blocks
+                .iter()
+                .take_while(|b| b.is_gpu_resident_ready())
+                .count();
+            if zero_sync_layers > 0 {
+                println!(
+                    "GPU-resident null-sync dekoding aktivert for {} / {} lag (FP16 GPU KV-cache + DP4A Q8_1)!",
+                    zero_sync_layers,
+                    engine.blocks.len()
+                );
             }
             if let Some(start_cpu) = split_idx {
                 crate::hardware::trim_process_working_set();
@@ -6265,6 +6584,9 @@ impl StandardNativeEngine {
         for blk in &mut self.blocks {
             blk.k_cache.clear();
             blk.v_cache.clear();
+            if let Some(ref mut gkv) = blk.gpu_kv {
+                gkv.clear();
+            }
         }
     }
 
@@ -6275,6 +6597,9 @@ impl StandardNativeEngine {
             if blk.k_cache.len() > target_len {
                 blk.k_cache.truncate(target_len);
                 blk.v_cache.truncate(target_len);
+            }
+            if let Some(ref mut gkv) = blk.gpu_kv {
+                gkv.truncate(keep_tokens);
             }
         }
     }
@@ -6313,7 +6638,151 @@ impl StandardNativeEngine {
             }
         }
 
-        for blk in &mut self.blocks {
+        // Ved flertoken-prefill: synk evt. GPU-dekodede KV-tokens tilbake til CPU-cache én gang
+        if seq_len > 1 {
+            for blk in &mut self.blocks {
+                if let Some(ref gkv) = blk.gpu_kv {
+                    let _ = gkv.download_tail_to_cpu_f32(&mut blk.k_cache, &mut blk.v_cache);
+                }
+            }
+        }
+
+        // === GPU-RESIDENT ZERO-SYNC DEKODING FOR STANDARD-ARKITEKTURER (Llama 3 / Qwen 3 / Gemma 2/3 / Mistral / Phi-4) ===
+        let mut start_layer = 0usize;
+        let n_layers = self.blocks.len();
+        if seq_len == 1 {
+            let mut gpu_prefix = 0usize;
+            while gpu_prefix < n_layers && self.blocks[gpu_prefix].is_gpu_resident_ready() {
+                gpu_prefix += 1;
+            }
+            if gpu_prefix > 0 {
+                let kv_stride = n_kv_heads * head_dim;
+                let mut kv_sync_ok = true;
+                for blk in &mut self.blocks[..gpu_prefix] {
+                    if let Some(ref mut gkv) = blk.gpu_kv {
+                        if gkv.len_tokens != start_pos {
+                            let cpu_toks = blk.k_cache.len() / kv_stride;
+                            if cpu_toks == start_pos {
+                                if !gkv.sync_from_cpu_f32(&blk.k_cache, &blk.v_cache) {
+                                    kv_sync_ok = false;
+                                    break;
+                                }
+                            } else {
+                                kv_sync_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if kv_sync_ok {
+                    if let Some(cuda) = crate::gpu::CudaEngine::global() {
+                        if let Some(mut session) = cuda.begin_decode_session(&x) {
+                            let mut all_ok = true;
+                            for il in 0..gpu_prefix {
+                                if let Some(flag) = cancel_flag {
+                                    if flag.load(Ordering::Relaxed) {
+                                        bail!("Avbrutt av bruker");
+                                    }
+                                }
+                                let next_an_arc = if il + 1 < gpu_prefix {
+                                    self.blocks[il + 1]
+                                        .gpu_norms
+                                        .as_ref()
+                                        .map(|n| n.attn_norm.clone())
+                                } else {
+                                    None
+                                };
+                                let blk = &mut self.blocks[il];
+                                let norms = blk.gpu_norms.as_ref().unwrap();
+                                let end_t = start_pos + 1;
+                                let start_t = if blk.is_swa && self.sliding_window > 0 {
+                                    end_t.saturating_sub(self.sliding_window)
+                                } else {
+                                    0
+                                };
+                                let rope_base = if blk.is_swa {
+                                    self.rope_theta_swa
+                                } else {
+                                    self.rope_theta
+                                };
+                                let args = crate::gpu::StandardGpuLayerArgs {
+                                    n_embd,
+                                    n_heads,
+                                    n_kv_heads,
+                                    head_dim,
+                                    rope_dim,
+                                    rope_base,
+                                    use_neox_rope: self.use_neox_rope,
+                                    use_geglu: self.use_geglu,
+                                    rms_eps,
+                                    pos: start_pos,
+                                    start_t,
+                                    end_t,
+                                    attn_scale: self.attn_scale,
+                                    attn_softcap: self.attn_logit_softcapping,
+                                    attn_norm: &norms.attn_norm,
+                                    attn_q: blk.attn_q.as_ref().unwrap().gpu_buf.as_deref().unwrap(),
+                                    attn_k: blk.attn_k.as_ref().unwrap().gpu_buf.as_deref().unwrap(),
+                                    attn_v: blk.attn_v.as_ref().unwrap().gpu_buf.as_deref().unwrap(),
+                                    attn_q_norm: norms.attn_q_norm.as_deref(),
+                                    attn_k_norm: norms.attn_k_norm.as_deref(),
+                                    attn_output: blk.attn_output.gpu_buf.as_deref().unwrap(),
+                                    attn_post_norm: norms.attn_post_norm.as_deref(),
+                                    ffn_norm: &norms.ffn_norm,
+                                    ffn_gate: blk.ffn_gate.gpu_buf.as_deref().unwrap(),
+                                    ffn_up: blk.ffn_up.gpu_buf.as_deref().unwrap(),
+                                    ffn_down: blk.ffn_down.gpu_buf.as_deref().unwrap(),
+                                    ffn_inter: blk.ffn_gate.dims[0],
+                                    ffn_post_norm: norms.ffn_post_norm.as_deref(),
+                                    next_attn_norm: next_an_arc.as_deref(),
+                                };
+                                if !session.run_standard_layer(&args, blk.gpu_kv.as_mut().unwrap()) {
+                                    all_ok = false;
+                                    break;
+                                }
+                                start_layer = il + 1;
+                            }
+                            if all_ok && start_layer == n_layers {
+                                if !compute_logits {
+                                    return Ok(Vec::new());
+                                }
+                                if let (Some(ref on_gpu), Some(ref out_gpu)) =
+                                    (&self.output_norm_gpu, &self.output.gpu_buf)
+                                {
+                                    let vocab_size = self.output.dims[0];
+                                    if let Some(logits) = session.finish_logits(
+                                        on_gpu,
+                                        out_gpu,
+                                        n_embd,
+                                        vocab_size,
+                                        rms_eps,
+                                        self.final_logit_softcapping,
+                                    ) {
+                                        return Ok(logits);
+                                    }
+                                }
+                                let _ = session.download_state_x(&mut x);
+                                drop(session);
+                                let normed_last = rms_norm_rows(&x, &self.output_norm, rms_eps);
+                                let mut logits = self.output.matmul_batched(&normed_last, 1, n_embd)?;
+                                if self.final_logit_softcapping > 0.0 {
+                                    let cap = self.final_logit_softcapping;
+                                    let inv_cap = 1.0f32 / cap;
+                                    for v in logits.iter_mut() {
+                                        *v = cap * (*v * inv_cap).tanh();
+                                    }
+                                }
+                                return Ok(logits);
+                            } else if start_layer > 0 && !session.download_state_x(&mut x) {
+                                start_layer = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for blk in &mut self.blocks[start_layer..] {
             if let Some(flag) = cancel_flag {
                 if flag.load(Ordering::Relaxed) {
                     bail!("Avbrutt av bruker");
@@ -6540,6 +7009,23 @@ impl StandardNativeEngine {
         }
 
         let last_hidden = &x[(seq_len - 1) * n_embd..seq_len * n_embd];
+        if let (Some(ref on_gpu), Some(ref out_gpu)) = (&self.output_norm_gpu, &self.output.gpu_buf) {
+            if let Some(cuda) = crate::gpu::CudaEngine::global() {
+                if let Some(mut session) = cuda.begin_decode_session(last_hidden) {
+                    let vocab_size = self.output.dims[0];
+                    if let Some(logits) = session.finish_logits(
+                        on_gpu,
+                        out_gpu,
+                        n_embd,
+                        vocab_size,
+                        rms_eps,
+                        self.final_logit_softcapping,
+                    ) {
+                        return Ok(logits);
+                    }
+                }
+            }
+        }
         let normed_last = rms_norm_rows(last_hidden, &self.output_norm, rms_eps);
         let mut logits = self.output.matmul_batched(&normed_last, 1, n_embd)?;
         if self.final_logit_softcapping > 0.0 {
@@ -6984,11 +7470,8 @@ impl LocalLlm {
         snap: &crate::hardware::ResourceSnapshot,
     ) -> Option<String> {
         if self.last_dynamic_adjust.elapsed() >= std::time::Duration::from_secs(4) {
-            let res = self.engine.dynamically_adjust_placement(snap);
-            if res.is_some() {
-                self.last_dynamic_adjust = std::time::Instant::now();
-            }
-            res
+            self.last_dynamic_adjust = std::time::Instant::now();
+            self.engine.dynamically_adjust_placement(snap)
         } else {
             None
         }
@@ -7190,7 +7673,7 @@ impl LocalLlm {
         let mut decoder = FastIncrementalDecoder::new();
 
         // Dynamisk chunked prefill av nye prompt-tokens
-        let logits = self.prefill_tokens_chunked(delta_prompt, cancel_flag, &mut on_status)?;
+        let mut logits = self.prefill_tokens_chunked(delta_prompt, cancel_flag, &mut on_status)?;
         let ttft_dur = t_start.elapsed();
         let ttft_ms = ttft_dur.as_secs_f64() * 1000.0;
         let prefill_tok_s = if ttft_dur.as_secs_f64() > 1e-6 {
@@ -7208,7 +7691,9 @@ impl LocalLlm {
             decode_tok_s: 0.0,
         };
 
-        let mut next_token = self.sampler.sample_with_history(&logits, &generated_tokens);
+        let mut next_token = self
+            .sampler
+            .sample_with_history_mut(&mut logits, &generated_tokens);
         if eos_ids.contains(&next_token) {
             return Ok(String::new());
         }
@@ -7283,13 +7768,15 @@ impl LocalLlm {
             let tok_to_feed = self.pending_token.take().unwrap_or(next_token);
             let pos = self.current_pos;
             let engine_ref = &mut self.engine;
-            let logits = self.governor.run_in_optimal_pool(snap.level, || {
+            let mut logits = self.governor.run_in_optimal_pool(snap.level, || {
                 engine_ref.forward(&[tok_to_feed], pos, true, cancel_flag)
             })?;
             self.current_pos += 1;
             self.cached_tokens.push(tok_to_feed);
 
-            next_token = self.sampler.sample_with_history(&logits, &generated_tokens);
+            next_token = self
+                .sampler
+                .sample_with_history_mut(&mut logits, &generated_tokens);
             if eos_ids.contains(&next_token) {
                 self.pending_token = None;
                 break;
@@ -7390,13 +7877,15 @@ impl LocalLlm {
                 };
                 let pos = self.current_pos;
                 let engine_ref = &mut self.engine;
-                let logits = self.governor.run_in_optimal_pool(snap.level, || {
+                let mut logits = self.governor.run_in_optimal_pool(snap.level, || {
                     engine_ref.forward(&[tok_to_feed], pos, true, cancel_flag)
                 })?;
                 self.current_pos += 1;
                 self.cached_tokens.push(tok_to_feed);
 
-                let next_token = self.sampler.sample_with_history(&logits, &tail_tokens);
+                let next_token = self
+                    .sampler
+                    .sample_with_history_mut(&mut logits, &tail_tokens);
                 if eos_ids.contains(&next_token) {
                     self.pending_token = None;
                     break;
@@ -7449,8 +7938,8 @@ impl LocalLlm {
             }
             delta_tokens.extend_from_slice(&turn_ids);
 
-            let logits = self.prefill_tokens_chunked(&delta_tokens, cancel_flag, &mut on_status)?;
-            let mut next_token = self.sampler.sample_with_history(&logits, &[]);
+            let mut logits = self.prefill_tokens_chunked(&delta_tokens, cancel_flag, &mut on_status)?;
+            let mut next_token = self.sampler.sample_with_history_mut(&mut logits, &[]);
             if !eos_ids.contains(&next_token) {
                 let mut round_tokens: Vec<u32> = vec![next_token];
                 self.pending_token = Some(next_token);
@@ -7497,13 +7986,15 @@ impl LocalLlm {
                     let tok_to_feed = self.pending_token.take().unwrap_or(next_token);
                     let pos = self.current_pos;
                     let engine_ref = &mut self.engine;
-                    let logits = self.governor.run_in_optimal_pool(snap.level, || {
+                    let mut logits = self.governor.run_in_optimal_pool(snap.level, || {
                         engine_ref.forward(&[tok_to_feed], pos, true, cancel_flag)
                     })?;
                     self.current_pos += 1;
                     self.cached_tokens.push(tok_to_feed);
 
-                    next_token = self.sampler.sample_with_history(&logits, &round_tokens);
+                    next_token = self
+                        .sampler
+                        .sample_with_history_mut(&mut logits, &round_tokens);
                     if eos_ids.contains(&next_token) {
                         self.pending_token = None;
                         break;

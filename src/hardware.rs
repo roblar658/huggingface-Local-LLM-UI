@@ -190,7 +190,8 @@ impl ResourceGovernor {
         // Derfor kjører OptimalSubMax med NORMAL prioritet (0) slik at P-cores mettes maksimalt,
         // mens Balanced/LowResources bruker lavere prioritet for å holde systemet responsivt.
         let pool_submax = build_pool(submax_threads, 0);
-        let pool_balanced = build_pool(balanced_threads, -1);
+        // Behold NORMAL prioritet også for Balanced (hindrer at Intel Thread Director parkerer hybrid-CPU på trege E-cores!)
+        let pool_balanced = build_pool(balanced_threads, 0);
         let pool_low = build_pool(low_threads, -1);
         let pool_minimal = build_pool(1, -2);
 
@@ -268,8 +269,8 @@ impl ResourceGovernor {
                 let sleep_ms = if gpu_hot_low || !app_focused { 3 } else { 0 };
                 (ResourceLevel::LowResources, self.low_threads, 32, sleep_ms)
             } else if !app_focused
-                || (avail_phys_mb < 1000 && memory_load_pct >= 93)
-                || avail_page_file_mb < 1100
+                || (avail_phys_mb < 650 && memory_load_pct >= 96)
+                || avail_page_file_mb < 900
                 || gpu_hot_bal
                 || vram_tight
             {
@@ -282,10 +283,10 @@ impl ResourceGovernor {
         // Oppdater dynamisk CUDA thread-block tak slik at GPU utnyttes maksimalt under aktiv kjøring
         if let Some(cuda) = crate::gpu::CudaEngine::global() {
             let grid_cap = match level {
-                ResourceLevel::OptimalSubMax => 1024,
-                ResourceLevel::Balanced => if !app_focused { 256 } else { 512 },
-                ResourceLevel::LowResources => 128,
-                ResourceLevel::CriticalPause => 32,
+                ResourceLevel::OptimalSubMax => 65535,
+                ResourceLevel::Balanced => if !app_focused { 512 } else { 4096 },
+                ResourceLevel::LowResources => 256,
+                ResourceLevel::CriticalPause => 64,
             };
             cuda.max_grid_x.store(grid_cap, Ordering::Relaxed);
         }
@@ -339,7 +340,7 @@ impl ResourceGovernor {
             }
         }
 
-        let mut snap = self.sample_cached(std::time::Duration::from_millis(150));
+        let mut snap = self.sample_cached(std::time::Duration::from_millis(750));
 
         match snap.level {
             ResourceLevel::CriticalPause => {
