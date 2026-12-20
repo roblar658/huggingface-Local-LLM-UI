@@ -1,7 +1,9 @@
 # Hugging Face Local Assistant
 
 En Windows-applikasjon i Rust for utforsking, nedlasting og lokal kjøring av moderne GGUF-språkmodeller — inkludert **Google Gemma 4** (E2B, E4B, 12B, 26B-A4B MoE og 31B), **Gemma 3**, **Qwen 3 / 3.5**, **DeepSeek-R1**, **Llama 3.2/3.1** og **Phi-4** — med en egenutviklet hybrid GPU- og CPU-inferensmotor (19 CUDA Driver API PTX-kjerner med pinned async DMA og AVX2/FMA SIMD), minnekartlegging, Prefix KV-Cache gjenbruk og dynamisk ressursstyring.
-<img width="959" height="551" alt="image" src="https://github.com/user-attachments/assets/39d3dac3-126b-4266-9b98-2ce5a7ddaac4" />
+
+<img width="959" height="529" alt="image" src="https://github.com/user-attachments/assets/d907e8bb-7c03-4dd9-b748-a4a78e272cdd" />
+
 
 
 
