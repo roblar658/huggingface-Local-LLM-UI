@@ -133,6 +133,9 @@ pub struct HfAssistantApp {
 impl HfAssistantApp {
     pub fn new(cc: &eframe::CreationContext<'_>, tokio_handle: tokio::runtime::Handle) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        cc.egui_ctx.style_mut(|style| {
+            style.interaction.selectable_labels = true;
+        });
         crate::math_render::install_math_fonts(&cc.egui_ctx);
 
         let (event_tx, event_rx) = channel();
@@ -1914,66 +1917,204 @@ impl HfAssistantApp {
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 let total = self.chat_history.len();
+                let chat_outer_w = ui.available_width().max(260.0);
                 for (idx, (sender, msg)) in self.chat_history.iter().enumerate() {
                     let is_last = idx == total.saturating_sub(1);
-                    ui.group(|ui| {
-                        ui.horizontal(|ui| {
-                            if sender == "Du" {
+                    let finished_non_empty = !msg.is_empty() && !(is_last && self.is_generating);
+                    let card_fill = if sender == "Du" {
+                        egui::Color32::from_rgb(28, 33, 42)
+                    } else if sender == "System" {
+                        egui::Color32::from_rgb(33, 31, 26)
+                    } else {
+                        egui::Color32::from_rgb(24, 26, 31)
+                    };
+                    let card_stroke = if sender == "Du" {
+                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(52, 64, 84))
+                    } else if sender == "System" {
+                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(76, 66, 44))
+                    } else {
+                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(46, 50, 60))
+                    };
+
+                    let copy_raw_id = ui.make_persistent_id(("msg_copy_raw", idx));
+                    let copy_plain_id = ui.make_persistent_id(("msg_copy_plain", idx));
+                    let copied_raw =
+                        crate::math_render::was_recently_copied(ui.ctx(), copy_raw_id);
+                    let copied_plain =
+                        crate::math_render::was_recently_copied(ui.ctx(), copy_plain_id);
+                    let msg_has_math =
+                        finished_non_empty && sender != "System" && crate::math_render::has_latex_math(msg);
+
+                    egui::Frame::none()
+                        .fill(card_fill)
+                        .stroke(card_stroke)
+                        .rounding(egui::Rounding::same(7.0))
+                        .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+                        .show(ui, |ui| {
+                            let inner_w = (chat_outer_w - 28.0).max(220.0);
+                            ui.set_min_width(inner_w);
+                            ui.set_max_width(inner_w);
+
+                            ui.horizontal(|ui| {
+                                if sender == "Du" {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(100, 185, 255),
+                                        format!("👤 {}", sender),
+                                    );
+                                } else if sender == "System" {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(255, 200, 80),
+                                        format!("ℹ️ {}", sender),
+                                    );
+                                } else {
+                                    let label_header = if is_last && self.is_generating {
+                                        format!("🤖 {} {} (Genererer...)", sender, hourglass)
+                                    } else {
+                                        format!("🤖 {}", sender)
+                                    };
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(100, 245, 155),
+                                        label_header,
+                                    );
+                                }
+
+                                if finished_non_empty {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let copy_lbl = if copied_raw {
+                                                egui::RichText::new("✓ Kopiert!")
+                                                    .color(egui::Color32::from_rgb(100, 235, 145))
+                                                    .small()
+                                                    .strong()
+                                            } else {
+                                                egui::RichText::new("📋 Kopier")
+                                                    .color(egui::Color32::from_rgb(212, 220, 232))
+                                                    .small()
+                                            };
+                                            if ui
+                                                .small_button(copy_lbl)
+                                                .on_hover_text("Kopier hele meldingen (original tekst/Markdown)")
+                                                .clicked()
+                                            {
+                                                crate::math_render::copy_with_feedback(
+                                                    ui.ctx(),
+                                                    copy_raw_id,
+                                                    msg.clone(),
+                                                );
+                                            }
+
+                                            if msg_has_math {
+                                                let plain_lbl = if copied_plain {
+                                                    egui::RichText::new("✓ Kopiert tekst!")
+                                                        .color(egui::Color32::from_rgb(100, 235, 145))
+                                                        .small()
+                                                        .strong()
+                                                } else {
+                                                    egui::RichText::new("📝 Ren tekst")
+                                                        .color(egui::Color32::from_rgb(185, 204, 226))
+                                                        .small()
+                                                };
+                                                if ui
+                                                    .small_button(plain_lbl)
+                                                    .on_hover_text("Kopier med vanlige mattesymboler uten LaTeX-koder")
+                                                    .clicked()
+                                                {
+                                                    crate::math_render::copy_with_feedback(
+                                                        ui.ctx(),
+                                                        copy_plain_id,
+                                                        crate::math_render::message_to_plain_text(msg),
+                                                    );
+                                                }
+                                            }
+                                        },
+                                    );
+                                }
+                            });
+
+                            ui.add_space(4.0);
+
+                            if is_last && self.is_generating && msg.is_empty() {
                                 ui.colored_label(
-                                    egui::Color32::from_rgb(100, 180, 255),
-                                    format!("👤 {}:", sender),
-                                );
-                            } else if sender == "System" {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(255, 200, 80),
-                                    format!("ℹ️ {}:", sender),
+                                    egui::Color32::from_rgb(255, 215, 0),
+                                    format!("{} Prosesserer kontekst og klargjør svar...", hourglass),
                                 );
                             } else {
-                                let label_header = if is_last && self.is_generating {
-                                    format!("🤖 {} {} (Genererer...)", sender, hourglass)
+                                let use_math = self.render_math && sender != "System";
+                                let stream_suf = if is_last && self.is_generating {
+                                    Some(hourglass)
                                 } else {
-                                    format!("🤖 {}:", sender)
+                                    None
                                 };
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(100, 255, 150),
-                                    label_header,
+                                crate::math_render::render_chat_message(
+                                    ui,
+                                    msg,
+                                    use_math,
+                                    stream_suf,
+                                    idx,
                                 );
                             }
 
-                            if !msg.is_empty() && !(is_last && self.is_generating) {
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("📋").on_hover_text("Kopier tekst").clicked() {
-                                            ui.output_mut(|o| o.copied_text = msg.clone());
-                                        }
-                                    },
-                                );
+                            // Bunn-handlingslinje for lange svar slik at du slipper å scrolle opp for å kopiere
+                            let is_long_msg =
+                                finished_non_empty && (msg.len() > 260 || msg.lines().count() > 5);
+                            if is_long_msg {
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let copy_lbl = if copied_raw {
+                                                egui::RichText::new("✓ Kopiert!")
+                                                    .color(egui::Color32::from_rgb(100, 235, 145))
+                                                    .small()
+                                                    .strong()
+                                            } else {
+                                                egui::RichText::new("📋 Kopier hele svaret")
+                                                    .color(egui::Color32::from_rgb(205, 214, 228))
+                                                    .small()
+                                            };
+                                            if ui
+                                                .small_button(copy_lbl)
+                                                .on_hover_text("Kopier hele svaret")
+                                                .clicked()
+                                            {
+                                                crate::math_render::copy_with_feedback(
+                                                    ui.ctx(),
+                                                    copy_raw_id,
+                                                    msg.clone(),
+                                                );
+                                            }
+
+                                            if msg_has_math {
+                                                let plain_lbl = if copied_plain {
+                                                    egui::RichText::new("✓ Kopiert tekst!")
+                                                        .color(egui::Color32::from_rgb(100, 235, 145))
+                                                        .small()
+                                                        .strong()
+                                                } else {
+                                                    egui::RichText::new("📝 Kopier som ren tekst")
+                                                        .color(egui::Color32::from_rgb(180, 200, 224))
+                                                        .small()
+                                                };
+                                                if ui
+                                                    .small_button(plain_lbl)
+                                                    .on_hover_text("Kopier med vanlige mattesymboler uten LaTeX-koder")
+                                                    .clicked()
+                                                {
+                                                    crate::math_render::copy_with_feedback(
+                                                        ui.ctx(),
+                                                        copy_plain_id,
+                                                        crate::math_render::message_to_plain_text(msg),
+                                                    );
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
                             }
                         });
-
-                        if is_last && self.is_generating && msg.is_empty() {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(255, 215, 0),
-                                format!("{} Prosesserer kontekst og klargjør svar...", hourglass),
-                            );
-                        } else {
-                            let use_math = self.render_math && sender != "System";
-                            let stream_suf = if is_last && self.is_generating {
-                                Some(hourglass)
-                            } else {
-                                None
-                            };
-                            crate::math_render::render_chat_message(
-                                ui,
-                                msg,
-                                use_math,
-                                stream_suf,
-                                idx,
-                            );
-                        }
-                    });
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                 }
             });
 

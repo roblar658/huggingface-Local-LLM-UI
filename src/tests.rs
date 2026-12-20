@@ -1314,7 +1314,7 @@ fn test_latex_math_parser_blocks_and_2d_rendering() {
     // 4. Headless egui 2D-paint røyktest (både render_math=true OG render_math=false!)
     let ctx = eframe::egui::Context::default();
     install_math_fonts(&ctx);
-    let rich_msg = "Her er en test:\n\n$$\\int \\frac{1}{x} \\, dx = \\ln|x| + C$$\n\nOg andregradsformelen $x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}$ samt enkel matte $\\alpha + \\beta \\le \\gamma$.\n\n\\[\\sum_{k=1}^{n} \\frac{1}{k^2} = \\frac{\\pi^2}{6}\\]\n\n$$f(x) = \\begin{cases} x^2 & x \\ge 0 \\\\ -x & x < 0 \\end{cases}$$";
+    let rich_msg = "### Forklaring\n\nHer er en test:\n\n$$\\int \\frac{1}{x} \\, dx = \\ln|x| + C$$\n\nRadien er $\\frac{s\\sqrt{2}}{2}$ . Det betyr at $R > \\frac{s\\sqrt{2}}{2}$ eller $2R > s\\sqrt{2}$ .\n\n```python\ndef solve():\n    # En kommentar\n    return 42\n```\n\n\\[\\sum_{k=1}^{n} \\frac{1}{k^2} = \\frac{\\pi^2}{6}\\]\n\n$$f(x) = \\begin{cases} x^2 & x \\ge 0 \\\\ -x & x < 0 \\end{cases}$$";
 
     let out_math = ctx.run(eframe::egui::RawInput::default(), |ctx| {
         eframe::egui::CentralPanel::default().show(ctx, |ui| {
@@ -1335,6 +1335,149 @@ fn test_latex_math_parser_blocks_and_2d_rendering() {
         !out_raw.shapes.is_empty(),
         "Forventet rå tekst-rendering når render_math=false"
     );
+
+    // Hjelper som traverserer nøstede Shape::Vec rekursivt slik at vi inspiserer alle tegnede former
+    fn flatten_shapes<'a>(
+        shape: &'a eframe::egui::epaint::Shape,
+        out: &mut Vec<&'a eframe::egui::epaint::Shape>,
+    ) {
+        match shape {
+            eframe::egui::epaint::Shape::Vec(v) => {
+                for s in v {
+                    flatten_shapes(s, out);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+
+    // 5. Verifiser at display-matte er 100 % RAMMELØS (ingen firkant/ramme rundt!)
+    let mut disp_input = eframe::egui::RawInput::default();
+    disp_input.screen_rect = Some(eframe::egui::Rect::from_min_size(
+        eframe::egui::Pos2::ZERO,
+        eframe::egui::Vec2::new(900.0, 300.0),
+    ));
+    let out_disp = ctx.run(disp_input, |ctx| {
+        eframe::egui::CentralPanel::default()
+            .frame(eframe::egui::Frame::none())
+            .show(ctx, |ui| {
+                crate::math_render::render_display_math_block(
+                    ui,
+                    r"\int \frac{1}{x} \, dx = \ln|x| + C",
+                    77,
+                );
+            });
+    });
+    let mut disp_shapes = Vec::new();
+    for clipped in &out_disp.shapes {
+        flatten_shapes(&clipped.shape, &mut disp_shapes);
+    }
+    let disp_visible_rects: Vec<_> = disp_shapes
+        .iter()
+        .filter_map(|s| match s {
+            eframe::egui::epaint::Shape::Rect(r)
+                if r.fill != eframe::egui::Color32::TRANSPARENT
+                    || (r.stroke.width > 0.0
+                        && r.stroke.color != eframe::egui::Color32::TRANSPARENT) =>
+            {
+                Some(r)
+            }
+            _ => None,
+        })
+        .collect();
+    let disp_has_text = disp_shapes
+        .iter()
+        .any(|s| matches!(s, eframe::egui::epaint::Shape::Text(_)));
+    assert!(disp_has_text, "Display-matte må tegne tekst-glypher");
+    assert!(
+        disp_visible_rects.is_empty(),
+        "Display-matte skal IKKE tegne noen synlig firkant/ramme rundt formelen! Fant: {:?}",
+        disp_visible_rects
+    );
+
+    // 6. Verifiser eksakt grunnlinje-justering mellom brødtekst, punktum og inline 2D-matte!
+    let inline_line = "Det betyr at $R > \\frac{s\\sqrt{2}}{2}$ eller $2R > s\\sqrt{2}$ .";
+    let mut raw_input = eframe::egui::RawInput::default();
+    raw_input.screen_rect = Some(eframe::egui::Rect::from_min_size(
+        eframe::egui::Pos2::ZERO,
+        eframe::egui::Vec2::new(900.0, 300.0),
+    ));
+    let out_align = ctx.run(raw_input, |ctx| {
+        eframe::egui::CentralPanel::default()
+            .frame(eframe::egui::Frame::none())
+            .show(ctx, |ui| {
+                ui.set_min_width(820.0);
+                ui.set_max_width(820.0);
+                render_chat_message(ui, inline_line, true, None, 99);
+            });
+    });
+
+    let mut align_shapes = Vec::new();
+    for clipped in &out_align.shapes {
+        flatten_shapes(&clipped.shape, &mut align_shapes);
+    }
+    let mut prose_baseline: Option<f32> = None;
+    let mut eller_baseline: Option<f32> = None;
+    let mut dot_baseline: Option<f32> = None;
+    let mut math_r_baseline: Option<f32> = None;
+    let mut all_text_debug = Vec::new();
+    for shape in &align_shapes {
+        if let eframe::egui::epaint::Shape::Text(ts) = shape {
+            let txt = ts.galley.text();
+            let base_y = ts.pos.y
+                + ts.galley
+                    .rows
+                    .first()
+                    .and_then(|r| r.glyphs.first())
+                    .map(|g| g.pos.y)
+                    .unwrap_or(0.0);
+            all_text_debug.push(format!("({:?}, y={:.2})", txt, base_y));
+            if txt.contains("Det betyr at") {
+                prose_baseline = Some(base_y);
+            } else if txt.contains("eller") {
+                eller_baseline = Some(base_y);
+            } else if txt.trim() == "." {
+                dot_baseline = Some(base_y);
+            } else if txt == "𝑅" || txt == "R" {
+                math_r_baseline = Some(base_y);
+            }
+        }
+    }
+    let pb = prose_baseline.unwrap_or_else(|| panic!("Fant ikke 'Det betyr at' i {:?}", all_text_debug));
+    let eb = eller_baseline.unwrap_or_else(|| panic!("Fant ikke 'eller' i {:?}", all_text_debug));
+    let db = dot_baseline.unwrap_or_else(|| panic!("Fant ikke avsluttende punktum '.' i {:?}", all_text_debug));
+    let rb = math_r_baseline.unwrap_or_else(|| panic!("Fant ikke matte-variabel 'R' i {:?}", all_text_debug));
+    println!(
+        "BASELINE VERIFISERT: prose={:.2}, eller={:.2}, dot={:.2}, math_R={:.2} (max avvik={:.2}px)",
+        pb,
+        eb,
+        db,
+        rb,
+        (pb - eb).abs().max((pb - db).abs()).max((pb - rb).abs())
+    );
+    assert!(
+        (pb - eb).abs() < 0.6 && (pb - db).abs() < 0.6 && (pb - rb).abs() < 0.6,
+        "Grunnlinje-avvik mellom tekst og inline 2D-matte! prose={:.2}, eller={:.2}, dot={:.2}, R={:.2}",
+        pb,
+        eb,
+        db,
+        rb
+    );
+
+    // 7. Verifiser uferdig strømmende kodeblokk, has_latex_math og message_to_plain_text
+    let streaming_code = "Løsning:\n```python\nimport sys\nprint(1)";
+    let sc_blocks = parse_message_blocks(streaming_code);
+    assert!(
+        sc_blocks
+            .iter()
+            .any(|b| matches!(b, MessageBlock::CodeBlock { lang, code } if lang == "python" && code.contains("print(1)"))),
+        "Uferdig strømmende kodeblokk skal rendres som CodeBlock: {:?}",
+        sc_blocks
+    );
+    assert!(crate::math_render::has_latex_math(inline_line));
+    assert!(!crate::math_render::has_latex_math("Vanlig tekst med $50 pris."));
+    let plain = crate::math_render::message_to_plain_text("Svar: $2R > s\\sqrt{2}$");
+    assert!(plain.contains("√") && !plain.contains("\\sqrt") && !plain.contains('$'));
 }
 
 #[test]

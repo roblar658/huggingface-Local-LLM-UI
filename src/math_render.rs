@@ -118,6 +118,8 @@ pub fn install_math_fonts(ctx: &egui::Context) {
 pub enum MessageBlock {
     CodeBlock { lang: String, code: String },
     DisplayMath { raw_latex: String },
+    Heading { level: u8, spans: Vec<InlineSpan> },
+    Rule,
     Paragraph(Vec<InlineSpan>),
 }
 
@@ -125,6 +127,7 @@ pub enum MessageBlock {
 pub enum InlineSpan {
     Text(String),
     Bold(String),
+    Italic(String),
     InlineCode(String),
     InlineMath { raw_latex: String },
 }
@@ -143,8 +146,8 @@ const DISPLAY_ENVS: &[&str] = &[
     "eqnarray*",
 ];
 
-/// Splitter en chat-melding i kodeblokker, display-matte (`$$...$$`, `\[...\]`, `\begin{align*}...`)
-/// og tekst-avsnitt med inline-matte (`$...$`, `\(...\)`).
+/// Splitter en chat-melding i kodeblokker, display-matte (`$$...$$`, `\[...\]`, `\begin{align*}...`),
+/// overskrifter, skillelinjer og tekst-avsnitt med inline-matte (`$...$`, `\(...\)`).
 /// Håndterer uferdige/strømmende meldinger trygt uten krasj eller flimring.
 pub fn parse_message_blocks(input: &str) -> Vec<MessageBlock> {
     let mut blocks = Vec::new();
@@ -157,7 +160,6 @@ pub fn parse_message_blocks(input: &str) -> Vec<MessageBlock> {
         if buf.is_empty() {
             return;
         }
-        // Splitt på tomme linjer til separate avsnitt for ryddig visning
         let raw = std::mem::take(buf);
         let trimmed_outer = raw.trim_matches('\n');
         if trimmed_outer.is_empty() {
@@ -165,19 +167,17 @@ pub fn parse_message_blocks(input: &str) -> Vec<MessageBlock> {
         }
         for part in trimmed_outer.split("\n\n") {
             let p = part.trim_matches('\n');
-            if !p.is_empty() {
-                let spans = parse_inline_spans(p);
-                if !spans.is_empty() {
-                    out.push(MessageBlock::Paragraph(spans));
-                }
+            if p.is_empty() {
+                continue;
             }
+            push_markdown_text_chunk(p, out);
         }
     };
 
     while i < len {
         let rest = &input[i..];
 
-        // 1. Fenced code block (``` ... ```) ved starten av linje (eller etter mellomrom)
+        // 1. Fenced code block (``` ... ```) ved starten av linje (inkl. pågående uferdig strømming)
         let at_line_start = i == 0 || bytes[i - 1] == b'\n';
         if at_line_start && rest.trim_start_matches(' ').starts_with("```") {
             let lead_spaces = rest.len() - rest.trim_start_matches(' ').len();
@@ -186,23 +186,28 @@ pub fn parse_message_blocks(input: &str) -> Vec<MessageBlock> {
             if let Some(nl_pos) = after_fence.find('\n') {
                 let lang = after_fence[..nl_pos].trim().to_string();
                 let code_start = fence_start + 3 + nl_pos + 1;
-                // Finn lukkende ```
+                flush_text(&mut text_buf, &mut blocks);
                 if let Some(close_rel) = find_closing_code_fence(&input[code_start..]) {
-                    flush_text(&mut text_buf, &mut blocks);
                     let code = input[code_start..code_start + close_rel]
                         .trim_end_matches('\r')
                         .trim_end_matches('\n')
                         .to_string();
                     blocks.push(MessageBlock::CodeBlock { lang, code });
                     let after_close = code_start + close_rel + 3;
-                    // Hopp over resten av lukkelinjen
                     i = if let Some(n2) = input[after_close..].find('\n') {
                         after_close + n2 + 1
                     } else {
                         len
                     };
-                    continue;
+                } else {
+                    // Strømmende, uferdig kodeblokk: vis pent med en gang uten layout-hopp!
+                    let code = input[code_start..]
+                        .trim_end_matches('\r')
+                        .to_string();
+                    blocks.push(MessageBlock::CodeBlock { lang, code });
+                    i = len;
                 }
+                continue;
             }
         }
 
@@ -263,6 +268,137 @@ pub fn parse_message_blocks(input: &str) -> Vec<MessageBlock> {
     blocks
 }
 
+/// Splitter kun ut kodeblokker (for rå tekst / avskrudd Mattevisning slik at kode fremdeles
+/// får fullbredde-ramme og «Kopier kode»-knapp mens all LaTeX forblir urørt råtekst).
+fn parse_code_blocks_only(input: &str) -> Vec<MessageBlock> {
+    let mut blocks = Vec::new();
+    let bytes = input.as_bytes();
+    let len = input.len();
+    let mut i = 0usize;
+    let mut text_buf = String::new();
+
+    let flush_raw = |buf: &mut String, out: &mut Vec<MessageBlock>| {
+        if !buf.is_empty() {
+            let s = std::mem::take(buf);
+            let trimmed = s.trim_matches('\n');
+            if !trimmed.is_empty() {
+                out.push(MessageBlock::Paragraph(vec![InlineSpan::Text(
+                    trimmed.to_string(),
+                )]));
+            }
+        }
+    };
+
+    while i < len {
+        let rest = &input[i..];
+        let at_line_start = i == 0 || bytes[i - 1] == b'\n';
+        if at_line_start && rest.trim_start_matches(' ').starts_with("```") {
+            let lead_spaces = rest.len() - rest.trim_start_matches(' ').len();
+            let fence_start = i + lead_spaces;
+            let after_fence = &input[fence_start + 3..];
+            if let Some(nl_pos) = after_fence.find('\n') {
+                let lang = after_fence[..nl_pos].trim().to_string();
+                let code_start = fence_start + 3 + nl_pos + 1;
+                flush_raw(&mut text_buf, &mut blocks);
+                if let Some(close_rel) = find_closing_code_fence(&input[code_start..]) {
+                    let code = input[code_start..code_start + close_rel]
+                        .trim_end_matches('\r')
+                        .trim_end_matches('\n')
+                        .to_string();
+                    blocks.push(MessageBlock::CodeBlock { lang, code });
+                    let after_close = code_start + close_rel + 3;
+                    i = if let Some(n2) = input[after_close..].find('\n') {
+                        after_close + n2 + 1
+                    } else {
+                        len
+                    };
+                } else {
+                    let code = input[code_start..].trim_end_matches('\r').to_string();
+                    blocks.push(MessageBlock::CodeBlock { lang, code });
+                    i = len;
+                }
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        text_buf.push(ch);
+        i += ch.len_utf8();
+    }
+    flush_raw(&mut text_buf, &mut blocks);
+    blocks
+}
+
+fn push_markdown_text_chunk(chunk: &str, out: &mut Vec<MessageBlock>) {
+    let mut para_lines: Vec<String> = Vec::new();
+    let flush_para = |lines: &mut Vec<String>, out: &mut Vec<MessageBlock>| {
+        if lines.is_empty() {
+            return;
+        }
+        let joined = lines.join("\n");
+        lines.clear();
+        let spans = parse_inline_spans(&joined);
+        if !spans.is_empty() {
+            out.push(MessageBlock::Paragraph(spans));
+        }
+    };
+
+    for raw_line in chunk.lines() {
+        let trimmed = raw_line.trim();
+        // Horisontal skillelinje (`---`, `***`, `___`)
+        if trimmed.len() >= 3
+            && (trimmed.chars().all(|c| c == '-')
+                || trimmed.chars().all(|c| c == '*')
+                || trimmed.chars().all(|c| c == '_'))
+        {
+            flush_para(&mut para_lines, out);
+            out.push(MessageBlock::Rule);
+            continue;
+        }
+
+        // Markdown-overskrift (`# `, `## `, `### `, `#### `)
+        if let Some((lvl, heading_text)) = parse_markdown_heading_line(trimmed) {
+            flush_para(&mut para_lines, out);
+            let spans = parse_inline_spans(heading_text);
+            if !spans.is_empty() {
+                out.push(MessageBlock::Heading { level: lvl, spans });
+            }
+            continue;
+        }
+
+        // Rydd opp punktlister (`- tekst` / `* tekst` -> `• tekst`, innrykket -> `  ◦ tekst`)
+        let normalized_line = normalize_bullet_line(raw_line);
+        para_lines.push(normalized_line);
+    }
+
+    flush_para(&mut para_lines, out);
+}
+
+fn parse_markdown_heading_line(trimmed: &str) -> Option<(u8, &str)> {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if (1..=4).contains(&hashes) {
+        let rest = &trimmed[hashes..];
+        if let Some(after_sp) = rest.strip_prefix(' ') {
+            let clean = after_sp.trim();
+            if !clean.is_empty() {
+                return Some((hashes as u8, clean));
+            }
+        }
+    }
+    None
+}
+
+fn normalize_bullet_line(line: &str) -> String {
+    let lead_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    let rest = &line[lead_spaces..];
+    if let Some(after) = rest.strip_prefix("- ").or_else(|| rest.strip_prefix("* ")) {
+        let bullet = if lead_spaces >= 2 { "◦" } else { "•" };
+        let indent = " ".repeat((lead_spaces / 2).min(4) * 2);
+        format!("{}{} {}", indent, bullet, after)
+    } else {
+        line.to_string()
+    }
+}
+
 fn find_closing_code_fence(s: &str) -> Option<usize> {
     let mut pos = 0;
     for line in s.split_inclusive('\n') {
@@ -295,7 +431,7 @@ fn find_unescaped_substr(haystack: &str, needle: &str) -> Option<usize> {
 }
 
 /// Parser inline-spans i et avsnitt: inline-kode (`` `...` ``), inline-matte (`$...$`, `\(...\)`),
-/// fet skrift (`**...**`) og vanlig tekst.
+/// fet skrift (`**...**`), kursiv (`*...*`) og vanlig tekst.
 pub fn parse_inline_spans(s: &str) -> Vec<InlineSpan> {
     let mut spans = Vec::new();
     let bytes = s.as_bytes();
@@ -377,6 +513,37 @@ pub fn parse_inline_spans(s: &str) -> Vec<InlineSpan> {
             }
         }
 
+        // 6. Kursiv tekst (*...*) uten mellomrom ved kanten og ikke midt i ord
+        if !escaped && rest.starts_with('*') && !rest.starts_with("**") {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            if prev_ok {
+                if let Some(first_after) = rest[1..].chars().next() {
+                    if !first_after.is_whitespace() && first_after != '*' {
+                        if let Some(end_rel) = rest[1..].find('*') {
+                            let inner = &rest[1..1 + end_rel];
+                            let last_ok = inner
+                                .chars()
+                                .last()
+                                .map(|c| !c.is_whitespace())
+                                .unwrap_or(false);
+                            if !inner.is_empty()
+                                && last_ok
+                                && !inner.contains('\n')
+                                && !inner.contains('$')
+                                && !inner.contains(r"\(")
+                                && !inner.contains('`')
+                            {
+                                flush(&mut buf, &mut spans);
+                                spans.push(InlineSpan::Italic(inner.to_string()));
+                                i += 2 + end_rel;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let ch = rest.chars().next().unwrap();
         buf.push(ch);
         i += ch.len_utf8();
@@ -384,6 +551,86 @@ pub fn parse_inline_spans(s: &str) -> Vec<InlineSpan> {
 
     flush(&mut buf, &mut spans);
     spans
+}
+
+/// Returnerer `true` dersom meldingen ser ut til å inneholde LaTeX-matematikk.
+pub fn has_latex_math(msg: &str) -> bool {
+    if msg.contains("$$") || msg.contains(r"\[") || msg.contains(r"\(") || msg.contains(r"\begin{") {
+        return true;
+    }
+    if msg.contains('$') {
+        return parse_message_blocks(msg).iter().any(|b| match b {
+            MessageBlock::DisplayMath { .. } => true,
+            MessageBlock::Paragraph(sp) | MessageBlock::Heading { spans: sp, .. } => sp
+                .iter()
+                .any(|s| matches!(s, InlineSpan::InlineMath { .. })),
+            _ => false,
+        });
+    }
+    false
+}
+
+/// Konverterer en hel chat-melding (Markdown + LaTeX) til ren, leselig tekst med Unicode-matte
+/// som enkelt kan limes inn i Word, notater eller meldinger.
+pub fn message_to_plain_text(msg: &str) -> String {
+    let blocks = parse_message_blocks(msg);
+    let mut parts: Vec<String> = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        match block {
+            MessageBlock::CodeBlock { code, .. } => parts.push(code),
+            MessageBlock::DisplayMath { raw_latex } => parts.push(latex_to_unicode(&raw_latex)),
+            MessageBlock::Heading { spans, .. } | MessageBlock::Paragraph(spans) => {
+                parts.push(spans_to_plain_text(&spans));
+            }
+            MessageBlock::Rule => parts.push("──────────".to_string()),
+        }
+    }
+    parts.join("\n\n")
+}
+
+fn spans_to_plain_text(spans: &[InlineSpan]) -> String {
+    let mut out = String::new();
+    for sp in spans {
+        match sp {
+            InlineSpan::Text(t) | InlineSpan::Bold(t) | InlineSpan::Italic(t) | InlineSpan::InlineCode(t) => {
+                out.push_str(t);
+            }
+            InlineSpan::InlineMath { raw_latex } => {
+                out.push_str(&latex_to_unicode(raw_latex));
+            }
+        }
+    }
+    out
+}
+
+fn spans_to_markdown_text(spans: &[InlineSpan]) -> String {
+    let mut out = String::new();
+    for sp in spans {
+        match sp {
+            InlineSpan::Text(t) => out.push_str(t),
+            InlineSpan::Bold(t) => {
+                out.push_str("**");
+                out.push_str(t);
+                out.push_str("**");
+            }
+            InlineSpan::Italic(t) => {
+                out.push('*');
+                out.push_str(t);
+                out.push('*');
+            }
+            InlineSpan::InlineCode(c) => {
+                out.push('`');
+                out.push_str(c);
+                out.push('`');
+            }
+            InlineSpan::InlineMath { raw_latex } => {
+                out.push('$');
+                out.push_str(raw_latex);
+                out.push('$');
+            }
+        }
+    }
+    out
 }
 
 fn try_match_inline_dollar(s: &str, open_idx: usize) -> Option<(&str, usize)> {
@@ -1790,6 +2037,8 @@ struct Measured {
     width: f32,
     ascent: f32,
     descent: f32,
+    ink_ascent: f32,
+    ink_descent: f32,
     kind: LaidOut,
 }
 
@@ -1818,6 +2067,7 @@ enum LaidOut {
         bar_y: f32,
         bar_x0: f32,
         bar_x1: f32,
+        bar_stroke: f32,
         draw_bar: bool,
     },
     Sqrt {
@@ -1881,6 +2131,31 @@ fn measure_galley(
     painter.layout_no_wrap(text, FontId::new(size, family), color)
 }
 
+/// Leser den eksakte grunnlinje-posisjonen (`y` relativt til toppen av galley) fra epaint-glypher.
+fn galley_baseline_y(g: &egui::Galley, fallback_ratio: f32) -> f32 {
+    g.rows
+        .first()
+        .and_then(|r| r.glyphs.first())
+        .map(|gl| gl.pos.y)
+        .unwrap_or_else(|| g.size().y * fallback_ratio)
+}
+
+/// Returnerer `(ascent, descent, ink_ascent, ink_descent)` for en enkel-linjes galley,
+/// der `ink_ascent` og `ink_descent` er faktisk synlig blekkhøyde relativt til grunnlinjen.
+fn galley_metrics(g: &egui::Galley, font_size: f32, fallback_ratio: f32) -> (f32, f32, f32, f32) {
+    let h = g.size().y;
+    let ascent = galley_baseline_y(g, fallback_ratio);
+    let descent = (h - ascent).max(0.0);
+    let (ink_ascent, ink_descent) = if g.mesh_bounds.is_positive() {
+        let ia = (ascent - g.mesh_bounds.min.y).clamp(font_size * 0.22, ascent + 2.0);
+        let id = (g.mesh_bounds.max.y - ascent).clamp(0.0, descent + 2.0);
+        (ia, id)
+    } else {
+        (font_size * 0.55, 0.0)
+    };
+    (ascent, descent, ink_ascent, ink_descent)
+}
+
 fn measure_node(
     painter: &egui::Painter,
     node: &MathNode,
@@ -1889,8 +2164,7 @@ fn measure_node(
     style: MathStyle,
     color: Color32,
 ) -> Measured {
-    // Cambria Math baseline-forhold er nøyaktig 0.75 (asc=15, desc=5 ved 19px),
-    // og matte-aksen (midten av +, =, brøkstrek) ligger 0.28 * font_size over grunnlinjen.
+    // Matte-aksen (midten av +, =, >, brøkstrek) ligger 0.28 * font_size over grunnlinjen.
     let axis = font_size * 0.28;
     let base_ratio = 0.75f32;
 
@@ -1899,6 +2173,8 @@ fn measure_node(
             width: (*em * font_size).max(-font_size * 0.15),
             ascent: font_size * 0.5,
             descent: font_size * 0.1,
+            ink_ascent: font_size * 0.35,
+            ink_descent: 0.0,
             kind: LaidOut::Empty,
         },
 
@@ -1916,14 +2192,15 @@ fn measure_node(
                 math_font_family()
             };
             let g = measure_galley(painter, styled_text, fam, font_size, color);
-            let h = g.size().y;
             let w = g.size().x + font_size * 0.03;
-            let ascent = h * base_ratio;
-            let descent = h - ascent;
+            let (ascent, descent, ink_ascent, ink_descent) =
+                galley_metrics(&g, font_size, base_ratio);
             Measured {
                 width: w,
                 ascent,
                 descent,
+                ink_ascent,
+                ink_descent,
                 kind: LaidOut::Galley {
                     galley: g,
                     x_off: 0.0,
@@ -1940,13 +2217,14 @@ fn measure_node(
                 num.clone()
             };
             let g = measure_galley(painter, txt, math_font_family(), font_size, color);
-            let h = g.size().y;
-            let ascent = h * base_ratio;
-            let descent = h - ascent;
+            let (ascent, descent, ink_ascent, ink_descent) =
+                galley_metrics(&g, font_size, base_ratio);
             Measured {
                 width: g.size().x,
                 ascent,
                 descent,
+                ink_ascent,
+                ink_descent,
                 kind: LaidOut::Galley {
                     galley: g,
                     x_off: 0.0,
@@ -1958,13 +2236,14 @@ fn measure_node(
 
         MathNode::Text(txt) => {
             let g = measure_galley(painter, txt.clone(), math_font_family(), font_size, color);
-            let h = g.size().y;
-            let ascent = h * base_ratio;
-            let descent = h - ascent;
+            let (ascent, descent, ink_ascent, ink_descent) =
+                galley_metrics(&g, font_size, base_ratio);
             Measured {
                 width: g.size().x,
                 ascent,
                 descent,
+                ink_ascent,
+                ink_descent,
                 kind: LaidOut::Galley {
                     galley: g,
                     x_off: 0.0,
@@ -1976,10 +2255,9 @@ fn measure_node(
 
         MathNode::Op { text, pad_x } => {
             let g = measure_galley(painter, text.clone(), math_font_family(), font_size, color);
-            let h = g.size().y;
             let pad = *pad_x * font_size;
-            let ascent = h * base_ratio;
-            let descent = h - ascent;
+            let (ascent, descent, ink_ascent, ink_descent) =
+                galley_metrics(&g, font_size, base_ratio);
             // Komma/semikolon har luft kun på høyre side
             let (pad_l, pad_r) = if text == "," || text == ";" {
                 (0.0, pad * 1.5)
@@ -1994,6 +2272,8 @@ fn measure_node(
                 width: g.size().x + pad_l + pad_r,
                 ascent,
                 descent,
+                ink_ascent,
+                ink_descent,
                 kind: LaidOut::Galley {
                     galley: g,
                     x_off: pad_l,
@@ -2006,26 +2286,36 @@ fn measure_node(
         MathNode::BigOp { symbol, .. } => {
             let is_integral = matches!(symbol.as_str(), "∫" | "∬" | "∭" | "∮");
             let op_scale = if display_mode {
-                if is_integral { 1.75 } else { 1.62 }
+                if is_integral { 1.72 } else { 1.58 }
             } else {
-                1.28
+                1.24
             };
             let op_size = font_size * op_scale;
             let g = measure_galley(painter, symbol.clone(), math_font_family(), op_size, color);
             let h = g.size().y;
             let w = g.size().x;
-            // Sentrer integral/sum/produkt nøyaktig på matte-aksen med målte Cambria Math-forhold!
+            // Sentrer integral/sum/produkt nøyaktig på matte-aksen
             let center_frac = if is_integral { 0.45 } else { 0.52 };
             let y_off = -axis - h * center_frac;
-            let top_headroom = if is_integral { font_size * 0.16 } else { 0.0 };
+            let top_headroom = if is_integral { font_size * 0.14 } else { 0.0 };
             let ascent = (-y_off + top_headroom).max(font_size * 0.78);
             let descent = (h + y_off).max(font_size * 0.25);
-            let pad_l = font_size * 0.08;
-            let pad_r = font_size * 0.18;
+            let (ink_ascent, ink_descent) = if g.mesh_bounds.is_positive() {
+                (
+                    (-(y_off + g.mesh_bounds.min.y)).max(font_size * 0.65),
+                    (y_off + g.mesh_bounds.max.y).max(font_size * 0.15),
+                )
+            } else {
+                (ascent, descent)
+            };
+            let pad_l = font_size * 0.06;
+            let pad_r = font_size * 0.16;
             Measured {
                 width: w + pad_l + pad_r,
                 ascent,
                 descent,
+                ink_ascent,
+                ink_descent,
                 kind: LaidOut::Galley {
                     galley: g,
                     x_off: pad_l,
@@ -2041,16 +2331,20 @@ fn measure_node(
                     width: 0.0,
                     ascent: font_size * 0.7,
                     descent: font_size * 0.2,
+                    ink_ascent: font_size * 0.5,
+                    ink_descent: 0.0,
                     kind: LaidOut::Empty,
                 };
             }
             let mut x = 0.0f32;
             let mut max_asc = font_size * 0.65;
             let mut max_desc = font_size * 0.20;
+            let mut max_ink_asc = font_size * 0.35;
+            let mut max_ink_desc = 0.0f32;
             let mut laid = Vec::with_capacity(items.len());
 
             for (idx, it) in items.iter().enumerate() {
-                // Legg til subtilt oppreist funksjons-mellomrom (f.eks. `ln |x|`, `sin x`)
+                // Subtilt oppreist funksjons-mellomrom (f.eks. `ln |x|`, `sin x`)
                 if idx > 0 {
                     if let MathNode::Text(prev_t) = &items[idx - 1] {
                         let is_fn = !prev_t.is_empty()
@@ -2069,10 +2363,9 @@ fn measure_node(
                             x += font_size * 0.14;
                         }
                     }
-                    // Unngå unødvendig dobbel luft hvis minus er unær (f.eks. starten på uttrykk eller etter `=`, `(`, `+`)
                 }
                 let mut m = measure_node(painter, it, font_size, display_mode, style, color);
-                // Sjekk unær minus (f.eks. `-x` eller `(-b)`): reduser venstre-padding!
+                // Unær minus (f.eks. `-x` eller `(-b)`): strammere venstre-padding
                 if let MathNode::Op { text, .. } = it {
                     if text == "−" {
                         let is_unary = idx == 0
@@ -2093,6 +2386,8 @@ fn measure_node(
                 }
                 max_asc = max_asc.max(m.ascent);
                 max_desc = max_desc.max(m.descent);
+                max_ink_asc = max_ink_asc.max(m.ink_ascent);
+                max_ink_desc = max_ink_desc.max(m.ink_descent);
                 let cur_x = x;
                 x += m.width;
                 laid.push((cur_x, m));
@@ -2102,39 +2397,47 @@ fn measure_node(
                 width: x.max(0.0),
                 ascent: max_asc,
                 descent: max_desc,
+                ink_ascent: max_ink_asc,
+                ink_descent: max_ink_desc,
                 kind: LaidOut::Row(laid),
             }
         }
 
         MathNode::Frac { num, den, draw_bar } => {
-            let child_scale = if display_mode { 0.86 } else { 0.74 };
+            let child_scale = if display_mode { 0.88 } else { 0.80 };
             let child_size = (font_size * child_scale).max(10.5);
             let m_num = measure_node(painter, num, child_size, false, style, color);
             let m_den = measure_node(painter, den, child_size, false, style, color);
 
-            let bar_pad = font_size * 0.16;
-            let side_margin = font_size * 0.10;
+            let bar_pad = font_size * 0.14;
+            let side_margin = font_size * 0.07;
             let content_w = m_num.width.max(m_den.width);
             let bar_w = content_w + bar_pad * 2.0;
             let total_w = bar_w + side_margin * 2.0;
 
-            let gap_above = font_size * if *draw_bar { 0.15 } else { 0.10 };
-            let gap_below = font_size * if *draw_bar { 0.16 } else { 0.10 };
+            let gap_above = font_size * if *draw_bar { 0.14 } else { 0.10 };
+            let gap_below = font_size * if *draw_bar { 0.15 } else { 0.10 };
 
             let bar_y = -axis; // relativt til baseline
-            let num_baseline_y = bar_y - gap_above - m_num.descent;
-            let den_baseline_y = bar_y + gap_below + m_den.ascent;
+            // Bruk faktisk synlig blekk (ink_descent/ink_ascent) for symmetrisk avstand til brøkstreken!
+            let num_baseline_y = bar_y - gap_above - m_num.ink_descent;
+            let den_baseline_y = bar_y + gap_below + m_den.ink_ascent;
 
-            let ascent = -(num_baseline_y - m_num.ascent);
-            let descent = den_baseline_y + m_den.descent;
+            let ink_ascent = -(num_baseline_y - m_num.ink_ascent);
+            let ink_descent = den_baseline_y + m_den.ink_descent;
+            let ascent = (ink_ascent + font_size * 0.08).max(font_size * 0.72);
+            let descent = (ink_descent + font_size * 0.08).max(font_size * 0.22);
 
             let num_x = side_margin + (bar_w - m_num.width) * 0.5;
             let den_x = side_margin + (bar_w - m_den.width) * 0.5;
+            let bar_stroke = (font_size * 0.068).clamp(1.0, 1.45);
 
             Measured {
                 width: total_w,
-                ascent: ascent.max(font_size * 0.75),
-                descent: descent.max(font_size * 0.25),
+                ascent,
+                descent,
+                ink_ascent,
+                ink_descent,
                 kind: LaidOut::Frac {
                     num: Box::new(m_num),
                     num_x,
@@ -2145,6 +2448,7 @@ fn measure_node(
                     bar_y,
                     bar_x0: side_margin,
                     bar_x1: side_margin + bar_w,
+                    bar_stroke,
                     draw_bar: *draw_bar,
                 },
             }
@@ -2152,14 +2456,15 @@ fn measure_node(
 
         MathNode::Sqrt { index, radicand } => {
             let m_rad = measure_node(painter, radicand, font_size, display_mode, style, color);
-            let stroke_w = (font_size * 0.068).clamp(1.0, 2.0);
-            let top_pad = font_size * 0.14;
-            let right_pad = font_size * 0.10;
-            let left_pad = font_size * 0.08;
+            let stroke_w = (font_size * 0.068).clamp(1.0, 1.85);
+            let top_pad = (font_size * 0.14).max(1.8);
+            let right_pad = font_size * 0.07;
+            let left_pad = font_size * 0.09;
 
-            let radical_w = (font_size * 0.62).max(9.0);
-            let rad_y_top = -m_rad.ascent - top_pad;
-            let rad_y_bot = m_rad.descent + font_size * 0.05;
+            let radical_w = (font_size * 0.58).max(8.5);
+            // Overstrek og rot-bunn følger faktisk synlig blekk, slik at `√2` sitter pent på grunnlinjen!
+            let rad_y_top = -m_rad.ink_ascent - top_pad;
+            let rad_y_bot = m_rad.ink_descent + (font_size * 0.05).max(0.7);
 
             let mut idx_shift = 0.0f32;
             let mut idx_laid = None;
@@ -2168,8 +2473,8 @@ fn measure_node(
                 let ix_size = (font_size * 0.58).max(9.5);
                 let m_ix = measure_node(painter, ix, ix_size, false, style, color);
                 idx_shift = (m_ix.width - radical_w * 0.35).max(0.0);
-                let ix_y = rad_y_top + (rad_y_bot - rad_y_top) * 0.42 - m_ix.descent;
-                extra_asc = (-ix_y + m_ix.ascent).max(0.0);
+                let ix_y = rad_y_top + (rad_y_bot - rad_y_top) * 0.42 - m_ix.ink_descent;
+                extra_asc = (-ix_y + m_ix.ink_ascent).max(0.0);
                 idx_laid = Some((Box::new(m_ix), left_pad, ix_y));
             }
 
@@ -2180,13 +2485,17 @@ fn measure_node(
             let overbar_x1 = rad_x + m_rad.width + right_pad * 0.6;
             let total_w = overbar_x1 + right_pad;
 
-            let ascent = (-rad_y_top + stroke_w).max(extra_asc);
-            let descent = rad_y_bot;
+            let ink_ascent = (-rad_y_top + stroke_w).max(extra_asc);
+            let ink_descent = rad_y_bot + stroke_w * 0.5;
+            let ascent = ink_ascent.max(m_rad.ascent);
+            let descent = ink_descent.max(m_rad.descent);
 
             Measured {
                 width: total_w,
                 ascent,
                 descent,
+                ink_ascent,
+                ink_descent,
                 kind: LaidOut::Sqrt {
                     index: idx_laid,
                     radicand: Box::new(m_rad),
@@ -2231,17 +2540,21 @@ fn measure_node(
 
                 let mut ascent = m_base.ascent;
                 let mut descent = m_base.descent;
+                let mut ink_ascent = m_base.ink_ascent;
+                let mut ink_descent = m_base.ink_descent;
 
                 let sup_placed = m_sup.map(|p| {
                     let px = (total_w - p.width) * 0.5;
-                    let py = -m_base.ascent - gap - p.descent;
+                    let py = -m_base.ink_ascent - gap - p.ink_descent;
                     ascent = ascent.max(-py + p.ascent);
+                    ink_ascent = ink_ascent.max(-py + p.ink_ascent);
                     (Box::new(p), px, py)
                 });
                 let sub_placed = m_sub.map(|s| {
                     let sx = (total_w - s.width) * 0.5;
-                    let sy = m_base.descent + gap + s.ascent;
+                    let sy = m_base.ink_descent + gap + s.ink_ascent;
                     descent = descent.max(sy + s.descent);
+                    ink_descent = ink_descent.max(sy + s.ink_descent);
                     (Box::new(s), sx, sy)
                 });
 
@@ -2249,6 +2562,8 @@ fn measure_node(
                     width: total_w,
                     ascent,
                     descent,
+                    ink_ascent,
+                    ink_descent,
                     kind: LaidOut::Scripts {
                         base: Box::new(m_base),
                         base_x,
@@ -2263,36 +2578,41 @@ fn measure_node(
 
                 let mut ascent = m_base.ascent;
                 let mut descent = m_base.descent;
+                let mut ink_ascent = m_base.ink_ascent;
+                let mut ink_descent = m_base.ink_descent;
                 let mut script_max_w = 0.0f32;
 
                 let sup_placed = m_sup.map(|p| {
                     let py = if is_big {
-                        -m_base.ascent + p.ascent * 0.55
+                        -m_base.ink_ascent + p.ink_ascent * 0.45
                     } else {
-                        -(m_base.ascent * 0.52).max(font_size * 0.38) - p.descent * 0.35
+                        -(m_base.ink_ascent * 0.62).max(font_size * 0.36) - p.ink_descent * 0.35
                     };
                     ascent = ascent.max(-py + p.ascent);
+                    ink_ascent = ink_ascent.max(-py + p.ink_ascent);
                     script_max_w = script_max_w.max(p.width);
                     (Box::new(p), script_x + font_size * 0.04, py)
                 });
 
                 let sub_placed = m_sub.map(|s| {
                     let sy = if is_big {
-                        m_base.descent - s.descent * 0.35 + font_size * 0.05
+                        m_base.ink_descent - s.ink_descent * 0.25 + font_size * 0.05
                     } else {
-                        font_size * 0.28 + s.ascent * 0.35
+                        font_size * 0.24 + s.ink_ascent * 0.32
                     };
                     descent = descent.max(sy + s.descent);
+                    ink_descent = ink_descent.max(sy + s.ink_descent);
                     script_max_w = script_max_w.max(s.width);
                     (Box::new(s), script_x, sy)
                 });
 
-                // Unngå kollisjon mellom samtidig sup og sub
-                let total_w = script_x + script_max_w + font_size * 0.08;
+                let total_w = script_x + script_max_w + font_size * 0.06;
                 Measured {
                     width: total_w,
                     ascent,
                     descent,
+                    ink_ascent,
+                    ink_descent,
                     kind: LaidOut::Scripts {
                         base: Box::new(m_base),
                         base_x: 0.0,
@@ -2305,10 +2625,10 @@ fn measure_node(
 
         MathNode::Delim { left, right, body } => {
             let m_body = measure_node(painter, body, font_size, display_mode, style, color);
-            let h = m_body.height();
-            let use_vector = h > font_size * 1.45;
-            let top_y = -m_body.ascent - if use_vector { font_size * 0.08 } else { 0.0 };
-            let bot_y = m_body.descent + if use_vector { font_size * 0.08 } else { 0.0 };
+            let ink_h = m_body.ink_ascent + m_body.ink_descent;
+            let use_vector = ink_h > font_size * 1.25;
+            let top_y = -m_body.ink_ascent - if use_vector { font_size * 0.10 } else { 0.0 };
+            let bot_y = m_body.ink_descent + if use_vector { font_size * 0.10 } else { 0.0 };
 
             let (left_w, left_galley) = if left.is_empty() {
                 (0.0, None)
@@ -2316,7 +2636,7 @@ fn measure_node(
                 (vector_delim_width(left, font_size), None)
             } else {
                 let g = measure_galley(painter, left.clone(), math_font_family(), font_size, color);
-                (g.size().x + font_size * 0.06, Some(g))
+                (g.size().x + font_size * 0.05, Some(g))
             };
 
             let (right_w, right_galley) = if right.is_empty() {
@@ -2325,17 +2645,21 @@ fn measure_node(
                 (vector_delim_width(right, font_size), None)
             } else {
                 let g = measure_galley(painter, right.clone(), math_font_family(), font_size, color);
-                (g.size().x + font_size * 0.06, Some(g))
+                (g.size().x + font_size * 0.05, Some(g))
             };
 
             let pad = font_size * 0.05;
             let body_x = left_w + if left_w > 0.0 { pad } else { 0.0 };
             let total_w = body_x + m_body.width + if right_w > 0.0 { pad + right_w } else { 0.0 };
+            let ink_ascent = (-top_y).max(m_body.ink_ascent);
+            let ink_descent = bot_y.max(m_body.ink_descent);
 
             Measured {
                 width: total_w,
-                ascent: (-top_y).max(m_body.ascent),
-                descent: bot_y.max(m_body.descent),
+                ascent: ink_ascent.max(m_body.ascent),
+                descent: ink_descent.max(m_body.descent),
+                ink_ascent,
+                ink_descent,
                 kind: LaidOut::Delim {
                     left: left.clone(),
                     right: right.clone(),
@@ -2355,23 +2679,29 @@ fn measure_node(
 
         MathNode::Accent { kind, body } => {
             let m_body = measure_node(painter, body, font_size, display_mode, style, color);
-            let accent_h = font_size * 0.24;
-            let (ascent, descent, accent_y) = match kind {
+            let accent_h = font_size * 0.22;
+            let (ascent, descent, ink_ascent, ink_descent, accent_y) = match kind {
                 AccentKind::Underline => (
                     m_body.ascent,
-                    m_body.descent + accent_h,
-                    m_body.descent + font_size * 0.09,
+                    m_body.descent.max(m_body.ink_descent + accent_h),
+                    m_body.ink_ascent,
+                    m_body.ink_descent + accent_h,
+                    m_body.ink_descent + font_size * 0.10,
                 ),
                 _ => (
-                    m_body.ascent + accent_h,
+                    m_body.ascent.max(m_body.ink_ascent + accent_h),
                     m_body.descent,
-                    -m_body.ascent - font_size * 0.08,
+                    m_body.ink_ascent + accent_h,
+                    m_body.ink_descent,
+                    -m_body.ink_ascent - font_size * 0.12,
                 ),
             };
             Measured {
                 width: m_body.width,
                 ascent,
                 descent,
+                ink_ascent,
+                ink_descent,
                 kind: LaidOut::Accent {
                     kind: *kind,
                     body: Box::new(m_body),
@@ -2397,6 +2727,8 @@ fn measure_node(
                     width: 0.0,
                     ascent: font_size * 0.7,
                     descent: font_size * 0.2,
+                    ink_ascent: font_size * 0.5,
+                    ink_descent: 0.0,
                     kind: LaidOut::Empty,
                 };
             }
@@ -2424,7 +2756,7 @@ fn measure_node(
             } else {
                 font_size * 0.85
             };
-            let row_gap = font_size * 0.38;
+            let row_gap = font_size * 0.36;
 
             let left_w = if left_delim.is_empty() {
                 0.0
@@ -2472,10 +2804,15 @@ fn measure_node(
                 cur_y += row_asc[ri] + row_desc[ri] + row_gap;
             }
 
+            let ink_ascent = (-top_y + font_size * 0.06).max(font_size * 0.72);
+            let ink_descent = (bot_y + font_size * 0.06).max(font_size * 0.22);
+
             Measured {
                 width: left_w + content_w + right_w,
-                ascent: (-top_y + font_size * 0.08).max(font_size * 0.75),
-                descent: (bot_y + font_size * 0.08).max(font_size * 0.25),
+                ascent: ink_ascent,
+                descent: ink_descent,
+                ink_ascent,
+                ink_descent,
                 kind: LaidOut::Matrix {
                     left_delim: left_delim.clone(),
                     right_delim: right_delim.clone(),
@@ -2714,6 +3051,7 @@ fn paint_measured(painter: &egui::Painter, m: &Measured, x: f32, baseline_y: f32
             bar_y,
             bar_x0,
             bar_x1,
+            bar_stroke,
             draw_bar,
         } => {
             paint_measured(painter, num, x + *num_x, baseline_y + *num_baseline_y, color);
@@ -2722,7 +3060,7 @@ fn paint_measured(painter: &egui::Painter, m: &Measured, x: f32, baseline_y: f32
                 let y = baseline_y + *bar_y;
                 painter.line_segment(
                     [Pos2::new(x + *bar_x0, y), Pos2::new(x + *bar_x1, y)],
-                    Stroke::new(1.25_f32, color),
+                    Stroke::new(*bar_stroke, color),
                 );
             }
         }
@@ -2745,7 +3083,9 @@ fn paint_measured(painter: &egui::Painter, m: &Measured, x: f32, baseline_y: f32
 
             let y_top = baseline_y + *rad_y_top;
             let y_bot = baseline_y + *rad_y_bot;
-            let y_mid = y_top + (y_bot - y_top) * 0.56;
+            let h_rad = (y_bot - y_top).max(4.0);
+            let y_mid = y_top + h_rad * 0.56;
+            let tick_dy = (h_rad * 0.11).clamp(1.0, 2.2);
             let x_hook = x + *hook_x;
             let x_val = x + *valley_x;
             let x_bar0 = x + *overbar_x0;
@@ -2754,7 +3094,7 @@ fn paint_measured(painter: &egui::Painter, m: &Measured, x: f32, baseline_y: f32
             let stroke = Stroke::new(*stroke_w, color);
             painter.add(egui::Shape::line(
                 vec![
-                    Pos2::new(x_hook, y_mid + 2.0),
+                    Pos2::new(x_hook, y_mid + tick_dy),
                     Pos2::new(x_hook + (x_val - x_hook) * 0.35, y_mid),
                     Pos2::new(x_val, y_bot),
                     Pos2::new(x_bar0, y_top),
@@ -2818,11 +3158,11 @@ fn paint_measured(painter: &egui::Painter, m: &Measured, x: f32, baseline_y: f32
                 }
             } else {
                 if let Some(g) = left_galley {
-                    let y = baseline_y - g.size().y * 0.75;
+                    let y = baseline_y - galley_baseline_y(g, 0.75);
                     painter.galley(Pos2::new(x, y), g.clone(), color);
                 }
                 if let Some(g) = right_galley {
-                    let y = baseline_y - g.size().y * 0.75;
+                    let y = baseline_y - galley_baseline_y(g, 0.75);
                     painter.galley(Pos2::new(x + m.width - g.size().x, y), g.clone(), color);
                 }
             }
@@ -2941,65 +3281,428 @@ fn paint_measured(painter: &egui::Painter, m: &Measured, x: f32, baseline_y: f32
 }
 
 // ============================================================================
-// 6. EGUI CHAT-RENDERING (Display-kort, Inline-matte, Kodeblokker & Strømming)
+// 6. EGUI CHAT-RENDERING (Rammeløs matte, Grunnlinje-justert inline, Kodeblokker)
 // ============================================================================
 
-/// Tegner en frittstående 2D-matteformel (`$$...$$` / `\[...\]`) i et pent, rolig
-/// og lettleselig formelkort med ekte Cambria Math + vektor-brøker/integraler/røtter.
-pub fn render_display_math_block(ui: &mut egui::Ui, raw_latex: &str, id_salt: usize) {
-    let ast = parse_latex_math(raw_latex);
-    let math_color = Color32::from_rgb(238, 246, 255);
-    let font_size = 19.0f32;
+const COPY_FEEDBACK_SECS: f64 = 1.8;
 
-    let frame = egui::Frame::none()
-        .fill(Color32::from_rgba_unmultiplied(30, 38, 52, 220))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(66, 86, 114)))
-        .rounding(egui::Rounding::same(6.0))
-        .inner_margin(egui::Margin::symmetric(14.0, 10.0));
-
-    frame.show(ui, |ui| {
-        let measured = measure_node(ui.painter(), &ast, font_size, true, MathStyle::Normal, math_color);
-        let desired = Vec2::new(measured.width + 8.0, measured.height() + 4.0);
-        let avail_w = ui.available_width().max(120.0);
-
-        let paint_fn = |ui: &mut egui::Ui, m: &Measured, sz: Vec2| {
-            let (rect, resp) = ui.allocate_exact_size(sz, egui::Sense::click());
-            let x0 = rect.left() + 4.0;
-            let baseline_y = rect.top() + 2.0 + m.ascent;
-            paint_measured(ui.painter(), m, x0, baseline_y, math_color);
-            if resp.clicked() {
-                ui.output_mut(|o| o.copied_text = raw_latex.to_string());
-            }
-            resp.on_hover_text(format!("LaTeX (klikk for å kopiere):\n{}", raw_latex));
-        };
-
-        if desired.x > avail_w {
-            egui::ScrollArea::horizontal()
-                .id_source(("math_disp_scroll", id_salt))
-                .show(ui, |ui| {
-                    paint_fn(ui, &measured, desired);
-                });
-        } else {
-            paint_fn(ui, &measured, desired);
-        }
-    });
+/// Kopierer tekst til utklippstavlen og lagrer tidspunkt i egui temp-minne
+/// slik at knapper/verktøytips kan vise «✓ Kopiert!» i kort tid.
+pub fn copy_with_feedback(ctx: &egui::Context, id: egui::Id, text: String) {
+    ctx.copy_text(text);
+    let now = ctx.input(|i| i.time);
+    ctx.data_mut(|d| d.insert_temp(id, now));
+    ctx.request_repaint_after(std::time::Duration::from_millis(250));
 }
 
-/// Tegner en kompakt 2D-matteformel direkte inline i en tekstlinje (f.eks. `$\frac{1}{x}$`
-/// eller `$\int \frac{1}{x}\,dx = \ln|x| + C$`).
-fn render_inline_2d_math(ui: &mut egui::Ui, raw_latex: &str, ast: &MathNode) {
-    let math_color = Color32::from_rgb(228, 242, 255);
-    let font_size = 15.5f32;
-    let measured = measure_node(ui.painter(), ast, font_size, false, MathStyle::Normal, math_color);
-    let desired = Vec2::new(measured.width + 4.0, measured.height() + 2.0);
-    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
-    let x0 = rect.left() + 2.0;
-    let baseline_y = rect.top() + 1.0 + measured.ascent;
-    paint_measured(ui.painter(), &measured, x0, baseline_y, math_color);
-    if resp.clicked() {
-        ui.output_mut(|o| o.copied_text = raw_latex.to_string());
+/// Returnerer `true` dersom denne knappen/blokken nylig ble kopiert (innen 1.8 sek).
+pub fn was_recently_copied(ctx: &egui::Context, id: egui::Id) -> bool {
+    let now = ctx.input(|i| i.time);
+    if let Some(t) = ctx.data(|d| d.get_temp::<f64>(id)) {
+        let elapsed = now - t;
+        if elapsed >= 0.0 && elapsed < COPY_FEEDBACK_SECS {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            return true;
+        }
     }
-    resp.on_hover_text(format!("LaTeX (klikk for å kopiere): {}", raw_latex));
+    false
+}
+
+/// Enhetlig skriftstørrelse for brødtekst i chatten (faktisk fontstørrelse, ikke linjehøyde).
+fn chat_body_font_size(ui: &egui::Ui) -> f32 {
+    egui::TextStyle::Body.resolve(ui.style()).size.max(14.5)
+}
+
+/// Tegner en frittstående 2D-matteformel (`$$...$$` / `\[...\]`) helt uten ramme/boks,
+/// rent sentrert på bakgrunnen med ekte Cambria Math + vektor-brøker/integraler/røtter.
+pub fn render_display_math_block(ui: &mut egui::Ui, raw_latex: &str, id_salt: usize) {
+    let ast = parse_latex_math(raw_latex);
+    let math_color = Color32::from_rgb(240, 246, 255);
+    let font_size = (chat_body_font_size(ui) * 1.28).clamp(17.5, 22.0);
+    let measured = measure_node(ui.painter(), &ast, font_size, true, MathStyle::Normal, math_color);
+    let desired = Vec2::new(measured.width + 12.0, measured.height() + 6.0);
+    let avail_w = ui.available_width().max(120.0);
+    let copy_id = ui.make_persistent_id(("math_disp_copy", id_salt));
+
+    let paint_equation = |ui: &mut egui::Ui, m: &Measured, sz: Vec2, center_in_w: Option<f32>| {
+        let alloc_w = center_in_w.map(|w| w.max(sz.x)).unwrap_or(sz.x);
+        let (outer_rect, _) = ui.allocate_exact_size(Vec2::new(alloc_w, sz.y), egui::Sense::hover());
+        let eq_left = if let Some(w) = center_in_w {
+            outer_rect.left() + ((w - sz.x) * 0.5).max(8.0)
+        } else {
+            outer_rect.left() + 8.0
+        };
+        let eq_rect = egui::Rect::from_min_size(Pos2::new(eq_left, outer_rect.top()), sz);
+        let resp = ui.interact(eq_rect, copy_id, egui::Sense::click());
+        let x0 = eq_rect.left() + 6.0;
+        let baseline_y = eq_rect.top() + 3.0 + m.ascent;
+        paint_measured(ui.painter(), m, x0, baseline_y, math_color);
+
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            copy_with_feedback(ui.ctx(), copy_id, raw_latex.to_string());
+        }
+        let copied = was_recently_copied(ui.ctx(), copy_id);
+        let tip = if copied {
+            "✓ Kopiert LaTeX til utklippstavlen!".to_string()
+        } else {
+            format!(
+                "Klikk for å kopiere LaTeX (høyreklikk for flere valg)\n{}",
+                raw_latex
+            )
+        };
+        let resp = resp.on_hover_text(tip);
+        resp.context_menu(|ui| {
+            if ui.button("📋 Kopier LaTeX").clicked() {
+                copy_with_feedback(ui.ctx(), copy_id, raw_latex.to_string());
+                ui.close_menu();
+            }
+            if ui.button("📝 Kopier som tekst").clicked() {
+                copy_with_feedback(ui.ctx(), copy_id, latex_to_unicode(raw_latex));
+                ui.close_menu();
+            }
+        });
+    };
+
+    if desired.x + 16.0 > avail_w {
+        egui::ScrollArea::horizontal()
+            .id_source(("math_disp_scroll", id_salt))
+            .show(ui, |ui| {
+                paint_equation(ui, &measured, desired, None);
+            });
+    } else {
+        paint_equation(ui, &measured, desired, Some(avail_w));
+    }
+}
+
+/// Lettvekts syntaksfarging for kodeblokker (Python, Rust, JS/TS, C/C++, Bash, SQL, m.fl.).
+fn highlight_code_layout_job(code: &str, lang: &str, font_size: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+
+    let mono = FontId::monospace(font_size);
+    let base_fmt = egui::TextFormat {
+        font_id: mono.clone(),
+        color: Color32::from_rgb(226, 232, 242),
+        ..Default::default()
+    };
+    let comment_fmt = egui::TextFormat {
+        font_id: mono.clone(),
+        color: Color32::from_rgb(122, 150, 132),
+        ..Default::default()
+    };
+    let string_fmt = egui::TextFormat {
+        font_id: mono.clone(),
+        color: Color32::from_rgb(226, 186, 128),
+        ..Default::default()
+    };
+    let kw_fmt = egui::TextFormat {
+        font_id: mono.clone(),
+        color: Color32::from_rgb(190, 150, 248),
+        ..Default::default()
+    };
+    let num_fmt = egui::TextFormat {
+        font_id: mono,
+        color: Color32::from_rgb(138, 206, 238),
+        ..Default::default()
+    };
+
+    let lang_l = lang.trim().to_ascii_lowercase();
+    let hash_comments = matches!(
+        lang_l.as_str(),
+        "" | "py" | "python" | "python3" | "sh" | "bash" | "zsh" | "ps1" | "powershell" | "yaml" | "yml" | "toml" | "r"
+    );
+    let slash_comments = matches!(
+        lang_l.as_str(),
+        "rs" | "rust" | "c" | "cpp" | "c++" | "h" | "hpp" | "js" | "jsx" | "ts" | "tsx" | "java" | "cs" | "csharp" | "go" | "swift" | "kotlin" | "jsonc"
+    );
+    let sql_comments = lang_l == "sql";
+
+    for (line_idx, line) in code.split('\n').enumerate() {
+        if line_idx > 0 {
+            job.append("\n", 0.0, base_fmt.clone());
+        }
+        let bytes = line.as_bytes();
+        let n = bytes.len();
+        let mut i = 0usize;
+        let mut plain_start = 0usize;
+
+        let flush_plain = |job: &mut egui::text::LayoutJob, s: &str, start: usize, end: usize| {
+            if end > start {
+                job.append(&s[start..end], 0.0, base_fmt.clone());
+            }
+        };
+
+        while i < n {
+            let b = bytes[i];
+
+            // Linjekommentarer
+            if (hash_comments && b == b'#')
+                || (slash_comments && b == b'/' && i + 1 < n && bytes[i + 1] == b'/')
+                || (sql_comments && b == b'-' && i + 1 < n && bytes[i + 1] == b'-')
+            {
+                flush_plain(&mut job, line, plain_start, i);
+                job.append(&line[i..], 0.0, comment_fmt.clone());
+                plain_start = n;
+                break;
+            }
+
+            // Strenger ("..." eller '...')
+            if b == b'"' || b == b'\'' {
+                let quote = b;
+                let mut j = i + 1;
+                while j < n {
+                    if bytes[j] == b'\\' && j + 1 < n {
+                        j += 2;
+                        continue;
+                    }
+                    if bytes[j] == quote {
+                        j += 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                flush_plain(&mut job, line, plain_start, i);
+                job.append(&line[i..j], 0.0, string_fmt.clone());
+                i = j;
+                plain_start = j;
+                continue;
+            }
+
+            // Nøkkelord / identifikatorer
+            if b.is_ascii_alphabetic() || b == b'_' {
+                let start = i;
+                while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &line[start..i];
+                if is_code_keyword(word) {
+                    flush_plain(&mut job, line, plain_start, start);
+                    job.append(word, 0.0, kw_fmt.clone());
+                    plain_start = i;
+                }
+                continue;
+            }
+
+            // Tallkonstanter (ikke del av identifikator)
+            if b.is_ascii_digit()
+                && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            {
+                let start = i;
+                while i < n
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_')
+                {
+                    i += 1;
+                }
+                flush_plain(&mut job, line, plain_start, start);
+                job.append(&line[start..i], 0.0, num_fmt.clone());
+                plain_start = i;
+                continue;
+            }
+
+            // Hopp over ett UTF-8 tegn trygt
+            let ch = line[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+        }
+        flush_plain(&mut job, line, plain_start, n);
+    }
+
+    job
+}
+
+fn is_code_keyword(w: &str) -> bool {
+    matches!(
+        w,
+        "def"
+            | "class"
+            | "import"
+            | "from"
+            | "as"
+            | "return"
+            | "if"
+            | "elif"
+            | "else"
+            | "for"
+            | "while"
+            | "in"
+            | "not"
+            | "and"
+            | "or"
+            | "try"
+            | "except"
+            | "finally"
+            | "raise"
+            | "with"
+            | "pass"
+            | "break"
+            | "continue"
+            | "yield"
+            | "lambda"
+            | "None"
+            | "True"
+            | "False"
+            | "fn"
+            | "let"
+            | "mut"
+            | "pub"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "trait"
+            | "match"
+            | "use"
+            | "mod"
+            | "const"
+            | "static"
+            | "where"
+            | "async"
+            | "await"
+            | "function"
+            | "var"
+            | "int"
+            | "float"
+            | "double"
+            | "void"
+            | "bool"
+            | "char"
+            | "auto"
+            | "self"
+            | "Self"
+            | "true"
+            | "false"
+            | "null"
+            | "SELECT"
+            | "FROM"
+            | "WHERE"
+            | "JOIN"
+    )
+}
+
+/// Tegner en fullbredde kodeblokk med egen topp-linje (språk + «Kopier kode»-knapp),
+/// horisontal rulling uten ødelagt innrykk, syntaksfarging og full tekstmerking (drag + Ctrl+A/C).
+fn render_code_block(
+    ui: &mut egui::Ui,
+    lang: &str,
+    code: &str,
+    block_salt: usize,
+    is_streaming: bool,
+) {
+    let avail_w = ui.available_width().max(220.0);
+    let code_font_size = (chat_body_font_size(ui) - 1.2).max(12.5);
+    let copy_id = ui.make_persistent_id(("code_copy_btn", block_salt));
+    let copied = was_recently_copied(ui.ctx(), copy_id);
+
+    let outer = egui::Frame::none()
+        .fill(Color32::from_rgb(18, 20, 26))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 58, 72)))
+        .rounding(egui::Rounding::same(6.0))
+        .inner_margin(egui::Margin::same(0.0));
+
+    outer.show(ui, |ui| {
+        ui.set_min_width(avail_w);
+        ui.set_max_width(avail_w);
+        ui.spacing_mut().item_spacing.y = 0.0;
+
+        // Topp-linje med språk-merkelapp og tydelig Kopier-knapp
+        let header_frame = egui::Frame::none()
+            .fill(Color32::from_rgb(28, 32, 42))
+            .rounding(egui::Rounding {
+                nw: 6.0,
+                ne: 6.0,
+                sw: 0.0,
+                se: 0.0,
+            })
+            .inner_margin(egui::Margin::symmetric(10.0, 5.0));
+
+        header_frame.show(ui, |ui| {
+            ui.set_min_width((avail_w - 20.0).max(120.0));
+            ui.horizontal(|ui| {
+                let badge = if lang.trim().is_empty() {
+                    "kode"
+                } else {
+                    lang.trim()
+                };
+                ui.label(
+                    egui::RichText::new(badge)
+                        .color(Color32::from_rgb(142, 184, 236))
+                        .size(12.0)
+                        .monospace(),
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let btn_text = if copied {
+                        egui::RichText::new("✓ Kopiert!")
+                            .color(Color32::from_rgb(100, 235, 145))
+                            .size(12.0)
+                            .strong()
+                    } else {
+                        egui::RichText::new("📋 Kopier kode")
+                            .color(Color32::from_rgb(218, 226, 238))
+                            .size(12.0)
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(btn_text)
+                                .fill(Color32::from_rgb(40, 46, 60))
+                                .stroke(Stroke::new(0.8_f32, Color32::from_rgb(72, 82, 102)))
+                                .rounding(egui::Rounding::same(4.0)),
+                        )
+                        .on_hover_text("Kopier ren kode uten markdown-merker")
+                        .clicked()
+                    {
+                        copy_with_feedback(ui.ctx(), copy_id, code.to_string());
+                    }
+                });
+            });
+        });
+
+        // Tynn skillelinje mellom topp-linje og kode
+        let sep_rect = ui.allocate_space(Vec2::new(avail_w, 1.0)).1;
+        ui.painter().line_segment(
+            [sep_rect.left_center(), sep_rect.right_center()],
+            Stroke::new(1.0_f32, Color32::from_rgb(46, 52, 66)),
+        );
+
+        // Kodekropp med horisontal rulling + full drag-select / Ctrl+A / Ctrl+C
+        let body_frame = egui::Frame::none().inner_margin(egui::Margin::symmetric(10.0, 8.0));
+        body_frame.show(ui, |ui| {
+            let inner_w = (avail_w - 20.0).max(120.0);
+            egui::ScrollArea::horizontal()
+                .id_source(("code_hscroll", block_salt))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let lang_owned = lang.to_string();
+                    let mut layouter = |ui: &egui::Ui, s: &str, _wrap_w: f32| {
+                        let job = highlight_code_layout_job(s, &lang_owned, code_font_size);
+                        ui.fonts(|f| f.layout_job(job))
+                    };
+                    if is_streaming {
+                        let job = highlight_code_layout_job(code, lang, code_font_size);
+                        ui.add(egui::Label::new(job).extend().selectable(false));
+                    } else {
+                        // `&str` gir skrivebeskyttet TextEdit med ekte musemerking, Ctrl+A og Ctrl+C!
+                        let mut read_only_slice: &str = code;
+                        let rows = code.lines().count().max(1);
+                        let resp = ui.add(
+                            egui::TextEdit::multiline(&mut read_only_slice)
+                                .id_source(("code_edit", block_salt))
+                                .frame(false)
+                                .desired_width(inner_w)
+                                .desired_rows(rows)
+                                .layouter(&mut layouter),
+                        );
+                        resp.context_menu(|ui| {
+                            if ui.button("📋 Kopier all kode").clicked() {
+                                copy_with_feedback(ui.ctx(), copy_id, code.to_string());
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                });
+        });
+    });
 }
 
 /// Formaterer enkel inline-matte med ekte Cambria Math kursive variabler (𝑥, 𝑦, 𝐶)
@@ -3075,13 +3778,20 @@ fn has_rich_math_or_code_markup(s: &str) -> bool {
         || s.contains(r"\begin{")
         || s.contains("```")
         || s.contains("**")
+        || s.contains('*')
         || s.contains('`')
+        || s.contains("# ")
+        || s.contains("\n- ")
+        || s.starts_with("- ")
+        || s.contains("\n---")
 }
 
 /// Rendrer en hel chat-melding i egui:
-/// - Når `render_math == true`: viser LaTeX-formler som ekte 2D matematiske symboler,
-///   brøker, integraler, summer, røtter og matriser, samt pene kodeblokker og fet tekst.
-/// - Når `render_math == false`: viser original uendret råtekst.
+/// - Når `render_math == true`: viser LaTeX-formler som rammeløse, grunnlinje-justerte
+///   2D matematiske symboler, brøker, integraler, summer, røtter og matriser, samt
+///   overskrifter, lister og fullbredde kodeblokker med «Kopier kode»-knapp.
+/// - Når `render_math == false`: viser rå LaTeX-tekst uendret, men bevarer ryddige
+///   kodeblokker med «Kopier kode»-knapp og merkbar tekst.
 pub fn render_chat_message(
     ui: &mut egui::Ui,
     msg: &str,
@@ -3089,28 +3799,97 @@ pub fn render_chat_message(
     streaming_suffix: Option<&str>,
     msg_id: usize,
 ) {
-    if !render_math || !has_rich_math_or_code_markup(msg) {
-        if let Some(suf) = streaming_suffix {
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(format!("{} {}", msg, suf)).color(Color32::WHITE),
-                )
-                .wrap(),
-            );
-        } else {
-            ui.add(
-                egui::Label::new(egui::RichText::new(msg).color(Color32::WHITE))
-                    .wrap()
-                    .selectable(true),
-            );
+    let body_size = chat_body_font_size(ui);
+    let is_streaming = streaming_suffix.is_some();
+
+    if !render_math {
+        // Vis rå LaTeX, men gi likevel fullbredde kodeblokker med «Kopier kode»-knapp!
+        if msg.contains("```") {
+            let blocks = parse_code_blocks_only(msg);
+            let last_idx = blocks.len().saturating_sub(1);
+            for (b_idx, block) in blocks.into_iter().enumerate() {
+                let is_last = b_idx == last_idx;
+                match block {
+                    MessageBlock::CodeBlock { lang, code } => {
+                        ui.add_space(4.0);
+                        render_code_block(
+                            ui,
+                            &lang,
+                            &code,
+                            msg_id.wrapping_mul(1009) ^ b_idx,
+                            is_streaming,
+                        );
+                        ui.add_space(5.0);
+                    }
+                    MessageBlock::Paragraph(spans) => {
+                        let raw_txt = spans_to_markdown_text(&spans);
+                        let display = if is_last {
+                            if let Some(suf) = streaming_suffix {
+                                format!("{} {}", raw_txt, suf)
+                            } else {
+                                raw_txt
+                            }
+                        } else {
+                            raw_txt
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(display)
+                                    .size(body_size)
+                                    .color(Color32::from_rgb(236, 240, 246)),
+                            )
+                            .wrap()
+                            .selectable(!is_streaming),
+                        );
+                        if !is_last {
+                            ui.add_space(4.0);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return;
         }
+
+        let display = if let Some(suf) = streaming_suffix {
+            format!("{} {}", msg, suf)
+        } else {
+            msg.to_string()
+        };
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(display)
+                    .size(body_size)
+                    .color(Color32::from_rgb(236, 240, 246)),
+            )
+            .wrap()
+            .selectable(!is_streaming),
+        );
+        return;
+    }
+
+    if !has_rich_math_or_code_markup(msg) {
+        let display = if let Some(suf) = streaming_suffix {
+            format!("{} {}", msg, suf)
+        } else {
+            msg.to_string()
+        };
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(display)
+                    .size(body_size)
+                    .color(Color32::from_rgb(236, 240, 246)),
+            )
+            .wrap()
+            .selectable(!is_streaming),
+        );
         return;
     }
 
     let blocks = parse_message_blocks(msg);
     if blocks.is_empty() {
         if let Some(suf) = streaming_suffix {
-            ui.label(egui::RichText::new(suf).color(Color32::WHITE));
+            ui.label(egui::RichText::new(suf).size(body_size).color(Color32::WHITE));
         }
         return;
     }
@@ -3118,39 +3897,12 @@ pub fn render_chat_message(
     let last_idx = blocks.len().saturating_sub(1);
     for (b_idx, block) in blocks.into_iter().enumerate() {
         let is_last_block = b_idx == last_idx;
+        let block_salt = msg_id.wrapping_mul(997) ^ b_idx.wrapping_mul(31);
         match block {
             MessageBlock::CodeBlock { lang, code } => {
-                egui::Frame::none()
-                    .fill(Color32::from_rgb(22, 24, 30))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 62, 74)))
-                    .rounding(egui::Rounding::same(5.0))
-                    .inner_margin(egui::Margin::symmetric(10.0, 8.0))
-                    .show(ui, |ui| {
-                        if !lang.is_empty() {
-                            ui.label(
-                                egui::RichText::new(lang)
-                                    .color(Color32::from_rgb(130, 175, 225))
-                                    .small()
-                                    .monospace(),
-                            );
-                        }
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(code)
-                                    .color(Color32::from_rgb(225, 232, 240))
-                                    .monospace(),
-                            )
-                            .wrap()
-                            .selectable(streaming_suffix.is_none()),
-                        );
-                    });
                 ui.add_space(4.0);
-            }
-
-            MessageBlock::DisplayMath { raw_latex } => {
-                ui.add_space(3.0);
-                render_display_math_block(ui, &raw_latex, msg_id.wrapping_mul(997) ^ b_idx);
-                ui.add_space(4.0);
+                render_code_block(ui, &lang, &code, block_salt, is_streaming);
+                ui.add_space(6.0);
                 if is_last_block {
                     if let Some(suf) = streaming_suffix {
                         ui.label(egui::RichText::new(suf).color(Color32::from_rgb(255, 215, 0)));
@@ -3158,209 +3910,804 @@ pub fn render_chat_message(
                 }
             }
 
-            MessageBlock::Paragraph(spans) => {
-                // Sjekk om noen inline-matte i avsnittet trenger ekte 2D-tegning (brøk/integral/rot/sum)
-                let parsed_inline: Vec<(InlineSpan, Option<MathNode>)> = spans
-                    .into_iter()
-                    .map(|sp| match sp {
-                        InlineSpan::InlineMath { ref raw_latex } => {
-                            let ast = parse_latex_math(raw_latex);
-                            (sp, Some(ast))
-                        }
-                        other => (other, None),
-                    })
-                    .collect();
-
-                let has_2d_inline = parsed_inline
-                    .iter()
-                    .any(|(_, ast)| ast.as_ref().map(needs_2d_rendering).unwrap_or(false));
-
-                if !has_2d_inline {
-                    // Alt kan rendres i én sømløs, 100 % merkbar LayoutJob med Cambria Math for matte!
-                    let mut job = egui::text::LayoutJob::default();
-                    let body_size = ui.text_style_height(&egui::TextStyle::Body).max(14.0);
-                    let normal_fmt = egui::TextFormat {
-                        font_id: FontId::proportional(body_size),
-                        color: Color32::WHITE,
-                        ..Default::default()
-                    };
-                    let bold_fmt = egui::TextFormat {
-                        font_id: FontId::proportional(body_size),
-                        color: Color32::from_rgb(255, 255, 255),
-                        underline: Stroke::NONE,
-                        ..Default::default()
-                    };
-                    let code_fmt = egui::TextFormat {
-                        font_id: FontId::monospace((body_size - 0.5).max(12.5)),
-                        color: Color32::from_rgb(175, 225, 255),
-                        background: Color32::from_rgb(36, 40, 50),
-                        ..Default::default()
-                    };
-                    let math_fmt = egui::TextFormat {
-                        font_id: FontId::new(body_size + 1.0, math_font_family()),
-                        color: Color32::from_rgb(228, 242, 255),
-                        ..Default::default()
-                    };
-
-                    for (sp, ast_opt) in &parsed_inline {
-                        match sp {
-                            InlineSpan::Text(t) => job.append(t, 0.0, normal_fmt.clone()),
-                            InlineSpan::Bold(t) => {
-                                let mut bf = bold_fmt.clone();
-                                bf.color = Color32::from_rgb(245, 250, 255);
-                                bf.extra_letter_spacing = 0.2;
-                                job.append(t, 0.0, bf);
-                            }
-                            InlineSpan::InlineCode(c) => {
-                                job.append(&format!(" {} ", c), 0.0, code_fmt.clone());
-                            }
-                            InlineSpan::InlineMath { raw_latex } => {
-                                let uni = ast_opt
-                                    .as_ref()
-                                    .map(|a| {
-                                        let s = math_node_to_styled_unicode(a, MathStyle::Normal);
-                                        collapse_spaces(&s)
-                                    })
-                                    .unwrap_or_else(|| latex_to_unicode(raw_latex));
-                                job.append(&uni, 0.0, math_fmt.clone());
-                            }
-                        }
+            MessageBlock::DisplayMath { raw_latex } => {
+                ui.add_space(6.0);
+                render_display_math_block(ui, &raw_latex, block_salt);
+                ui.add_space(6.0);
+                if is_last_block {
+                    if let Some(suf) = streaming_suffix {
+                        ui.label(egui::RichText::new(suf).color(Color32::from_rgb(255, 215, 0)));
                     }
-
-                    if is_last_block {
-                        if let Some(suf) = streaming_suffix {
-                            job.append(&format!(" {}", suf), 0.0, normal_fmt);
-                        }
-                    }
-
-                    ui.add(
-                        egui::Label::new(job)
-                            .wrap()
-                            .selectable(streaming_suffix.is_none()),
-                    );
-                } else {
-                    // Avsnittet inneholder 2D inline-matte (f.eks. `$\frac{1}{x}$` eller `$\int ...$`):
-                    // Del tekst på linjeskift og render hver linje i en tett, sentrert horizontal_wrapped!
-                    render_paragraph_with_2d_inline(
-                        ui,
-                        &parsed_inline,
-                        if is_last_block { streaming_suffix } else { None },
-                    );
                 }
+            }
+
+            MessageBlock::Rule => {
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+            }
+
+            MessageBlock::Heading { level, spans } => {
+                if b_idx > 0 {
+                    ui.add_space(6.0);
+                }
+                let scale = match level {
+                    1 => 1.30,
+                    2 => 1.18,
+                    3 => 1.09,
+                    _ => 1.03,
+                };
+                let heading_size = body_size * scale;
+                render_inline_spans_block(
+                    ui,
+                    &spans,
+                    heading_size,
+                    true,
+                    if is_last_block { streaming_suffix } else { None },
+                    block_salt,
+                );
+                ui.add_space(3.0);
+            }
+
+            MessageBlock::Paragraph(spans) => {
+                render_inline_spans_block(
+                    ui,
+                    &spans,
+                    body_size,
+                    false,
+                    if is_last_block { streaming_suffix } else { None },
+                    block_salt,
+                );
                 if !is_last_block {
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                 }
             }
         }
     }
 }
 
+fn render_inline_spans_block(
+    ui: &mut egui::Ui,
+    spans: &[InlineSpan],
+    base_size: f32,
+    is_heading: bool,
+    streaming_suffix: Option<&str>,
+    block_salt: usize,
+) {
+    let parsed_inline: Vec<(InlineSpan, Option<MathNode>)> = spans
+        .iter()
+        .cloned()
+        .map(|sp| match sp {
+            InlineSpan::InlineMath { ref raw_latex } => {
+                let ast = parse_latex_math(raw_latex);
+                (sp, Some(ast))
+            }
+            other => (other, None),
+        })
+        .collect();
+
+    let has_2d_inline = parsed_inline
+        .iter()
+        .any(|(_, ast)| ast.as_ref().map(needs_2d_rendering).unwrap_or(false));
+
+    let is_streaming = streaming_suffix.is_some();
+
+    if !has_2d_inline {
+        let mut job = egui::text::LayoutJob::default();
+        let text_color = if is_heading {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(232, 237, 244)
+        };
+        let normal_fmt = egui::TextFormat {
+            font_id: FontId::proportional(base_size),
+            color: text_color,
+            ..Default::default()
+        };
+        let bold_fmt = egui::TextFormat {
+            font_id: FontId::proportional(base_size),
+            color: Color32::WHITE,
+            extra_letter_spacing: 0.25,
+            ..Default::default()
+        };
+        let italic_fmt = egui::TextFormat {
+            font_id: FontId::proportional(base_size),
+            color: Color32::from_rgb(225, 234, 246),
+            italics: true,
+            ..Default::default()
+        };
+        let code_fmt = egui::TextFormat {
+            font_id: FontId::monospace((base_size - 1.0).max(12.0)),
+            color: Color32::from_rgb(178, 224, 255),
+            background: Color32::from_rgb(36, 42, 54),
+            ..Default::default()
+        };
+        let math_fmt = egui::TextFormat {
+            font_id: FontId::new(base_size * 1.03, math_font_family()),
+            color: Color32::from_rgb(238, 245, 255),
+            ..Default::default()
+        };
+
+        for (idx, (sp, ast_opt)) in parsed_inline.iter().enumerate() {
+            match sp {
+                InlineSpan::Text(t) => {
+                    // Fjern tilfeldig løst mellomrom rett etter matte før punktum/komma (f.eks. "$x$ .")
+                    let cleaned = if idx > 0
+                        && matches!(parsed_inline[idx - 1].0, InlineSpan::InlineMath { .. })
+                    {
+                        trim_stray_space_before_punct(t)
+                    } else {
+                        t.as_str()
+                    };
+                    let fmt = if is_heading {
+                        bold_fmt.clone()
+                    } else {
+                        normal_fmt.clone()
+                    };
+                    job.append(cleaned, 0.0, fmt);
+                }
+                InlineSpan::Bold(t) => job.append(t, 0.0, bold_fmt.clone()),
+                InlineSpan::Italic(t) => job.append(t, 0.0, italic_fmt.clone()),
+                InlineSpan::InlineCode(c) => {
+                    job.append(&format!(" {} ", c), 0.0, code_fmt.clone());
+                }
+                InlineSpan::InlineMath { raw_latex } => {
+                    let uni = ast_opt
+                        .as_ref()
+                        .map(|a| {
+                            let s = math_node_to_styled_unicode(a, MathStyle::Normal);
+                            collapse_spaces(&s)
+                        })
+                        .unwrap_or_else(|| latex_to_unicode(raw_latex));
+                    job.append(&uni, 0.0, math_fmt.clone());
+                }
+            }
+        }
+
+        if let Some(suf) = streaming_suffix {
+            job.append(&format!(" {}", suf), 0.0, normal_fmt);
+        }
+
+        let resp = ui.add(
+            egui::Label::new(job)
+                .wrap()
+                .selectable(!is_streaming),
+        );
+        if !is_streaming {
+            let para_id = ui.make_persistent_id(("para_ctx", block_salt));
+            resp.context_menu(|ui| {
+                if ui.button("📋 Kopier avsnitt").clicked() {
+                    copy_with_feedback(ui.ctx(), para_id, spans_to_markdown_text(spans));
+                    ui.close_menu();
+                }
+                if ui.button("📝 Kopier som ren tekst").clicked() {
+                    copy_with_feedback(ui.ctx(), para_id, spans_to_plain_text(spans));
+                    ui.close_menu();
+                }
+            });
+        }
+    } else {
+        render_paragraph_with_2d_inline(
+            ui,
+            spans,
+            &parsed_inline,
+            base_size,
+            is_heading,
+            streaming_suffix,
+            block_salt,
+        );
+    }
+}
+
+fn is_closing_punct_char(c: char) -> bool {
+    matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '»' | '”')
+}
+
+fn is_opening_punct_char(c: char) -> bool {
+    matches!(c, '(' | '[' | '«' | '“')
+}
+
+/// Fjerner et enkelt feilplassert mellomrom mellom inline-matte og tegnsetting (f.eks. `$x$ .` -> `$x$.`),
+/// men bevarer ellipse (`...`) og vanlig tekst.
+fn trim_stray_space_before_punct(s: &str) -> &str {
+    if let Some(after_sp) = s.strip_prefix(' ') {
+        if let Some(first) = after_sp.chars().next() {
+            if is_closing_punct_char(first) && !after_sp.starts_with("...") {
+                return after_sp;
+            }
+        }
+    }
+    s
+}
+
+#[derive(Clone, Copy)]
+enum InlineRunStyle {
+    Normal,
+    Bold,
+    Italic,
+    InlineCode,
+    SimpleMath,
+}
+
+enum InlineAtom {
+    Text {
+        text: String,
+        style: InlineRunStyle,
+        width: f32,
+        is_space: bool,
+    },
+    Math2D {
+        raw_latex: String,
+        measured: Measured,
+        pad_l: f32,
+        pad_r: f32,
+    },
+}
+
+impl InlineAtom {
+    fn total_width(&self) -> f32 {
+        match self {
+            InlineAtom::Text { width, .. } => *width,
+            InlineAtom::Math2D {
+                measured,
+                pad_l,
+                pad_r,
+                ..
+            } => measured.width + *pad_l + *pad_r,
+        }
+    }
+
+    fn is_space(&self) -> bool {
+        matches!(self, InlineAtom::Text { is_space: true, .. })
+    }
+}
+
+enum LineSegment {
+    TextRun {
+        job: egui::text::LayoutJob,
+        galley: Arc<egui::Galley>,
+        ascent: f32,
+        descent: f32,
+        width: f32,
+    },
+    Math2D {
+        raw_latex: String,
+        measured: Measured,
+        pad_l: f32,
+        pad_r: f32,
+    },
+}
+
+fn make_inline_text_format(
+    style: InlineRunStyle,
+    base_size: f32,
+    is_heading: bool,
+) -> egui::TextFormat {
+    match style {
+        InlineRunStyle::Normal => egui::TextFormat {
+            font_id: FontId::proportional(base_size),
+            color: if is_heading {
+                Color32::WHITE
+            } else {
+                Color32::from_rgb(232, 237, 244)
+            },
+            extra_letter_spacing: if is_heading { 0.25 } else { 0.0 },
+            ..Default::default()
+        },
+        InlineRunStyle::Bold => egui::TextFormat {
+            font_id: FontId::proportional(base_size),
+            color: Color32::WHITE,
+            extra_letter_spacing: 0.25,
+            ..Default::default()
+        },
+        InlineRunStyle::Italic => egui::TextFormat {
+            font_id: FontId::proportional(base_size),
+            color: Color32::from_rgb(225, 234, 246),
+            italics: true,
+            ..Default::default()
+        },
+        InlineRunStyle::InlineCode => egui::TextFormat {
+            font_id: FontId::monospace((base_size - 1.0).max(12.0)),
+            color: Color32::from_rgb(178, 224, 255),
+            background: Color32::from_rgb(36, 42, 54),
+            ..Default::default()
+        },
+        InlineRunStyle::SimpleMath => egui::TextFormat {
+            font_id: FontId::new(base_size * 1.03, math_font_family()),
+            color: Color32::from_rgb(238, 245, 255),
+            ..Default::default()
+        },
+    }
+}
+
+/// Deler tekst i alternerende (ikke-mellomrom, mellomrom) deler, slik at tegnsetting
+/// rett etter inline-matte forblir uløselig festet til matten uten linjebrudd eller glippe.
+fn split_words_and_spaces(s: &str) -> Vec<(&str, bool)> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        let is_sp = bytes[i] == b' ' || bytes[i] == b'\t';
+        let start = i;
+        if is_sp {
+            while i < n && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                i += 1;
+            }
+        } else {
+            while i < n && bytes[i] != b' ' && bytes[i] != b'\t' {
+                let ch = s[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
+        }
+        out.push((&s[start..i], is_sp));
+    }
+    out
+}
+
+/// Tegner et avsnitt med 2D inline-matte (f.eks. `$\frac{s\sqrt{2}}{2}$`, `$2R > s\sqrt{2}$`)
+/// med eksakt sub-piksel grunnlinje-justering mellom brødtekst, tegnsetting og 2D-matte,
+/// stram tegnsetting uten flytende punktum, og sammenhengende merkbar tekst mellom formlene!
 fn render_paragraph_with_2d_inline(
     ui: &mut egui::Ui,
+    original_spans: &[InlineSpan],
     parsed_inline: &[(InlineSpan, Option<MathNode>)],
+    base_size: f32,
+    is_heading: bool,
     streaming_suffix: Option<&str>,
+    block_salt: usize,
 ) {
-    // Del opp i visuelle linjer på eksplisitte `\n` i tekst-spans
-    let mut lines: Vec<Vec<(InlineSpan, Option<MathNode>)>> = vec![Vec::new()];
+    let avail_w = ui.available_width().max(120.0);
+    let is_streaming = streaming_suffix.is_some();
+    let inline_math_size = base_size * 1.03;
+    let math_color = Color32::from_rgb(238, 245, 255);
+
+    // Mål eksakte brødtekst-metrikker for minimum linjehøyde og grunnlinje
+    let body_probe = ui.painter().layout_no_wrap(
+        "Hg".to_string(),
+        FontId::proportional(base_size),
+        Color32::WHITE,
+    );
+    let body_h = body_probe.size().y;
+    let body_ascent = galley_baseline_y(&body_probe, 0.78);
+    let body_descent = (body_h - body_ascent).max(2.0);
+
+    // 1. Del opp på eksplisitte `\n` i tekst-spans
+    let mut hard_lines: Vec<Vec<(InlineSpan, Option<MathNode>)>> = vec![Vec::new()];
     for (sp, ast) in parsed_inline {
         if let InlineSpan::Text(t) = sp {
             let mut parts = t.split('\n').peekable();
             while let Some(part) = parts.next() {
                 if !part.is_empty() {
-                    lines
+                    hard_lines
                         .last_mut()
                         .unwrap()
                         .push((InlineSpan::Text(part.to_string()), None));
                 }
                 if parts.peek().is_some() {
-                    lines.push(Vec::new());
+                    hard_lines.push(Vec::new());
                 }
             }
         } else {
-            lines.last_mut().unwrap().push((sp.clone(), ast.clone()));
+            hard_lines.last_mut().unwrap().push((sp.clone(), ast.clone()));
         }
     }
 
-    let last_line_idx = lines.len().saturating_sub(1);
-    let body_size = ui.text_style_height(&egui::TextStyle::Body).max(14.0);
+    let last_hard_idx = hard_lines.len().saturating_sub(1);
+    let mut visual_line_counter = 0usize;
 
-    for (li, line_items) in lines.into_iter().enumerate() {
-        let prev_spacing = ui.spacing().item_spacing;
-        ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.style_mut().spacing.item_spacing = Vec2::new(0.0, 4.0);
-            for (sp, ast_opt) in line_items {
-                match sp {
-                    InlineSpan::Text(t) => {
-                        // Splitt per ord slik at linjebryting skjer naturlig rundt inline 2D-matte
-                        for chunk in split_preserving_spaces(&t) {
-                            ui.label(egui::RichText::new(chunk).color(Color32::WHITE));
-                        }
+    for (h_idx, line_spans) in hard_lines.into_iter().enumerate() {
+        // 2. Konverter til målte InlineAtom-elementer
+        let mut atoms: Vec<InlineAtom> = Vec::new();
+        for (s_idx, (sp, ast_opt)) in line_spans.iter().enumerate() {
+            match sp {
+                InlineSpan::Text(t) => {
+                    let cleaned = if s_idx > 0
+                        && matches!(line_spans[s_idx - 1].0, InlineSpan::InlineMath { .. })
+                    {
+                        trim_stray_space_before_punct(t)
+                    } else {
+                        t.as_str()
+                    };
+                    let fmt = make_inline_text_format(InlineRunStyle::Normal, base_size, is_heading);
+                    for (tok, is_sp) in split_words_and_spaces(cleaned) {
+                        let w = measure_text_width(ui, tok, &fmt);
+                        atoms.push(InlineAtom::Text {
+                            text: tok.to_string(),
+                            style: InlineRunStyle::Normal,
+                            width: w,
+                            is_space: is_sp,
+                        });
                     }
-                    InlineSpan::Bold(t) => {
-                        for chunk in split_preserving_spaces(&t) {
-                            ui.label(
-                                egui::RichText::new(chunk)
-                                    .color(Color32::WHITE)
-                                    .strong(),
-                            );
-                        }
+                }
+                InlineSpan::Bold(t) => {
+                    let fmt = make_inline_text_format(InlineRunStyle::Bold, base_size, is_heading);
+                    for (tok, is_sp) in split_words_and_spaces(t) {
+                        let w = measure_text_width(ui, tok, &fmt);
+                        atoms.push(InlineAtom::Text {
+                            text: tok.to_string(),
+                            style: InlineRunStyle::Bold,
+                            width: w,
+                            is_space: is_sp,
+                        });
                     }
-                    InlineSpan::InlineCode(c) => {
-                        ui.label(
-                            egui::RichText::new(format!(" {} ", c))
-                                .color(Color32::from_rgb(175, 225, 255))
-                                .background_color(Color32::from_rgb(36, 40, 50))
-                                .monospace(),
+                }
+                InlineSpan::Italic(t) => {
+                    let fmt = make_inline_text_format(InlineRunStyle::Italic, base_size, is_heading);
+                    for (tok, is_sp) in split_words_and_spaces(t) {
+                        let w = measure_text_width(ui, tok, &fmt);
+                        atoms.push(InlineAtom::Text {
+                            text: tok.to_string(),
+                            style: InlineRunStyle::Italic,
+                            width: w,
+                            is_space: is_sp,
+                        });
+                    }
+                }
+                InlineSpan::InlineCode(c) => {
+                    let txt = format!(" {} ", c);
+                    let fmt =
+                        make_inline_text_format(InlineRunStyle::InlineCode, base_size, is_heading);
+                    let w = measure_text_width(ui, &txt, &fmt);
+                    atoms.push(InlineAtom::Text {
+                        text: txt,
+                        style: InlineRunStyle::InlineCode,
+                        width: w,
+                        is_space: false,
+                    });
+                }
+                InlineSpan::InlineMath { raw_latex } => {
+                    let ast = ast_opt
+                        .clone()
+                        .unwrap_or_else(|| parse_latex_math(raw_latex));
+                    if needs_2d_rendering(&ast) {
+                        let measured = measure_node(
+                            ui.painter(),
+                            &ast,
+                            inline_math_size,
+                            false,
+                            MathStyle::Normal,
+                            math_color,
                         );
+                        atoms.push(InlineAtom::Math2D {
+                            raw_latex: raw_latex.clone(),
+                            measured,
+                            pad_l: 1.5,
+                            pad_r: 1.5,
+                        });
+                    } else {
+                        let uni = collapse_spaces(&math_node_to_styled_unicode(
+                            &ast,
+                            MathStyle::Normal,
+                        ));
+                        let fmt = make_inline_text_format(
+                            InlineRunStyle::SimpleMath,
+                            base_size,
+                            is_heading,
+                        );
+                        let w = measure_text_width(ui, &uni, &fmt);
+                        atoms.push(InlineAtom::Text {
+                            text: uni,
+                            style: InlineRunStyle::SimpleMath,
+                            width: w,
+                            is_space: false,
+                        });
                     }
-                    InlineSpan::InlineMath { raw_latex } => {
-                        let ast = ast_opt.unwrap_or_else(|| parse_latex_math(&raw_latex));
-                        if needs_2d_rendering(&ast) {
-                            render_inline_2d_math(ui, &raw_latex, &ast);
-                        } else {
-                            let uni =
-                                collapse_spaces(&math_node_to_styled_unicode(&ast, MathStyle::Normal));
-                            ui.label(
-                                egui::RichText::new(uni)
-                                    .font(FontId::new(body_size + 1.0, math_font_family()))
-                                    .color(Color32::from_rgb(228, 242, 255)),
+                }
+            }
+        }
+
+        if h_idx == last_hard_idx {
+            if let Some(suf) = streaming_suffix {
+                let txt = format!(" {}", suf);
+                let fmt = make_inline_text_format(InlineRunStyle::Normal, base_size, is_heading);
+                let w = measure_text_width(ui, &txt, &fmt);
+                atoms.push(InlineAtom::Text {
+                    text: txt,
+                    style: InlineRunStyle::Normal,
+                    width: w,
+                    is_space: false,
+                });
+            }
+        }
+
+        // Juster tight padding rundt 2D-matte inntil tegnsetting (ingen glippe før `.`, `,`, `)`)
+        for idx in 0..atoms.len() {
+            let prev_is_open_punct = idx > 0
+                && matches!(
+                    &atoms[idx - 1],
+                    InlineAtom::Text { text, .. }
+                        if text.chars().last().map(is_opening_punct_char).unwrap_or(false)
+                );
+            let next_is_close_punct = idx + 1 < atoms.len()
+                && matches!(
+                    &atoms[idx + 1],
+                    InlineAtom::Text { text, .. }
+                        if text.chars().next().map(is_closing_punct_char).unwrap_or(false)
+                );
+            if let InlineAtom::Math2D { pad_l, pad_r, .. } = &mut atoms[idx] {
+                if prev_is_open_punct {
+                    *pad_l = 0.0;
+                }
+                if next_is_close_punct {
+                    *pad_r = 0.0;
+                }
+            }
+        }
+
+        // 3. Grupper i udelelige ord/matte+tegnsetting-klynger for ren linjebryting
+        let mut clusters: Vec<Vec<InlineAtom>> = Vec::new();
+        for atom in atoms {
+            if atom.is_space() {
+                clusters.push(vec![atom]);
+            } else {
+                let attach_to_prev = clusters
+                    .last()
+                    .and_then(|c| c.last())
+                    .map(|prev| !prev.is_space())
+                    .unwrap_or(false);
+                if attach_to_prev {
+                    clusters.last_mut().unwrap().push(atom);
+                } else {
+                    clusters.push(vec![atom]);
+                }
+            }
+        }
+
+        // 4. Bryt klynger inn i visuelle linjer som passer innenfor `avail_w`
+        let mut visual_lines: Vec<Vec<InlineAtom>> = vec![Vec::new()];
+        let mut cur_w = 0.0f32;
+        for cluster in clusters {
+            let is_space_cluster = cluster.len() == 1 && cluster[0].is_space();
+            let cw: f32 = cluster.iter().map(InlineAtom::total_width).sum();
+
+            if visual_lines.last().unwrap().is_empty() {
+                // Hopp over ledende mellomrom på en ombrutt fortsettelseslinje
+                if is_space_cluster && visual_lines.len() > 1 {
+                    continue;
+                }
+                cur_w = cw;
+                visual_lines.last_mut().unwrap().extend(cluster);
+            } else if is_space_cluster {
+                cur_w += cw;
+                visual_lines.last_mut().unwrap().extend(cluster);
+            } else if cur_w + cw <= avail_w + 1.0 {
+                cur_w += cw;
+                visual_lines.last_mut().unwrap().extend(cluster);
+            } else {
+                // Fjern avsluttende mellomrom på forrige linje og start ny linje
+                while visual_lines
+                    .last()
+                    .and_then(|l| l.last())
+                    .map(InlineAtom::is_space)
+                    .unwrap_or(false)
+                {
+                    visual_lines.last_mut().unwrap().pop();
+                }
+                cur_w = cw;
+                visual_lines.push(cluster);
+            }
+        }
+
+        // 5. Slå sammen tilstøtende tekst-atomer på hver visuell linje og tegn på eksakt grunnlinje!
+        let n_vlines = visual_lines.len();
+        for (vi, vline) in visual_lines.into_iter().enumerate() {
+            let mut segments: Vec<LineSegment> = Vec::new();
+            let mut pending_text: Vec<(String, InlineRunStyle)> = Vec::new();
+
+            let flush_text_run = |ui: &egui::Ui,
+                                  pending: &mut Vec<(String, InlineRunStyle)>,
+                                  out: &mut Vec<LineSegment>| {
+                if pending.is_empty() {
+                    return;
+                }
+                let mut job = egui::text::LayoutJob::default();
+                job.wrap.max_width = f32::INFINITY;
+                job.break_on_newline = false;
+                for (txt, st) in pending.drain(..) {
+                    let fmt = make_inline_text_format(st, base_size, is_heading);
+                    job.append(&txt, 0.0, fmt);
+                }
+                let galley = ui.fonts(|f| f.layout_job(job.clone()));
+                let ascent = galley_baseline_y(&galley, 0.78);
+                let descent = (galley.size().y - ascent).max(0.0);
+                let width = galley.size().x;
+                out.push(LineSegment::TextRun {
+                    job,
+                    galley,
+                    ascent,
+                    descent,
+                    width,
+                });
+            };
+
+            for atom in vline {
+                match atom {
+                    InlineAtom::Text { text, style, .. } => {
+                        pending_text.push((text, style));
+                    }
+                    InlineAtom::Math2D {
+                        raw_latex,
+                        measured,
+                        pad_l,
+                        pad_r,
+                    } => {
+                        flush_text_run(ui, &mut pending_text, &mut segments);
+                        segments.push(LineSegment::Math2D {
+                            raw_latex,
+                            measured,
+                            pad_l,
+                            pad_r,
+                        });
+                    }
+                }
+            }
+            flush_text_run(ui, &mut pending_text, &mut segments);
+
+            let mut line_ascent = body_ascent;
+            let mut line_descent = body_descent;
+            for seg in &segments {
+                match seg {
+                    LineSegment::TextRun {
+                        ascent, descent, ..
+                    } => {
+                        line_ascent = line_ascent.max(*ascent);
+                        line_descent = line_descent.max(*descent);
+                    }
+                    LineSegment::Math2D { measured, .. } => {
+                        line_ascent = line_ascent.max(measured.ascent);
+                        line_descent = line_descent.max(measured.descent);
+                    }
+                }
+            }
+
+            let line_h = (line_ascent + line_descent).max(body_h);
+            let line_top_left = ui.cursor().min;
+            let line_rect = egui::Rect::from_min_size(line_top_left, Vec2::new(avail_w, line_h));
+            let vline_salt = block_salt
+                .wrapping_mul(131)
+                .wrapping_add(visual_line_counter);
+            visual_line_counter += 1;
+
+            ui.allocate_ui_at_rect(line_rect, |line_ui| {
+                line_ui.set_min_size(Vec2::new(avail_w, line_h));
+                let baseline_y = line_rect.top() + line_ascent;
+                let mut cur_x = line_rect.left();
+
+                for (seg_idx, seg) in segments.into_iter().enumerate() {
+                    match seg {
+                        LineSegment::TextRun {
+                            job,
+                            galley,
+                            ascent,
+                            width,
+                            ..
+                        } => {
+                            let top_y = baseline_y - ascent;
+                            if is_streaming {
+                                line_ui
+                                    .painter()
+                                    .galley(Pos2::new(cur_x, top_y), galley, Color32::WHITE);
+                            } else {
+                                let seg_rect = egui::Rect::from_min_size(
+                                    Pos2::new(cur_x, top_y),
+                                    Vec2::new(width.max(1.0), galley.size().y.max(1.0)),
+                                );
+                                let lbl_resp = line_ui
+                                    .allocate_ui_at_rect(seg_rect, |seg_ui| {
+                                        seg_ui.spacing_mut().item_spacing = Vec2::ZERO;
+                                        seg_ui.add(
+                                            egui::Label::new(job).extend().selectable(true),
+                                        )
+                                    })
+                                    .inner;
+                                let para_id =
+                                    line_ui.make_persistent_id(("para2d_ctx", block_salt));
+                                lbl_resp.context_menu(|ui| {
+                                    if ui.button("📋 Kopier avsnitt (LaTeX)").clicked() {
+                                        copy_with_feedback(
+                                            ui.ctx(),
+                                            para_id,
+                                            spans_to_markdown_text(original_spans),
+                                        );
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("📝 Kopier avsnitt (ren tekst)").clicked() {
+                                        copy_with_feedback(
+                                            ui.ctx(),
+                                            para_id,
+                                            spans_to_plain_text(original_spans),
+                                        );
+                                        ui.close_menu();
+                                    }
+                                });
+                            }
+                            cur_x += width;
+                        }
+                        LineSegment::Math2D {
+                            raw_latex,
+                            measured,
+                            pad_l,
+                            pad_r,
+                        } => {
+                            let total_w = pad_l + measured.width + pad_r;
+                            let math_rect = egui::Rect::from_min_size(
+                                Pos2::new(cur_x, baseline_y - measured.ascent),
+                                Vec2::new(total_w, measured.height()),
                             );
+                            let math_id = line_ui.make_persistent_id((
+                                "inline_math2d",
+                                vline_salt,
+                                seg_idx,
+                            ));
+                            let resp = line_ui.interact(math_rect, math_id, egui::Sense::click());
+                            paint_measured(
+                                line_ui.painter(),
+                                &measured,
+                                cur_x + pad_l,
+                                baseline_y,
+                                math_color,
+                            );
+                            if resp.hovered() {
+                                line_ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() {
+                                copy_with_feedback(line_ui.ctx(), math_id, raw_latex.clone());
+                            }
+                            let copied = was_recently_copied(line_ui.ctx(), math_id);
+                            let tip = if copied {
+                                "✓ Kopiert LaTeX!".to_string()
+                            } else {
+                                format!(
+                                    "Klikk for å kopiere LaTeX (høyreklikk for flere valg): {}",
+                                    raw_latex
+                                )
+                            };
+                            let resp = resp.on_hover_text(tip);
+                            resp.context_menu(|ui| {
+                                if ui.button("📋 Kopier LaTeX").clicked() {
+                                    copy_with_feedback(ui.ctx(), math_id, raw_latex.clone());
+                                    ui.close_menu();
+                                }
+                                if ui.button("📝 Kopier som tekst").clicked() {
+                                    copy_with_feedback(
+                                        ui.ctx(),
+                                        math_id,
+                                        latex_to_unicode(&raw_latex),
+                                    );
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("📋 Kopier hele avsnittet").clicked() {
+                                    copy_with_feedback(
+                                        ui.ctx(),
+                                        math_id,
+                                        spans_to_markdown_text(original_spans),
+                                    );
+                                    ui.close_menu();
+                                }
+                            });
+                            cur_x += total_w;
                         }
                     }
                 }
+            });
+
+            // Behagelig linjeavstand når linjen inneholder høye 2D-brøker/røtter
+            if vi + 1 < n_vlines || h_idx < last_hard_idx {
+                let extra = if line_h > body_h + 3.0 { 3.5 } else { 1.0 };
+                ui.add_space(extra);
             }
-            if li == last_line_idx {
-                if let Some(suf) = streaming_suffix {
-                    ui.label(egui::RichText::new(format!(" {}", suf)).color(Color32::WHITE));
-                }
-            }
-        });
-        ui.spacing_mut().item_spacing = prev_spacing;
+        }
     }
 }
 
-fn split_preserving_spaces(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b' ' {
-            while i < bytes.len() && bytes[i] == b' ' {
-                i += 1;
-            }
-            out.push(&s[start..i]);
-            start = i;
-        } else {
-            let ch = s[i..].chars().next().unwrap();
-            i += ch.len_utf8();
-        }
-    }
-    if start < s.len() {
-        out.push(&s[start..]);
-    }
-    out
+fn measure_text_width(ui: &egui::Ui, text: &str, fmt: &egui::TextFormat) -> f32 {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    job.break_on_newline = false;
+    job.append(text, 0.0, fmt.clone());
+    ui.fonts(|f| f.layout_job(job)).size().x
 }
 
 fn collapse_spaces(s: &str) -> String {
