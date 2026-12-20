@@ -108,6 +108,9 @@ class Program
                 // 1. Forbehandling: auto mørk-modus invertering, kontraststrekking, oppskalering 2x-3x, hvit marg, skarphet
                 var (prepPath, scaleFactor, borderPx, wasDark) = PreprocessImageForOcr(filePath);
                 tempPrepFile = prepPath;
+                double usedScale = scaleFactor;
+                double usedBorder = borderPx;
+                string usedPrepPath = prepPath;
 
                 using var softwareBitmap = await LoadSoftwareBitmapAsync(prepPath);
                 var engines = BuildOcrEngines(requestedLang);
@@ -131,26 +134,41 @@ class Program
                 }
 
                 // Hvis lite tekst ble funnet og bildet IKKE ble invertert, prøv invertert som redningspass
+                string? tempInvFile = null;
                 if (finalWords.Count == 0 && !wasDark)
                 {
                     var (invPath, invScale, invBorder, _) = PreprocessImageForOcr(filePath, forceInvert: true);
-                    try
+                    tempInvFile = invPath;
+                    using var invBmp = await LoadSoftwareBitmapAsync(invPath);
+                    var invRes = await primaryEngine.engine.RecognizeAsync(invBmp);
+                    finalWords = ExtractWordBoxes(invRes, invScale, invBorder);
+                    if (finalWords.Count > 0)
                     {
-                        using var invBmp = await LoadSoftwareBitmapAsync(invPath);
-                        var invRes = await primaryEngine.engine.RecognizeAsync(invBmp);
-                        finalWords = ExtractWordBoxes(invRes, invScale, invBorder);
-                    }
-                    finally
-                    {
-                        TryDelete(invPath);
+                        usedPrepPath = invPath;
+                        usedScale = invScale;
+                        usedBorder = invBorder;
                     }
                 }
 
-                for (int i = 0; i < finalWords.Count; i++)
+                try
                 {
-                    var w = finalWords[i];
-                    w.Text = NormalizeNumericDashes(w.Text);
-                    finalWords[i] = w;
+                    for (int i = 0; i < finalWords.Count; i++)
+                    {
+                        var w = finalWords[i];
+                        w.Text = NormalizeNumericDashes(w.Text);
+                        finalWords[i] = w;
+                    }
+
+                    // 3. Pikselbasert verifisering av ≤ og ≥:
+                    //    Windows OCR mangler ≤/≥ i vokabularet og leser dem som '<' / '>' uten understreken.
+                    //    Vi inspiserer pikslene rett under hver '<'/'>'-boks og oppgraderer kun når
+                    //    en ekte understrek (horisontal ≤/≥ eller skrå ⩽/⩾) faktisk finnes!
+                    RefineMathInequalitySymbols(usedPrepPath, finalWords, usedScale, usedBorder);
+                    FixZeroLetterOInInequalityBoxes(finalWords);
+                }
+                finally
+                {
+                    TryDelete(tempInvFile);
                 }
 
                 string text = ReconstructVisualLayout(finalWords);
@@ -836,6 +854,470 @@ class Program
     }
 
     // =========================================================================
+    // 3b. PIKSELBASERT VERIFISERING AV ≤ / ≥ (OG ⩽ / ⩾) & O→0 I ULIKHETER
+    // =========================================================================
+
+    private struct InkComp
+    {
+        public int X0, Y0, X1, Y1, Area;
+        public int W => X1 - X0 + 1;
+        public int H => Y1 - Y0 + 1;
+        public double Cx => (X0 + X1) * 0.5;
+        public double Cy => (Y0 + Y1) * 0.5;
+        public double EndMidShift; // > 0 for '<', < 0 for '>'
+    }
+
+    static bool ShouldSkipAngleChar(string text, int idx)
+    {
+        char ch = text[idx];
+        char prev = idx > 0 ? text[idx - 1] : '\0';
+        char next = idx + 1 < text.Length ? text[idx + 1] : '\0';
+        if (ch == '<')
+        {
+            return next is '=' or '<' or '>' or '-' or '/' || prev == '<';
+        }
+        if (ch == '>')
+        {
+            return next is '=' or '>' || prev is '>' or '-' or '=' or '<' or '/';
+        }
+        return true;
+    }
+
+    static void RefineMathInequalitySymbols(string prepPath, List<WordBox> words, double scale, double borderPx)
+    {
+        if (words.Count == 0 || !File.Exists(prepPath)) return;
+
+        bool anyCandidate = false;
+        foreach (var w in words)
+        {
+            if (w.Text.IndexOf('<') >= 0 || w.Text.IndexOf('>') >= 0)
+            {
+                anyCandidate = true;
+                break;
+            }
+        }
+        if (!anyCandidate) return;
+
+        using var bmp = new Bitmap(prepPath);
+        int imgW = bmp.Width;
+        int imgH = bmp.Height;
+        byte[] gray = ExtractGrayBuffer(bmp);
+
+        for (int i = 0; i < words.Count; i++)
+        {
+            var wb = words[i];
+            if (wb.Text.IndexOf('<') < 0 && wb.Text.IndexOf('>') < 0) continue;
+
+            double bx0 = wb.Left * scale + borderPx;
+            double by0 = wb.Top * scale + borderPx;
+            double bx1 = wb.Right * scale + borderPx;
+            double by1 = wb.Bottom * scale + borderPx;
+            double bw = Math.Max(1.0, bx1 - bx0);
+            double bh = Math.Max(1.0, by1 - by0);
+            int len = wb.Text.Length;
+
+            var sb = new StringBuilder(len);
+            bool changed = false;
+
+            for (int ci = 0; ci < len; ci++)
+            {
+                char ch = wb.Text[ci];
+                if ((ch == '<' || ch == '>') && !ShouldSkipAngleChar(wb.Text, ci))
+                {
+                    double gx0 = len == 1 ? bx0 : bx0 + (ci * bw) / len;
+                    double gx1 = len == 1 ? bx1 : bx0 + ((ci + 1) * bw) / len;
+                    if (HasUnderlineBarForInequality(gray, imgW, imgH, gx0, by0, gx1, by1, ch, len > 1))
+                    {
+                        sb.Append(ch == '<' ? '≤' : '≥');
+                        changed = true;
+                        continue;
+                    }
+                }
+                sb.Append(ch);
+            }
+
+            if (changed)
+            {
+                wb.Text = sb.ToString();
+                words[i] = wb;
+            }
+        }
+    }
+
+    static byte[] ExtractGrayBuffer(Bitmap bmp)
+    {
+        int w = bmp.Width, h = bmp.Height;
+        byte[] gray = new byte[w * h];
+        var rect = new Rectangle(0, 0, w, h);
+        var bd = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+        try
+        {
+            int stride = Math.Abs(bd.Stride);
+            byte[] row = new byte[stride];
+            for (int y = 0; y < h; y++)
+            {
+                Marshal.Copy(IntPtr.Add(bd.Scan0, y * bd.Stride), row, 0, stride);
+                int dst = y * w;
+                for (int x = 0; x < w; x++)
+                {
+                    int b = row[x * 3 + 0];
+                    int g = row[x * 3 + 1];
+                    int r = row[x * 3 + 2];
+                    gray[dst + x] = (byte)((r * 77 + g * 150 + b * 29) >> 8);
+                }
+            }
+        }
+        finally
+        {
+            bmp.UnlockBits(bd);
+        }
+        return gray;
+    }
+
+    static bool HasUnderlineBarForInequality(
+        byte[] gray, int imgW, int imgH,
+        double gx0, double gy0, double gx1, double gy1,
+        char ch, bool isMultiChar)
+    {
+        double gw = Math.Max(4.0, gx1 - gx0);
+        double gh = Math.Max(6.0, gy1 - gy0);
+        double gcx = (gx0 + gx1) * 0.5;
+
+        // Bredt vindu slik at lange understreker / tabellrammer får sin fulle bredde og avvises!
+        int wx0 = Math.Clamp((int)Math.Floor(gx0 - gw * 1.40), 0, imgW - 1);
+        int wx1 = Math.Clamp((int)Math.Ceiling(gx1 + gw * 1.40), 0, imgW - 1);
+        int wy0 = Math.Clamp((int)Math.Floor(gy0 - gh * 0.20), 0, imgH - 1);
+        int wy1 = Math.Clamp((int)Math.Ceiling(gy1 + gh * 0.70), 0, imgH - 1);
+        int ww = wx1 - wx0 + 1;
+        int wh = wy1 - wy0 + 1;
+        if (ww < 5 || wh < 6) return false;
+
+        // Adaptiv terskling basert på lokal bakgrunn og blekk
+        int[] histAll = new int[256];
+        int[] histCore = new int[256];
+        int totalAll = 0, totalCore = 0;
+        int cx0 = Math.Clamp((int)Math.Floor(gx0 - gw * 0.30), wx0, wx1);
+        int cx1 = Math.Clamp((int)Math.Ceiling(gx1 + gw * 0.30), wx0, wx1);
+        int cy0 = Math.Clamp((int)Math.Floor(gy0), wy0, wy1);
+        int cy1 = Math.Clamp((int)Math.Ceiling(gy1), wy0, wy1);
+
+        for (int y = wy0; y <= wy1; y++)
+        {
+            int rowOff = y * imgW;
+            bool inCy = y >= cy0 && y <= cy1;
+            for (int x = wx0; x <= wx1; x++)
+            {
+                byte v = gray[rowOff + x];
+                histAll[v]++;
+                totalAll++;
+                if (inCy && x >= cx0 && x <= cx1)
+                {
+                    histCore[v]++;
+                    totalCore++;
+                }
+            }
+        }
+        if (totalCore == 0) return false;
+
+        int Pct(int[] hArr, int tot, double p)
+        {
+            int target = Math.Max(1, (int)(tot * p));
+            int acc = 0;
+            for (int k = 0; k < 256; k++)
+            {
+                acc += hArr[k];
+                if (acc >= target) return k;
+            }
+            return 255;
+        }
+
+        int bg = Pct(histAll, totalAll, 0.90);
+        int fg = Pct(histCore, totalCore, 0.02);
+        if (bg - fg < 28) return false;
+        int thr = (int)Math.Round(bg - Math.Max(28.0, (bg - fg) * 0.32));
+
+        // Bygg binær blekkmaske og finn 8-sammenhengende komponenter
+        bool[] ink = new bool[ww * wh];
+        for (int y = 0; y < wh; y++)
+        {
+            int srcOff = (wy0 + y) * imgW + wx0;
+            int dstOff = y * ww;
+            for (int x = 0; x < ww; x++)
+            {
+                ink[dstOff + x] = gray[srcOff + x] < thr;
+            }
+        }
+
+        int[] labels = new int[ww * wh];
+        var comps = new List<InkComp>();
+        var queue = new Queue<int>();
+        int curLabel = 0;
+
+        for (int y = 0; y < wh; y++)
+        {
+            for (int x = 0; x < ww; x++)
+            {
+                int idx = y * ww + x;
+                if (!ink[idx] || labels[idx] != 0) continue;
+                curLabel++;
+                labels[idx] = curLabel;
+                queue.Enqueue(idx);
+
+                int minX = x, maxX = x, minY = y, maxY = y, area = 0;
+                var pts = new List<(int px, int py)>();
+                while (queue.Count > 0)
+                {
+                    int cur = queue.Dequeue();
+                    int qx = cur % ww;
+                    int qy = cur / ww;
+                    area++;
+                    pts.Add((qx, qy));
+                    if (qx < minX) minX = qx;
+                    if (qx > maxX) maxX = qx;
+                    if (qy < minY) minY = qy;
+                    if (qy > maxY) maxY = qy;
+
+                    for (int dy = -1; dy <= 1; dy++)
+                    {
+                        int ny = qy + dy;
+                        if (ny < 0 || ny >= wh) continue;
+                        for (int dx = -1; dx <= 1; dx++)
+                        {
+                            if (dx == 0 && dy == 0) continue;
+                            int nx = qx + dx;
+                            if (nx < 0 || nx >= ww) continue;
+                            int nidx = ny * ww + nx;
+                            if (ink[nidx] && labels[nidx] == 0)
+                            {
+                                labels[nidx] = curLabel;
+                                queue.Enqueue(nidx);
+                            }
+                        }
+                    }
+                }
+
+                // Beregn pil-retning (endepunkter vs midtpunkt) for å skille '<' fra '>' og nabobokstaver
+                double compH = Math.Max(1.0, maxY - minY + 1);
+                double compW = Math.Max(1.0, maxX - minX + 1);
+                double endSum = 0, midSum = 0;
+                int endCnt = 0, midCnt = 0;
+                foreach (var (px, py) in pts)
+                {
+                    double relY = (py - minY) / compH;
+                    if (relY <= 0.28 || relY >= 0.72)
+                    {
+                        endSum += (px - minX);
+                        endCnt++;
+                    }
+                    else if (relY >= 0.36 && relY <= 0.64)
+                    {
+                        midSum += (px - minX);
+                        midCnt++;
+                    }
+                }
+                double shift = (endCnt > 0 && midCnt > 0)
+                    ? ((endSum / endCnt) - (midSum / midCnt)) / compW
+                    : 0.0;
+
+                comps.Add(new InkComp
+                {
+                    X0 = wx0 + minX,
+                    Y0 = wy0 + minY,
+                    X1 = wx0 + maxX,
+                    Y1 = wy0 + maxY,
+                    Area = area,
+                    EndMidShift = shift
+                });
+            }
+        }
+
+        if (comps.Count == 0) return false;
+
+        // 1. Finn hovedkomponenten for '<' eller '>'
+        int chevIdx = -1;
+        double bestScore = -1e9;
+        for (int i = 0; i < comps.Count; i++)
+        {
+            var c = comps[i];
+            if (c.W < 3 || c.H < gh * 0.32) continue;
+            if (c.W > Math.Max(gw * 2.2, gh * 1.9)) continue;
+
+            double ovY = Math.Max(0.0, Math.Min(c.Y1, gy1) - Math.Max(c.Y0, gy0));
+            if (ovY < Math.Min(c.H, gh) * 0.35) continue;
+
+            double distX = Math.Abs(c.Cx - gcx);
+            double maxDist = isMultiChar ? Math.Max(gw * 1.05, gh * 0.90) : Math.Max(gw * 0.55, 4.0);
+            if (distX > maxDist) continue;
+
+            if (isMultiChar)
+            {
+                if (ch == '<' && c.EndMidShift < 0.14) continue;
+                if (ch == '>' && c.EndMidShift > -0.14) continue;
+            }
+
+            double sc = c.Area - distX * 6.0;
+            if (sc > bestScore)
+            {
+                bestScore = sc;
+                chevIdx = i;
+            }
+        }
+
+        if (chevIdx < 0) return false;
+        var chev = comps[chevIdx];
+
+        // 2. Test A: Frittliggende horisontal (≤ / ≥) eller skrå (⩽ / ⩾) strek rett under pil-komponenten
+        for (int i = 0; i < comps.Count; i++)
+        {
+            if (i == chevIdx) continue;
+            var bar = comps[i];
+            if (bar.Area < 3) continue;
+
+            // Må ligge tydelig under pilens vertikale midtpunkt og stikke under pilens bunn
+            if (bar.Cy <= chev.Cy + chev.H * 0.28) continue;
+            if (bar.Y1 < chev.Y1 + Math.Max(1.0, chev.H * 0.08)) continue;
+
+            double gapY = bar.Y0 - chev.Y1;
+            if (gapY < -chev.H * 0.35 || gapY > chev.H * 0.65) continue;
+
+            // Horisontal justering og anti-understrek/tabellkant-vakt
+            double ovX = Math.Min(bar.X1, chev.X1) - Math.Max(bar.X0, chev.X0);
+            if (ovX < chev.W * 0.55) continue;
+            if (bar.W < chev.W * 0.55 || bar.W > chev.W * 1.50) continue;
+            if (Math.Abs(bar.Cx - chev.Cx) > chev.W * 0.35) continue;
+
+            // Horisontal strek (≤ / ≥)
+            bool isHorizBar = bar.H <= Math.Max(4.0, chev.H * 0.40) && (bar.W / Math.Max(1.0, (double)bar.H)) >= 2.0;
+            // Skrå strek (⩽ / ⩾, f.eks. LaTeX \leqslant / \geqslant)
+            double fill = bar.Area / Math.Max(1.0, (double)(bar.W * bar.H));
+            bool isSlantedBar = bar.H <= chev.H * 0.65
+                && (bar.W / Math.Max(1.0, (double)bar.H)) >= 1.25
+                && fill <= 0.58;
+
+            if (isHorizBar || isSlantedBar)
+            {
+                return true;
+            }
+        }
+
+        // 3. Test B: Svakt berørende ≤ / ≥ (1–2 anti-aliasing-piksler binder bunnspissen av < til streken)
+        if (chev.W >= 6 && chev.H >= 8 && chev.W <= Math.Max(gw * 1.55, gh * 1.45))
+        {
+            int targetLabel = chevIdx + 1;
+            int localX0 = chev.X0 - wx0;
+            int localY0 = chev.Y0 - wy0;
+            int botStart = (int)Math.Floor(chev.H * 0.70);
+            int maxBotRun = 0;
+            int bestBotRow = -1;
+
+            for (int r = botStart; r < chev.H; r++)
+            {
+                int rowOff = (localY0 + r) * ww + localX0;
+                int run = 0, bestRun = 0;
+                for (int c = 0; c < chev.W; c++)
+                {
+                    if (labels[rowOff + c] == targetLabel)
+                    {
+                        run++;
+                        if (run > bestRun) bestRun = run;
+                    }
+                    else
+                    {
+                        run = 0;
+                    }
+                }
+                if (bestRun > maxBotRun)
+                {
+                    maxBotRun = bestRun;
+                    bestBotRow = r;
+                }
+            }
+
+            if (bestBotRow >= 0 && maxBotRun >= chev.W * 0.68)
+            {
+                int midStart = (int)Math.Floor(chev.H * 0.42);
+                int midEnd = Math.Max(midStart, bestBotRow - 1);
+                int minMidRun = chev.W;
+                for (int r = midStart; r <= midEnd; r++)
+                {
+                    int rowOff = (localY0 + r) * ww + localX0;
+                    int cnt = 0;
+                    for (int c = 0; c < chev.W; c++)
+                    {
+                        if (labels[rowOff + c] == targetLabel) cnt++;
+                    }
+                    if (cnt < minMidRun) minMidRun = cnt;
+                }
+                if (minMidRun <= chev.W * 0.45)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Korrigerer enslig bokstav 'O'/'o' som egentlig er sifferet '0' i ulikheter
+    /// (f.eks. `• O ≤ N ≤ 1000000` -> `• 0 ≤ N ≤ 1000000`, `N ≥ O` -> `N ≥ 0`),
+    /// uten å røre Big-O notasjon som `O(N)`.
+    /// </summary>
+    static void FixZeroLetterOInInequalityBoxes(List<WordBox> words)
+    {
+        if (words.Count < 2) return;
+        for (int i = 0; i < words.Count; i++)
+        {
+            var cur = words[i];
+            if (cur.Text != "O" && cur.Text != "o") continue;
+
+            // Finn nærmeste nabo til høyre og venstre på samme visuelle rad
+            WordBox? rightNeighbor = null;
+            double bestRightDist = double.MaxValue;
+            WordBox? leftNeighbor = null;
+            double bestLeftDist = double.MaxValue;
+
+            for (int j = 0; j < words.Count; j++)
+            {
+                if (j == i) continue;
+                var o = words[j];
+                double minH = Math.Min(cur.Height, o.Height);
+                if (Math.Abs(cur.CenterY - o.CenterY) > minH * 0.70) continue;
+
+                double dr = o.Left - cur.Right;
+                if (dr >= -2.0 && dr < cur.Height * 2.5 && dr < bestRightDist)
+                {
+                    bestRightDist = dr;
+                    rightNeighbor = o;
+                }
+                double dl = cur.Left - o.Right;
+                if (dl >= -2.0 && dl < cur.Height * 2.5 && dl < bestLeftDist)
+                {
+                    bestLeftDist = dl;
+                    leftNeighbor = o;
+                }
+            }
+
+            bool rightIsIneq = rightNeighbor.HasValue
+                && (rightNeighbor.Value.Text.StartsWith("≤")
+                    || rightNeighbor.Value.Text.StartsWith("≥")
+                    || rightNeighbor.Value.Text.StartsWith("<")
+                    || rightNeighbor.Value.Text.StartsWith(">"));
+            bool leftIsIneq = leftNeighbor.HasValue
+                && (leftNeighbor.Value.Text.EndsWith("≤")
+                    || leftNeighbor.Value.Text.EndsWith("≥")
+                    || leftNeighbor.Value.Text.EndsWith("<")
+                    || leftNeighbor.Value.Text.EndsWith(">"));
+
+            if (rightIsIneq || leftIsIneq)
+            {
+                cur.Text = "0";
+                words[i] = cur;
+            }
+        }
+    }
+
+    // =========================================================================
     // 4. 2D PROPORSJONAL ROMLIG LAYOUT-REKONSTRUKSJON (BÅDE BREDDE OG HØYDE!)
     // =========================================================================
 
@@ -1109,6 +1591,9 @@ class Program
         // Fiks vanlige OCR-artefakter i kode/tall: "else o." -> "else 0.", "= o;" -> "= 0;"
         text = Regex.Replace(text, @"\b(else|return)[ \t]+[oO]\b(?=[.;, \t]|$)", "$1 0");
         text = Regex.Replace(text, @"=[ \t]*[oO][ \t]*;", "= 0;");
+        // Fiks "O ≤ N" / "N ≥ O" -> "0 ≤ N" / "N ≥ 0" (rører aldri Big-O som O(N))
+        text = Regex.Replace(text, @"(^|[ \t•\-\(])[oO](?=[ \t]*(?:≤|≥|<=|>=|<|>))", "${1}0", RegexOptions.Multiline);
+        text = Regex.Replace(text, @"(?<=(?:≤|≥|<=|>=|<|>)[ \t]*)[oO](?=$|[ \t,;:.?!\)])", "0", RegexOptions.Multiline);
         // Fiks enkeltmellomrom før skilletegn (kun horisontalt, aldri på tvers av linjer eller kolonner!)
         text = Regex.Replace(text, @"(?<=\w) ([,;:.?!])(?=[ \t]|$)", "$1");
         return text;

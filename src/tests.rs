@@ -1240,6 +1240,164 @@ fn test_ocr_2d_spatial_distance_preservation_and_box_fusion() {
 }
 
 #[test]
+fn test_ocr_math_inequality_le_ge_disambiguation() {
+    use crate::ocr::{
+        fuse_ocr_boxes_2d, reconstruct_2d_spatial_layout, OcrBox, OcrEngine, OcrMode,
+    };
+
+    let mk = |l: f64, t: f64, r: f64, b: f64, text: &str| OcrBox {
+        left: l,
+        top: t,
+        right: r,
+        bottom: b,
+        text: text.to_string(),
+        score: 0.9,
+    };
+
+    // 1. Enhetstest av 2D-fusjon: O->0 og preferanse for piksel-verifisert ≤ / ≥ over < / >
+    let win_boxes = vec![
+        mk(26.0, 22.0, 32.0, 28.0, "•"),
+        mk(44.0, 16.0, 54.0, 30.0, "O"),
+        mk(61.0, 16.0, 74.0, 29.0, "<"),
+        mk(81.0, 16.0, 99.0, 30.0, "N"),
+        mk(106.0, 16.0, 119.0, 29.0, "≤"),
+        mk(126.0, 16.0, 202.0, 30.0, "1000000"),
+    ];
+    let rapid_boxes = vec![
+        mk(44.0, 16.0, 54.0, 30.0, "0"),
+        mk(61.0, 16.0, 74.0, 33.0, "≤"),
+        mk(81.0, 16.0, 99.0, 30.0, "N"),
+        mk(106.0, 16.0, 119.0, 33.0, "<"),
+        mk(125.0, 16.0, 203.0, 31.0, "1 000 000"),
+    ];
+    let win_txt = reconstruct_2d_spatial_layout(&win_boxes);
+    let rap_txt = reconstruct_2d_spatial_layout(&rapid_boxes);
+    let (fused, _) = fuse_ocr_boxes_2d(&win_boxes, &win_txt, &rapid_boxes, &rap_txt);
+    assert_eq!(
+        fused.matches('≤').count(),
+        2,
+        "Begge ≤-symboler skal bevares i 2D-fusjon, fikk: {:?}",
+        fused
+    );
+    assert!(
+        !fused.contains('<') && !fused.contains('O'),
+        "Verken '<' eller feillest 'O' skal gjenstå i fusjonert ulikhet, fikk: {:?}",
+        fused
+    );
+
+    // 2. Live ende-til-ende pikseltest på ekte rendrede bilder (≤, ≥, ⩽, ⩾, strenge < / >, understreket tekst og mørk modus)
+    let tmp_mixed = std::env::temp_dir().join("test_ocr_ineq_mixed.png");
+    let tmp_ul = std::env::temp_dir().join("test_ocr_ineq_underlined.png");
+    let tmp_dark = std::env::temp_dir().join("test_ocr_ineq_dark.png");
+    let py_gen = format!(
+        r#"
+from PIL import Image, ImageDraw, ImageFont
+cambria = r"C:\Windows\Fonts\cambria.ttc"
+segoe = r"C:\Windows\Fonts\segoeui.ttf"
+
+def save(path, lines, fp, idx, sz, dark=False, ul=False):
+    bg = (22, 24, 30) if dark else (255, 255, 255)
+    fg = (232, 236, 242) if dark else (15, 15, 15)
+    im = Image.new("RGB", (540, 40 + 48 * len(lines)), bg)
+    d = ImageDraw.Draw(im)
+    f = ImageFont.truetype(fp, sz, index=idx)
+    y = 20
+    for ln in lines:
+        d.text((24, y), ln, font=f, fill=fg)
+        if ul:
+            bb = d.textbbox((24, y), ln, font=f)
+            d.line([(bb[0], bb[3] + 3), (bb[2], bb[3] + 3)], fill=fg, width=2)
+        y += 48
+    im.save(path)
+
+save(r"{}", ["0 \u2264 a < b \u2264 100", "100 \u2265 x > y \u2265 0"], cambria, 1, 24)
+save(r"{}", ["a < b and c > d"], segoe, 0, 22, ul=True)
+save(r"{}", ["0 \u2264 N \u2264 100", "10 \u2265 K > 0"], cambria, 1, 24, dark=True)
+"#,
+        tmp_mixed.display(),
+        tmp_ul.display(),
+        tmp_dark.display()
+    );
+
+    let gen_ok = std::process::Command::new("python")
+        .arg("-c")
+        .arg(&py_gen)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if gen_ok && tmp_mixed.exists() {
+        let res_mixed = OcrEngine::recognize_file_with_mode(&tmp_mixed, OcrMode::AutoHybrid)
+            .expect("AutoHybrid OCR på blandet ulikhetsbilde");
+        println!("LIVE INEQ MIXED ({}): {:?}", res_mixed.engine_used, res_mixed.text);
+        assert_eq!(
+            res_mixed.text.matches('≤').count(),
+            2,
+            "Forventet nøyaktig 2 '≤', fikk: {:?}",
+            res_mixed.text
+        );
+        assert_eq!(
+            res_mixed.text.matches('≥').count(),
+            2,
+            "Forventet nøyaktig 2 '≥', fikk: {:?}",
+            res_mixed.text
+        );
+        assert_eq!(
+            res_mixed.text.matches('<').count(),
+            1,
+            "Forventet nøyaktig 1 streng '<', fikk: {:?}",
+            res_mixed.text
+        );
+        assert_eq!(
+            res_mixed.text.matches('>').count(),
+            1,
+            "Forventet nøyaktig 1 streng '>', fikk: {:?}",
+            res_mixed.text
+        );
+
+        let res_ul = OcrEngine::recognize_file_with_mode(&tmp_ul, OcrMode::AutoHybrid)
+            .expect("AutoHybrid OCR på understreket streng ulikhet");
+        println!("LIVE INEQ UNDERLINED ({}): {:?}", res_ul.engine_used, res_ul.text);
+        assert!(
+            !res_ul.text.contains('≤') && !res_ul.text.contains('≥'),
+            "Understreket tekst skal IKKE gi falske ≤/≥! Fikk: {:?}",
+            res_ul.text
+        );
+        assert!(
+            res_ul.text.contains('<') && res_ul.text.contains('>'),
+            "Understreket tekst skal bevare '<' og '>'! Fikk: {:?}",
+            res_ul.text
+        );
+
+        let res_dark = OcrEngine::recognize_file_with_mode(&tmp_dark, OcrMode::AutoHybrid)
+            .expect("AutoHybrid OCR på mørk-modus matte");
+        println!("LIVE INEQ DARK ({}): {:?}", res_dark.engine_used, res_dark.text);
+        assert_eq!(
+            res_dark.text.matches('≤').count(),
+            2,
+            "Forventet 2 '≤' i mørk modus, fikk: {:?}",
+            res_dark.text
+        );
+        assert_eq!(
+            res_dark.text.matches('≥').count(),
+            1,
+            "Forventet 1 '≥' i mørk modus, fikk: {:?}",
+            res_dark.text
+        );
+        assert_eq!(
+            res_dark.text.matches('>').count(),
+            1,
+            "Forventet 1 streng '>' i mørk modus, fikk: {:?}",
+            res_dark.text
+        );
+    }
+
+    let _ = std::fs::remove_file(&tmp_mixed);
+    let _ = std::fs::remove_file(&tmp_ul);
+    let _ = std::fs::remove_file(&tmp_dark);
+}
+
+#[test]
 fn test_latex_math_parser_blocks_and_2d_rendering() {
     use crate::math_render::{
         install_math_fonts, latex_to_unicode, needs_2d_rendering, parse_latex_math,

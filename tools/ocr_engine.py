@@ -396,7 +396,7 @@ def fix_ocr_numeric_traps(text: str) -> str:
         text,
     )
 
-    # 8. Ulikheter: "l <= C" eller "A <= ioo"
+    # 8. Ulikheter: "l <= C", "A <= ioo", "O ≤ N", "N ≥ O" (rører aldri Big-O som O(N))
     text = re.sub(
         r"\b([1iIl][0oO]*)\b(?=\s*(?:[≤≥<>]|<=|>=))",
         lambda m: _normalize_homoglyph_num(m.group(1)),
@@ -406,6 +406,18 @@ def fix_ocr_numeric_traps(text: str) -> str:
         r"(?:<=|>=|[≤≥<>])\s*\b([1iIl][0oO]+|l)\b",
         lambda m: m.group(0)[: -len(m.group(1))] + _normalize_homoglyph_num(m.group(1)),
         text,
+    )
+    text = re.sub(
+        r"(^|[ \t•\-\(])[oO](?=[ \t]*(?:≤|≥|<=|>=|<|>))",
+        r"\g<1>0",
+        text,
+        flags=re.MULTILINE,
+    )
+    text = re.sub(
+        r"((?:≤|≥|<=|>=|<|>)[ \t]*)[oO](?=$|[ \t,;:.?!\)])",
+        r"\g<1>0",
+        text,
+        flags=re.MULTILINE,
     )
 
     # 9. Legg til manglende mellomrom mellom tall og enhet (f.eks. 5.0GB -> 5.0 GB)
@@ -523,9 +535,151 @@ def rescue_isolated_glyphs_cv2(engine, prep_img: np.ndarray, existing_boxes, sca
     if not glyphs or len(glyphs) > 140:
         return []
 
-    # Fest minustegn ('-') direkte til venstre for et udekket siffer (f.eks. '-4')
-    merged = [list(g) for g in glyphs]
-    for dx0, dy0, dx1, dy1 in dashes:
+    # 1. Redde udekkede `≤` / `≥` direkte via pikselgeometri (pil-komponent + horisontal strek rett under)
+    #    siden DBNet og PP-OCRv4 ofte hopper over frittstående mattesymboler helt!
+    rescued = []
+    consumed_glyphs = set()
+    consumed_dashes = set()
+    for gi, (gx0, gy0, gx1, gy1) in enumerate(glyphs):
+        gw = float(gx1 - gx0)
+        gh = float(gy1 - gy0)
+        if gw < 4.0 or gh < 6.0:
+            continue
+        gcx = (gx0 + gx1) * 0.5
+        best_di = -1
+        for di, (dx0, dy0, dx1, dy1) in enumerate(dashes):
+            if di in consumed_dashes:
+                continue
+            dw = float(dx1 - dx0)
+            dh = float(dy1 - dy0)
+            dcx = (dx0 + dx1) * 0.5
+            gap_y = dy0 - gy1
+            if gap_y < -gh * 0.35 or gap_y > gh * 0.65:
+                continue
+            if dy1 < gy1 + max(1.0, gh * 0.08):
+                continue
+            ov_x = min(dx1, gx1) - max(dx0, gx0)
+            if ov_x < gw * 0.55:
+                continue
+            if dw < gw * 0.55 or dw > gw * 1.50:
+                continue
+            if abs(dcx - gcx) > gw * 0.35:
+                continue
+            if dh > max(4.0, gh * 0.40) or (dw / max(1.0, dh)) < 2.0:
+                continue
+            best_di = di
+            break
+
+        if best_di >= 0:
+            # Sjekk at den øvre komponenten faktisk er en '<' eller '>' pil (ikke f.eks. '_' under en bokstav)
+            sub_m = mask[gy0:gy1, gx0:gx1]
+            ys_c, xs_c = np.where(sub_m > 0)
+            if len(xs_c) >= 6:
+                fill_g = len(xs_c) / max(1.0, gw * gh)
+                rel_y = ys_c / max(1.0, gh)
+                end_mask = (rel_y <= 0.28) | (rel_y >= 0.72)
+                mid_mask = (rel_y >= 0.36) & (rel_y <= 0.64)
+                if fill_g <= 0.58 and np.any(end_mask) and np.any(mid_mask):
+                    shift = (float(np.mean(xs_c[end_mask])) - float(np.mean(xs_c[mid_mask]))) / max(1.0, gw)
+                    if abs(shift) >= 0.20:
+                        dx0, dy0, dx1, dy1 = dashes[best_di]
+                        ux0 = min(gx0, dx0)
+                        uy0 = min(gy0, dy0)
+                        ux1 = max(gx1, dx1)
+                        uy1 = max(gy1, dy1)
+                        ox0 = (ux0 - border_px) / scale
+                        oy0 = (uy0 - border_px) / scale
+                        ox1 = (ux1 - border_px) / scale
+                        oy1 = (uy1 - border_px) / scale
+                        rescued.append(
+                            {
+                                "top": oy0,
+                                "bottom": oy1,
+                                "left": ox0,
+                                "right": ox1,
+                                "height": max(1.0, oy1 - oy0),
+                                "width": max(1.0, ox1 - ox0),
+                                "center_y": (oy0 + oy1) * 0.5,
+                                "text": "≤" if shift > 0 else "≥",
+                                "score": 0.88,
+                            }
+                        )
+                        consumed_glyphs.add(gi)
+                        consumed_dashes.add(best_di)
+
+    # 1b. Redde også skrå `⩽` / `⩾` (LaTeX \leqslant / \geqslant) der understreken er høy nok til å havne i `glyphs`
+    for gi, (gx0, gy0, gx1, gy1) in enumerate(glyphs):
+        if gi in consumed_glyphs:
+            continue
+        gw = float(gx1 - gx0)
+        gh = float(gy1 - gy0)
+        if gw < 4.0 or gh < 6.0:
+            continue
+        gcx = (gx0 + gx1) * 0.5
+        gcy = (gy0 + gy1) * 0.5
+        best_bj = -1
+        for bj, (bx0, by0, bx1, by1) in enumerate(glyphs):
+            if bj == gi or bj in consumed_glyphs:
+                continue
+            bw = float(bx1 - bx0)
+            bh = float(by1 - by0)
+            bcx = (bx0 + bx1) * 0.5
+            bcy = (by0 + by1) * 0.5
+            if bcy <= gcy + gh * 0.28 or by1 < gy1 + max(1.0, gh * 0.12):
+                continue
+            gap_y = by0 - gy1
+            if gap_y < -gh * 0.35 or gap_y > gh * 0.65:
+                continue
+            ov_x = min(bx1, gx1) - max(bx0, gx0)
+            if ov_x < gw * 0.55 or bw < gw * 0.55 or bw > gw * 1.50 or abs(bcx - gcx) > gw * 0.35:
+                continue
+            if bh > gh * 0.68 or (bw / max(1.0, bh)) < 1.25:
+                continue
+            sub_b = mask[by0:by1, bx0:bx1]
+            fill_b = float(np.count_nonzero(sub_b)) / max(1.0, bw * bh)
+            if fill_b <= 0.58:
+                best_bj = bj
+                break
+
+        if best_bj >= 0:
+            sub_m = mask[gy0:gy1, gx0:gx1]
+            ys_c, xs_c = np.where(sub_m > 0)
+            if len(xs_c) >= 6:
+                fill_g = len(xs_c) / max(1.0, gw * gh)
+                rel_y = ys_c / max(1.0, gh)
+                end_mask = (rel_y <= 0.28) | (rel_y >= 0.72)
+                mid_mask = (rel_y >= 0.36) & (rel_y <= 0.64)
+                if fill_g <= 0.58 and np.any(end_mask) and np.any(mid_mask):
+                    shift = (float(np.mean(xs_c[end_mask])) - float(np.mean(xs_c[mid_mask]))) / max(1.0, gw)
+                    if abs(shift) >= 0.20:
+                        bx0, by0, bx1, by1 = glyphs[best_bj]
+                        ux0, uy0 = min(gx0, bx0), min(gy0, by0)
+                        ux1, uy1 = max(gx1, bx1), max(gy1, by1)
+                        ox0 = (ux0 - border_px) / scale
+                        oy0 = (uy0 - border_px) / scale
+                        ox1 = (ux1 - border_px) / scale
+                        oy1 = (uy1 - border_px) / scale
+                        rescued.append(
+                            {
+                                "top": oy0,
+                                "bottom": oy1,
+                                "left": ox0,
+                                "right": ox1,
+                                "height": max(1.0, oy1 - oy0),
+                                "width": max(1.0, ox1 - ox0),
+                                "center_y": (oy0 + oy1) * 0.5,
+                                "text": "≤" if shift > 0 else "≥",
+                                "score": 0.88,
+                            }
+                        )
+                        consumed_glyphs.add(gi)
+                        consumed_glyphs.add(best_bj)
+
+    # 2. Fest gjenværende minustegn ('-') direkte til venstre for et udekket siffer (f.eks. '-4')
+    merged = [list(g) for gi, g in enumerate(glyphs) if gi not in consumed_glyphs]
+    for di, (dx0, dy0, dx1, dy1) in enumerate(dashes):
+        if di in consumed_dashes:
+            continue
         dcy = (dy0 + dy1) * 0.5
         best_idx = -1
         best_dist = 1e9
@@ -542,6 +696,9 @@ def rescue_isolated_glyphs_cv2(engine, prep_img: np.ndarray, existing_boxes, sca
             g[1] = min(g[1], dy0)
             g[2] = max(g[2], dx1)
             g[3] = max(g[3], dy1)
+
+    if not merged:
+        return rescued
 
     # Slå sammen svært tette nabotegn på samme linje til ett samlet token (f.eks. udekket '12', '-4', '42')
     merged.sort(key=lambda b: (b[1], b[0]))
@@ -605,9 +762,8 @@ def rescue_isolated_glyphs_cv2(engine, prep_img: np.ndarray, existing_boxes, sca
     try:
         rec_res, _ = engine.text_recognizer(crops)
     except Exception:
-        return []
+        return rescued
 
-    rescued = []
     num_pat = re.compile(r"^-?\d+(?:[.,]\d+)?$")
     tok_pat = re.compile(r"^[A-Za-z0-9_\-\+\*\/=\{\}\[\]\(\)\.,:;<>!]+$")
 
@@ -624,12 +780,19 @@ def rescue_isolated_glyphs_cv2(engine, prep_img: np.ndarray, existing_boxes, sca
             continue
 
         is_num = bool(num_pat.match(txt))
+        is_single_var = len(txt) == 1 and txt.isascii() and txt.isupper()
         is_clean_tok = bool(tok_pat.match(txt)) and len(txt) <= 8
         if is_num:
             if sc_f < 0.22:
                 continue
             # Ikke dupliser avklipt siffer-kant som nesten rører en eksisterende DBNet-boks
             if _touches_existing_on_row(x0, y0, x1, y1, margin_px=max(1.5, (y1 - y0) * 0.15)):
+                continue
+        elif is_single_var:
+            # Redde frittstående mattevariabler som kursiv N, K, M, P (mellom tall/operatorer)
+            if sc_f < 0.30:
+                continue
+            if _touches_existing_on_row(x0, y0, x1, y1, margin_px=max(3.5, (y1 - y0) * 0.50)):
                 continue
         elif is_clean_tok:
             if sc_f < 0.58:
@@ -659,6 +822,207 @@ def rescue_isolated_glyphs_cv2(engine, prep_img: np.ndarray, existing_boxes, sca
         )
 
     return rescued
+
+
+def _should_skip_angle_char(text: str, idx: int) -> bool:
+    ch = text[idx]
+    prev = text[idx - 1] if idx > 0 else ""
+    nxt = text[idx + 1] if idx + 1 < len(text) else ""
+    if ch == "<":
+        return nxt in ("=", "<", ">", "-", "/") or prev == "<"
+    if ch == ">":
+        return nxt in ("=", ">") or prev in (">", "-", "=", "<", "/")
+    return True
+
+
+def _has_underline_bar_for_inequality_cv2(
+    gray: np.ndarray, gx0: float, gy0: float, gx1: float, gy1: float, ch: str, is_multi_char: bool
+) -> bool:
+    """
+    Pikselbasert verifisering av om et OCR-gjenkjent '<' eller '>' egentlig er '≤' / '≥'
+    (horisontal strek) eller '⩽' / '⩾' (skrå strek under pilen).
+    Avviser alltid lange understreker / tabellrammer ved å analysere et bredt horisontalt vindu.
+    """
+    H, W = gray.shape[:2]
+    gw = max(4.0, gx1 - gx0)
+    gh = max(6.0, gy1 - gy0)
+    gcx = (gx0 + gx1) * 0.5
+
+    wx0 = max(0, int(np.floor(gx0 - gw * 1.40)))
+    wx1 = min(W, int(np.ceil(gx1 + gw * 1.40)) + 1)
+    wy0 = max(0, int(np.floor(gy0 - gh * 0.20)))
+    wy1 = min(H, int(np.ceil(gy1 + gh * 0.70)) + 1)
+    if (wx1 - wx0) < 5 or (wy1 - wy0) < 6:
+        return False
+
+    patch = gray[wy0:wy1, wx0:wx1]
+    cx0 = max(wx0, int(np.floor(gx0 - gw * 0.30))) - wx0
+    cx1 = min(wx1, int(np.ceil(gx1 + gw * 0.30)) + 1) - wx0
+    cy0 = max(wy0, int(np.floor(gy0))) - wy0
+    cy1 = min(wy1, int(np.ceil(gy1)) + 1) - wy0
+    core = patch[cy0:cy1, cx0:cx1]
+    if core.size == 0:
+        return False
+
+    bg = float(np.percentile(patch, 90))
+    fg = float(np.percentile(core, 2))
+    if bg - fg < 28.0:
+        return False
+    thr = bg - max(28.0, (bg - fg) * 0.32)
+    mask = (patch < thr).astype(np.uint8) * 255
+
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if num_labels <= 1:
+        return False
+
+    comps = []
+    for lb in range(1, num_labels):
+        lx = int(stats[lb, cv2.CC_STAT_LEFT])
+        ly = int(stats[lb, cv2.CC_STAT_TOP])
+        lw = int(stats[lb, cv2.CC_STAT_WIDTH])
+        lh = int(stats[lb, cv2.CC_STAT_HEIGHT])
+        area = int(stats[lb, cv2.CC_STAT_AREA])
+        ys_c, xs_c = np.where(labels[ly:ly + lh, lx:lx + lw] == lb)
+        shift = 0.0
+        if len(xs_c) > 0:
+            rel_y = ys_c / max(1.0, float(lh))
+            end_m = (rel_y <= 0.28) | (rel_y >= 0.72)
+            mid_m = (rel_y >= 0.36) & (rel_y <= 0.64)
+            if np.any(end_m) and np.any(mid_m):
+                shift = (float(np.mean(xs_c[end_m])) - float(np.mean(xs_c[mid_m]))) / max(1.0, float(lw))
+        comps.append(
+            {
+                "lb": lb,
+                "x0": wx0 + lx,
+                "y0": wy0 + ly,
+                "x1": wx0 + lx + lw - 1,
+                "y1": wy0 + ly + lh - 1,
+                "lx": lx,
+                "ly": ly,
+                "w": lw,
+                "h": lh,
+                "cx": wx0 + lx + (lw - 1) * 0.5,
+                "cy": wy0 + ly + (lh - 1) * 0.5,
+                "area": area,
+                "shift": shift,
+            }
+        )
+
+    # 1. Finn hovedkomponenten for '<' eller '>'
+    chev = None
+    best_sc = -1e9
+    for c in comps:
+        if c["w"] < 3 or c["h"] < gh * 0.32:
+            continue
+        if c["w"] > max(gw * 2.2, gh * 1.9):
+            continue
+        ov_y = max(0.0, min(c["y1"], gy1) - max(c["y0"], gy0))
+        if ov_y < min(c["h"], gh) * 0.35:
+            continue
+        dist_x = abs(c["cx"] - gcx)
+        max_dist = max(gw * 1.05, gh * 0.90) if is_multi_char else max(gw * 0.55, 4.0)
+        if dist_x > max_dist:
+            continue
+        if is_multi_char:
+            if ch == "<" and c["shift"] < 0.14:
+                continue
+            if ch == ">" and c["shift"] > -0.14:
+                continue
+        sc = c["area"] - dist_x * 6.0
+        if sc > best_sc:
+            best_sc = sc
+            chev = c
+
+    if chev is None:
+        return False
+
+    # 2. Test A: Frittliggende horisontal (≤ / ≥) eller skrå (⩽ / ⩾) strek rett under pilen
+    for bar in comps:
+        if bar["lb"] == chev["lb"] or bar["area"] < 3:
+            continue
+        if bar["cy"] <= chev["cy"] + chev["h"] * 0.28:
+            continue
+        if bar["y1"] < chev["y1"] + max(1.0, chev["h"] * 0.08):
+            continue
+        gap_y = bar["y0"] - chev["y1"]
+        if gap_y < -chev["h"] * 0.35 or gap_y > chev["h"] * 0.65:
+            continue
+        ov_x = min(bar["x1"], chev["x1"]) - max(bar["x0"], chev["x0"])
+        if ov_x < chev["w"] * 0.55:
+            continue
+        if bar["w"] < chev["w"] * 0.55 or bar["w"] > chev["w"] * 1.50:
+            continue
+        if abs(bar["cx"] - chev["cx"]) > chev["w"] * 0.35:
+            continue
+
+        is_horiz = bar["h"] <= max(4.0, chev["h"] * 0.40) and (bar["w"] / max(1.0, float(bar["h"]))) >= 2.0
+        fill = bar["area"] / max(1.0, float(bar["w"] * bar["h"]))
+        is_slanted = bar["h"] <= chev["h"] * 0.65 and (bar["w"] / max(1.0, float(bar["h"]))) >= 1.25 and fill <= 0.58
+        if is_horiz or is_slanted:
+            return True
+
+    # 3. Test B: Svakt berørende ≤ / ≥ (1–2 piksler knytter pilspissen og streken sammen)
+    if chev["w"] >= 6 and chev["h"] >= 8 and chev["w"] <= max(gw * 1.55, gh * 1.45):
+        sub_lbl = labels[chev["ly"]:chev["ly"] + chev["h"], chev["lx"]:chev["lx"] + chev["w"]] == chev["lb"]
+        bot_start = int(np.floor(chev["h"] * 0.70))
+        max_bot_run = 0
+        best_bot_row = -1
+        for r in range(bot_start, chev["h"]):
+            row_arr = sub_lbl[r]
+            run = 0
+            best_r = 0
+            for val in row_arr:
+                if val:
+                    run += 1
+                    if run > best_r:
+                        best_r = run
+                else:
+                    run = 0
+            if best_r > max_bot_run:
+                max_bot_run = best_r
+                best_bot_row = r
+
+        if best_bot_row >= 0 and max_bot_run >= chev["w"] * 0.68:
+            mid_start = int(np.floor(chev["h"] * 0.42))
+            mid_end = max(mid_start, best_bot_row - 1)
+            min_mid = min(int(np.sum(sub_lbl[r])) for r in range(mid_start, mid_end + 1))
+            if min_mid <= chev["w"] * 0.45:
+                return True
+
+    return False
+
+
+def refine_math_inequality_symbols_cv2(prep_img: np.ndarray, boxes, scale: float, border_px: float):
+    """Oppgraderer OCR-bokser der '<' / '>' har en ekte understrek i pikslene til '≤' / '≥'."""
+    if cv2 is None or not boxes:
+        return
+    if not any(("<" in b["text"] or ">" in b["text"]) for b in boxes):
+        return
+
+    gray = cv2.cvtColor(prep_img, cv2.COLOR_RGB2GRAY) if prep_img.ndim == 3 else prep_img
+    for b in boxes:
+        txt = b["text"]
+        if "<" not in txt and ">" not in txt:
+            continue
+        bx0 = b["left"] * scale + border_px
+        by0 = b["top"] * scale + border_px
+        bx1 = b["right"] * scale + border_px
+        by1 = b["bottom"] * scale + border_px
+        bw = max(1.0, bx1 - bx0)
+        n = len(txt)
+        out_chars = []
+        changed = False
+        for ci, ch in enumerate(txt):
+            if ch in ("<", ">") and not _should_skip_angle_char(txt, ci):
+                gx0 = bx0 if n == 1 else bx0 + (ci * bw) / n
+                gx1 = bx1 if n == 1 else bx0 + ((ci + 1) * bw) / n
+                if _has_underline_bar_for_inequality_cv2(gray, gx0, by0, gx1, by1, ch, n > 1):
+                    out_chars.append("≤" if ch == "<" else "≥")
+                    changed = True
+                    continue
+            out_chars.append(ch)
+        if changed:
+            b["text"] = "".join(out_chars)
 
 
 def reconstruct_layout(boxes) -> str:
@@ -890,11 +1254,13 @@ def recognize_image_with_boxes(image_path: str):
             if not any(_box_2d_overlap_ratio(b1, b2) > 0.30 for b1 in boxes):
                 boxes.append(b2)
 
-    # Pass 2.5: OpenCV CC-redning av isolerte enkeltsifre / negative tall som DBNet hopper over!
+    # Pass 2.5: OpenCV CC-redning av isolerte enkeltsifre, variabler og `≤`/`≥` som DBNet hopper over!
     cc_boxes = rescue_isolated_glyphs_cv2(engine, prep_img, boxes, scale, border_px)
     for cb in cc_boxes:
         if not any(_box_2d_overlap_ratio(b1, cb) > 0.25 for b1 in boxes):
             boxes.append(cb)
+    # Pass 2.6: Pikselbasert verifisering av `<` / `>` -> `≤` / `≥` på eksisterende bokser!
+    refine_math_inequality_symbols_cv2(prep_img, boxes, scale, border_px)
 
     # Redningspass 3: hvis fortsatt helt tom og bildet ikke ble invertert, prøv invertert
     if not boxes and not was_dark:
@@ -908,6 +1274,7 @@ def recognize_image_with_boxes(image_path: str):
             for cb in cc_inv:
                 if not any(_box_2d_overlap_ratio(b1, cb) > 0.25 for b1 in boxes):
                     boxes.append(cb)
+            refine_math_inequality_symbols_cv2(inv_img, boxes, inv_scale, inv_border)
 
     for b in boxes:
         b["text"] = fix_ocr_numeric_traps(_normalize_numeric_dashes(b["text"]))

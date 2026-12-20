@@ -1255,6 +1255,9 @@ fn is_win_ocr_high_confidence_fastpath(win: &RawOcrResult) -> bool {
     if has_numeric_grid_or_multicolumn_layout(win) {
         return false;
     }
+    if s.contains('<') || s.contains('>') || s.contains('≤') || s.contains('≥') {
+        return false;
+    }
     count_genuine_norwegian_words(s) >= 1
 }
 
@@ -1319,10 +1322,21 @@ pub(crate) fn fuse_ocr_boxes_2d(
             .collect();
 
         // Redde eventuelle udekkede bokser fra WinOCR (f.eks. et enkelt tall eller ord RapidOCR overså)
+        // og oppgrader evt. `<`/`>` -> `≤`/`≥` dersom WinOCR verifiserte understrek på samme sted!
         for wb in win_boxes {
             let w_clean = normalize_numeric_dashes(wb.text.trim());
             if w_clean.is_empty() {
                 continue;
+            }
+            if w_clean == "≤" || w_clean == "≥" {
+                let target_ascii = if w_clean == "≤" { '<' } else { '>' };
+                for fb in &mut fused {
+                    if fb.text.contains(target_ascii) && box_containment_overlap(wb, fb) > 0.35 {
+                        if fb.text == "<" || fb.text == ">" {
+                            fb.text = w_clean.clone();
+                        }
+                    }
+                }
             }
             if (is_code_doc || w_slashed > 0) && count_slashed_zero_artifacts(&w_clean) > 0 {
                 continue;
@@ -1358,7 +1372,7 @@ pub(crate) fn fuse_ocr_boxes_2d(
             .collect();
 
         // Redde udekkede bokser fra RapidOCR+CC (f.eks. `-4 4` og `-4 -4` som WinOCR droppet!),
-        // OG korriger eventuelle skråstreket-null-feil (`2øø` -> `200`, `Iøøø` -> `1000`) i WinOCR-bokser!
+        // OG korriger skråstreket-null (`2øø` -> `200`), `O`/`l` -> `0`/`1`, og `<`/`>` -> `≤`/`≥`!
         for rb in rapid_boxes {
             if rb.score < 0.20 {
                 continue;
@@ -1371,11 +1385,26 @@ pub(crate) fn fuse_ocr_boxes_2d(
                 continue;
             }
 
-            // Sjekk om en eksisterende WinOCR-boks under `rb` har skråstreket kode-null (f.eks. `2øø` der RapidOCR ser `200`)
+            // Oppgrader overlappende WinOCR `<` / `>` til `≤` / `≥` når RapidOCR piksel-verifiserte understrek
+            if r_clean == "≤" || r_clean == "≥" {
+                let target_ascii = if r_clean == "≤" { "<" } else { ">" };
+                for fb in &mut fused {
+                    if fb.text == target_ascii && box_containment_overlap(fb, rb) > 0.35 {
+                        fb.text = r_clean.clone();
+                    }
+                }
+            }
+
+            // Sjekk om en eksisterende WinOCR-boks under `rb` har skråstreket kode-null (`2øø` -> `200`)
+            // eller feillest `O`/`l` der RapidOCR ser siffer (`0`/`1`)
             if r_clean.chars().any(|c| c.is_ascii_digit()) {
                 for fb in &mut fused {
                     let fb_trim = fb.text.trim_matches(|c: char| !c.is_alphanumeric());
-                    if is_slashed_zero_token(fb_trim) && box_containment_overlap(fb, rb) > 0.45 {
+                    let is_digit_homoglyph = matches!(fb_trim, "O" | "o" | "l" | "I")
+                        && matches!(r_clean.as_str(), "0" | "1");
+                    if (is_slashed_zero_token(fb_trim) || is_digit_homoglyph)
+                        && box_containment_overlap(fb, rb) > 0.45
+                    {
                         fb.text = r_clean.clone();
                     }
                 }
