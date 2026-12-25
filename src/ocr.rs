@@ -591,7 +591,7 @@ fn count_code_math_ops(s: &str) -> usize {
         "ℝ", "ℤ", "ℕ", "ℚ", "ℂ", "⊥", "∥", "∠", "∝",
         "α", "β", "γ", "δ", "ε", "θ", "λ", "μ", "π", "ρ", "σ", "τ", "φ", "ψ", "ω",
         "Δ", "Θ", "Λ", "Σ", "Π", "Φ", "Ψ", "Ω",
-        r"\frac", r"\sqrt", r"\begin{",
+        r"\frac", r"\sqrt", r"\begin{", r"\int", r"\sum", r"\prod", r"\oint",
     ];
     let mut total = 0usize;
     for op in OPS {
@@ -604,6 +604,10 @@ fn contains_rich_math_symbol(s: &str) -> bool {
     s.contains(r"\frac")
         || s.contains(r"\sqrt")
         || s.contains(r"\begin{")
+        || s.contains(r"\int")
+        || s.contains(r"\sum")
+        || s.contains(r"\prod")
+        || s.contains(r"\oint")
         || (s.contains('$') && (s.contains('^') || s.contains('_')))
         || s.chars().any(|c| {
             matches!(
@@ -773,6 +777,22 @@ pub(crate) fn restore_norwegian_diacritics(base: &str, win_text: &str) -> String
         .collect();
 
     for (wi, clean) in win_words.iter().enumerate() {
+        // Gjenopprett sammenslåtte ordparene fra RapidOCR (f.eks. "Regnut" -> "Regn ut") når WinOCR har mellomrom!
+        if wi + 1 < win_words.len()
+            && clean.chars().count() >= 2
+            && win_words[wi + 1].chars().count() >= 2
+            && clean.chars().all(|c| c.is_alphabetic())
+            && win_words[wi + 1].chars().all(|c| c.is_alphabetic())
+        {
+            let joined = format!(
+                "{}{}",
+                fold_norwegian_single_char(clean).to_lowercase(),
+                fold_norwegian_single_char(&win_words[wi + 1]).to_lowercase()
+            );
+            if joined.chars().count() >= 5 && !dict.contains_key(&joined) {
+                dict.insert(joined, format!("{} {}", clean, win_words[wi + 1]));
+            }
+        }
         if clean == "å" {
             if wi > 0 {
                 let p = fold_norwegian_single_char(&win_words[wi - 1]).to_lowercase();
@@ -1559,7 +1579,7 @@ pub(crate) fn fuse_ocr_boxes_2d(
         if is_code_doc {
             merged = restore_code_braces(&merged, w_trim);
         }
-        if w_no > 0 {
+        if w_no > 0 || w_trim.chars().any(is_norwegian_diacritic) {
             merged = restore_norwegian_diacritics(&merged, w_trim);
             return (merged, "Hybrid 2D (RapidOCR + Norsk)");
         }

@@ -2719,3 +2719,91 @@ img.save(r'{}')
         out.text
     );
 }
+
+#[test]
+fn test_ocr_double_integral_nested_exponent_and_word_spacing_e2e() {
+    use crate::ocr::{restore_norwegian_diacritics, OcrEngine, OcrMode};
+
+    // 1. Enhetstest: gjenopprett sammenslått norsk ordpar ("Regnut" -> "Regn ut") + norske bokstaver fra WinOCR
+    let fixed = restore_norwegian_diacritics(
+        "Regnut dobbeltintegralet:\n1. Skisser integrasjonsomradet D i xy-planet.\n3. for a finne",
+        "Regn ut dobbeltintegralet:\n1. Skisser integrasjonsområdet D i cy-planet.\n3. for å finne",
+    );
+    assert!(
+        fixed.contains("Regn ut dobbeltintegralet:")
+            && fixed.contains("integrasjonsområdet")
+            && fixed.contains("xy-planet")
+            && fixed.contains("for å finne"),
+        "Ordpar og norske tegn skal gjenopprettes uten å ødelegge 'xy-planet', fikk:\n{}",
+        fixed
+    );
+
+    // 2. Live E2E på dobbeltintegral med grenser og eksponent: I = ∫_0^1 ∫_y^1 e^{x^2} dx dy
+    let tmp_img = std::env::temp_dir().join("test_ocr_double_integral_e2e.png");
+    let py_gen = format!(
+        r#"
+from PIL import Image, ImageDraw, ImageFont
+
+f_sans = ImageFont.truetype(r'C:\Windows\Fonts\segoeui.ttf', 20)
+f_math = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 22, index=1)
+f_lim  = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 14, index=1)
+f_sup  = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 15, index=1)
+f_sup2 = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 11, index=1)
+f_int  = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 48, index=1)
+
+img = Image.new('RGB', (740, 260), (252, 252, 252))
+d = ImageDraw.Draw(img)
+d.text((20, 14), 'Regn ut dobbeltintegralet:', fill=(20, 20, 20), font=f_sans)
+
+# I = ∫_0^1 ∫_y^1 e^{{x^2}} dx dy
+d.text((220, 88), 'I =', fill=(20, 20, 20), font=f_math)
+d.text((262, 68), '∫', fill=(20, 20, 20), font=f_int)
+d.text((284, 70), '1', fill=(20, 20, 20), font=f_lim)
+d.text((280, 114), '0', fill=(20, 20, 20), font=f_lim)
+
+d.text((308, 68), '∫', fill=(20, 20, 20), font=f_int)
+d.text((330, 70), '1', fill=(20, 20, 20), font=f_lim)
+d.text((326, 114), 'y', fill=(20, 20, 20), font=f_lim)
+
+d.text((352, 90), 'e', fill=(20, 20, 20), font=f_math)
+d.text((365, 81), 'x', fill=(20, 20, 20), font=f_sup)
+d.text((374, 75), '2', fill=(20, 20, 20), font=f_sup2)
+d.text((390, 90), 'dx dy', fill=(20, 20, 20), font=f_math)
+
+d.text((20, 168), 'Oppgaver:', fill=(20, 20, 20), font=f_sans)
+d.text((20, 204), '1. Regn ut integralet for å finne verdien av I.', fill=(20, 20, 20), font=f_sans)
+img.save(r'{}')
+"#,
+        tmp_img.display()
+    );
+
+    let ok = std::process::Command::new("python")
+        .arg("-c")
+        .arg(&py_gen)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        return;
+    }
+
+    let out = OcrEngine::recognize_file_with_mode(&tmp_img, OcrMode::AutoHybrid)
+        .expect("double integral ocr");
+    let _ = std::fs::remove_file(&tmp_img);
+
+    assert!(
+        out.text.contains(r"\int_{0}^{1}") && out.text.contains(r"\int_{y}^{1}"),
+        "Mangler begge integraltegn med grenser (0..1 og y..1):\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("I =") && out.text.contains("dx") && out.text.contains("dy"),
+        "Mangler venstreside 'I =' eller differensialer 'dx dy':\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("for å finne"),
+        "Norsk 'for å finne' skal bevares:\n{}",
+        out.text
+    );
+}
