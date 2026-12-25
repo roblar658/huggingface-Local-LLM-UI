@@ -662,6 +662,8 @@ pub struct Gemma4NativeEngine {
     final_logit_softcapping: f32,
     is_moe: bool,
     pub variant_label: String,
+    /// Tidspunkt for siste VRAM/KV-evakuering – hindrer oscillasjon (re-promotering rett tilbake i VRAM-taket)
+    last_kv_evict: Option<std::time::Instant>,
 }
 
 impl Gemma4NativeEngine {
@@ -939,6 +941,7 @@ impl Gemma4NativeEngine {
             final_logit_softcapping,
             is_moe,
             variant_label,
+            last_kv_evict: None,
         };
 
         // Smart Gemma 4 Hybrid GPU-offload:
@@ -1087,6 +1090,7 @@ impl Gemma4NativeEngine {
         // KRITISK: Evakuer KUN fra GPU VRAM ved reelt VRAM-trykk eller GPU-varme >= 88°C –
         // ALDRI pga. høyt system-RAM-forbruk fra CPU-lagene (det skaper en negativ spiral!).
         if cuda.is_vram_under_pressure() || snap.gpu_temp_c >= 88 {
+            self.last_kv_evict = Some(std::time::Instant::now());
             // Kast ut MoE-eksperter først (frigjør mest VRAM per lag uten å bremse attention)
             if self.is_moe {
                 for i in (0..self.blocks.len()).rev() {
@@ -1113,7 +1117,13 @@ impl Gemma4NativeEngine {
                 self.output.evict_from_gpu();
                 return Some("⚡ Dynamisk avlasting: flyttet output-lag til CPU".to_string());
             }
-        } else if !cuda.is_vram_under_pressure() && snap.gpu_temp_c < 82 {
+        } else if !cuda.is_vram_under_pressure()
+            && snap.gpu_temp_c < 82
+            && self
+                .last_kv_evict
+                .map(|t| t.elapsed() >= std::time::Duration::from_secs(30))
+                .unwrap_or(true)
+        {
             if self.output.gpu_buf.is_none() && self.output.try_promote_to_gpu() {
                 return Some(
                     "⚡ Dynamisk akselerasjon: forfremmet output-lag til GPU VRAM".to_string(),
@@ -1375,17 +1385,35 @@ impl Gemma4NativeEngine {
                 }
                 gpu_prefix += 1;
             }
-            // Sikre at ingen CPU-lag etter gpu_prefix leser delt kv_source som bare ligger i gpu_kv
-            for j in gpu_prefix..n_layers {
-                if !self.blocks[j].has_kv && self.blocks[j].kv_source < gpu_prefix {
-                    gpu_prefix = self.blocks[j].kv_source;
+            // Fikspunkt-løkke: sikre at INGEN CPU-lag etter `gpu_prefix` leser en delt `kv_source`
+            // som bare oppdateres i `gpu_kv` (f.eks. både SWA- og Full-kilde i Gemma 4 E2B/E4B/12B!).
+            loop {
+                let prev_prefix = gpu_prefix;
+                for j in gpu_prefix..n_layers {
+                    if !self.blocks[j].has_kv && self.blocks[j].kv_source < gpu_prefix {
+                        gpu_prefix = self.blocks[j].kv_source;
+                    }
+                }
+                if gpu_prefix == prev_prefix {
+                    break;
+                }
+            }
+
+            // Synk og frigjør eventuelle ubrukte `gpu_kv`-buffere på lag >= gpu_prefix slik at
+            // CPU-løkken alltid leser/skriver fersk `k_cache`/`v_cache` uten desynkronisering!
+            for blk in &mut self.blocks[gpu_prefix..] {
+                if blk.has_kv {
+                    if let Some(ref gkv) = blk.gpu_kv {
+                        let _ = gkv.download_tail_to_cpu_f32(&mut blk.k_cache, &mut blk.v_cache);
+                    }
+                    blk.gpu_kv = None;
                 }
             }
 
             if gpu_prefix > 0 {
                 // ATOMISK forhåndssjekk + kapasitetsvekst for ALLE GPU-lag 0..gpu_prefix FØR lag 0 starter!
-                // Dersom VRAM går tomt under KV-dobling (f.eks. 256 -> 512 -> 1024 tokens), avlastes
-                // øverste GPU-lag tapsløst til CPU (lagrer all KV-historikk + frigjør ~130 MB VRAM)!
+                // Dersom VRAM går tomt under KV-vekst, avlastes øverste GPU-lag + avhengige delte KV-kilder
+                // tapsløst til CPU (lagrer all KV-historikk + frigjør VRAM og aktiverer 30s cooldown)!
                 let mut kv_sync_ok = false;
                 while gpu_prefix > 0 {
                     let mut all_ready = true;
@@ -1415,36 +1443,40 @@ impl Gemma4NativeEngine {
                         kv_sync_ok = true;
                         break;
                     }
-                    // Frigjør øverste GPU-lag tapsløst til CPU og prøv igjen!
+                    // Frigjør øverste GPU-lag tapsløst til CPU og forhindre re-promotering i 30s!
+                    self.last_kv_evict = Some(std::time::Instant::now());
                     let evict_idx = gpu_prefix - 1;
                     self.blocks[evict_idx].evict_non_experts_from_gpu();
                     gpu_prefix -= 1;
-                    for j in gpu_prefix..n_layers {
-                        if !self.blocks[j].has_kv && self.blocks[j].kv_source < gpu_prefix {
-                            let cut = self.blocks[j].kv_source;
-                            for k in cut..gpu_prefix {
-                                let blk_k = &mut self.blocks[k];
-                                if blk_k.has_kv {
-                                    if let Some(ref gkv) = blk_k.gpu_kv {
-                                        let _ = gkv.download_tail_to_cpu_f32(
-                                            &mut blk_k.k_cache,
-                                            &mut blk_k.v_cache,
-                                        );
-                                    }
-                                }
+
+                    // Fikspunkt-kutt for delte KV-lag + ekte evakuering av kuttet intervall slik at
+                    // både VRAM frigjøres og `gpu_kv` ALDRI kommer i utakt med CPU `k_cache`!
+                    let old_prefix = gpu_prefix;
+                    loop {
+                        let prev_prefix = gpu_prefix;
+                        for j in gpu_prefix..n_layers {
+                            if !self.blocks[j].has_kv && self.blocks[j].kv_source < gpu_prefix {
+                                gpu_prefix = self.blocks[j].kv_source;
                             }
-                            gpu_prefix = cut;
                         }
+                        if gpu_prefix == prev_prefix {
+                            break;
+                        }
+                    }
+                    for k in gpu_prefix..old_prefix {
+                        self.blocks[k].evict_non_experts_from_gpu();
                     }
                 }
 
                 if !kv_sync_ok {
-                    // Tapsløs fallback til CPU: last ned evt. GPU KV-cache-haler før CPU-løkken!
+                    self.last_kv_evict = Some(std::time::Instant::now());
+                    // Tapsløs fallback til CPU: last ned evt. GPU KV-cache-haler og tøm gpu_kv!
                     for blk in &mut self.blocks {
                         if blk.has_kv {
                             if let Some(ref gkv) = blk.gpu_kv {
                                 let _ = gkv.download_tail_to_cpu_f32(&mut blk.k_cache, &mut blk.v_cache);
                             }
+                            blk.gpu_kv = None;
                         }
                     }
                 }

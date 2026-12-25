@@ -766,13 +766,16 @@ enum Tok {
     Char(char),
 }
 
+const MAX_LATEX_TOKENS: usize = 1024;
+const MAX_LATEX_DEPTH: usize = 28;
+
 fn tokenize_latex(src: &str) -> Vec<Tok> {
     let mut toks = Vec::new();
     let chars: Vec<char> = src.chars().collect();
     let n = chars.len();
     let mut i = 0;
 
-    while i < n {
+    while i < n && toks.len() < MAX_LATEX_TOKENS {
         let c = chars[i];
         if c.is_whitespace() {
             i += 1;
@@ -855,6 +858,7 @@ fn tokenize_latex(src: &str) -> Vec<Tok> {
 struct LatexParser {
     toks: Vec<Tok>,
     pos: usize,
+    depth: usize,
     raw: String,
 }
 
@@ -863,6 +867,7 @@ impl LatexParser {
         Self {
             toks: tokenize_latex(src),
             pos: 0,
+            depth: 0,
             raw: src.to_string(),
         }
     }
@@ -930,6 +935,26 @@ impl LatexParser {
     }
 
     fn parse_until(&mut self, stop_at_rbrace: bool, stop_at_right_cmd: bool, stop_env: Option<&str>) -> MathNode {
+        if self.depth >= MAX_LATEX_DEPTH {
+            // Dypt nøstet/uferdig LaTeX (f.eks. under lang resonnering): stopp rekursjon trygt!
+            while let Some(tok) = self.peek() {
+                if stop_at_rbrace && *tok == Tok::RBrace {
+                    self.next();
+                    break;
+                }
+                if stop_at_right_cmd && *tok == Tok::Cmd("right".to_string()) {
+                    break;
+                }
+                if let Some(env) = stop_env {
+                    if *tok == Tok::Cmd("end".to_string()) && self.peek_end_env_matches(env) {
+                        break;
+                    }
+                }
+                self.next();
+            }
+            return MathNode::Text("…".to_string());
+        }
+        self.depth += 1;
         let mut items = Vec::new();
         while let Some(tok) = self.peek().cloned() {
             if stop_at_rbrace && tok == Tok::RBrace {
@@ -953,6 +978,7 @@ impl LatexParser {
                 self.next();
             }
         }
+        self.depth -= 1;
         wrap_row(items)
     }
 
@@ -1019,14 +1045,21 @@ impl LatexParser {
 
     /// Leser et argument: enten `{ ... }` eller ett enkelt atom (f.eks. `\frac 1 x` -> `1` og `x`).
     fn parse_arg(&mut self) -> MathNode {
-        match self.peek() {
+        if self.depth >= MAX_LATEX_DEPTH {
+            let _ = self.next();
+            return MathNode::Text("…".to_string());
+        }
+        self.depth += 1;
+        let res = match self.peek() {
             Some(Tok::LBrace) => {
                 self.next();
                 self.parse_until(true, false, None)
             }
             Some(_) => self.parse_single_atom().unwrap_or_else(|| MathNode::Row(vec![])),
             None => MathNode::Row(vec![]),
-        }
+        };
+        self.depth -= 1;
+        res
     }
 
     fn parse_optional_bracket_arg(&mut self) -> Option<MathNode> {
@@ -1472,6 +1505,10 @@ impl LatexParser {
 
     fn parse_environment(&mut self) -> Option<MathNode> {
         let env = self.parse_group_as_plain_string();
+        if self.depth >= MAX_LATEX_DEPTH {
+            return Some(MathNode::Text(format!("[{}…]", env)));
+        }
+        self.depth += 1;
         // Hopp over evt. kolonne-spesifikasjon for \begin{array}{cc}
         if env == "array" && self.peek() == Some(&Tok::LBrace) {
             let _ = self.parse_group_as_plain_string();
@@ -1523,10 +1560,12 @@ impl LatexParser {
         }
 
         if rows.len() == 1 && rows[0].len() == 1 && left_delim.is_empty() && right_delim.is_empty() {
+            self.depth -= 1;
             return Some(rows.into_iter().next().unwrap().into_iter().next().unwrap());
         }
 
         let _ = &self.raw;
+        self.depth -= 1;
         Some(MathNode::Matrix {
             left_delim,
             right_delim,
@@ -2164,6 +2203,39 @@ fn measure_node(
     style: MathStyle,
     color: Color32,
 ) -> Measured {
+    measure_node_depth(painter, node, font_size, display_mode, style, color, 0)
+}
+
+fn measure_node_depth(
+    painter: &egui::Painter,
+    node: &MathNode,
+    font_size: f32,
+    display_mode: bool,
+    style: MathStyle,
+    color: Color32,
+    depth: usize,
+) -> Measured {
+    if depth >= MAX_LATEX_DEPTH {
+        let g = measure_galley(painter, "…".to_string(), math_font_family(), font_size, color);
+        let (ascent, descent, ink_ascent, ink_descent) = galley_metrics(&g, font_size, 0.75);
+        return Measured {
+            width: g.size().x,
+            ascent,
+            descent,
+            ink_ascent,
+            ink_descent,
+            kind: LaidOut::Galley {
+                galley: g,
+                x_off: 0.0,
+                y_off: -ascent,
+                bold_double: false,
+            },
+        };
+    }
+    let next_depth = depth + 1;
+    let measure_node = |p: &egui::Painter, n: &MathNode, fs: f32, dm: bool, st: MathStyle, col: Color32| {
+        measure_node_depth(p, n, fs, dm, st, col, next_depth)
+    };
     // Matte-aksen (midten av +, =, >, brøkstrek) ligger 0.28 * font_size over grunnlinjen.
     let axis = font_size * 0.28;
     let base_ratio = 0.75f32;
@@ -3022,6 +3094,24 @@ fn paint_vector_delim(
 }
 
 fn paint_measured(painter: &egui::Painter, m: &Measured, x: f32, baseline_y: f32, color: Color32) {
+    paint_measured_depth(painter, m, x, baseline_y, color, 0);
+}
+
+fn paint_measured_depth(
+    painter: &egui::Painter,
+    m: &Measured,
+    x: f32,
+    baseline_y: f32,
+    color: Color32,
+    depth: usize,
+) {
+    if depth >= MAX_LATEX_DEPTH + 4 {
+        return;
+    }
+    let next_depth = depth + 1;
+    let paint_measured = |p: &egui::Painter, node: &Measured, px: f32, py: f32, col: Color32| {
+        paint_measured_depth(p, node, px, py, col, next_depth);
+    };
     match &m.kind {
         LaidOut::Empty => {}
         LaidOut::Galley {
@@ -3793,6 +3883,121 @@ fn has_rich_math_or_code_markup(s: &str) -> bool {
 /// - Når `render_math == false`: viser rå LaTeX-tekst uendret, men bevarer ryddige
 ///   kodeblokker med «Kopier kode»-knapp og merkbar tekst.
 pub fn render_chat_message(
+    ui: &mut egui::Ui,
+    msg: &str,
+    render_math: bool,
+    streaming_suffix: Option<&str>,
+    msg_id: usize,
+) {
+    // Håndter Gemma 4 / resonneringsblokker (`💭 Tenker:\n...\n---\n...`) ryddig og krasjsikkert:
+    // - Ferdig resonnering legges i en sammenleggbar seksjon så lange tankerekker ikke gjør UI tregt.
+    // - Pågående strømming av veldig lang resonnering viser et kompakt vindu av slutten (60 FPS).
+    if let Some(after_hdr) = msg.strip_prefix("💭 Tenker:\n") {
+        if let Some(sep_idx) = after_hdr.find("\n---\n") {
+            let thought_body = after_hdr[..sep_idx].trim();
+            let answer_body = after_hdr[sep_idx + "\n---\n".len()..].trim_start_matches('\n');
+            let thought_words = thought_body.split_whitespace().count();
+            let default_open = thought_body.len() <= 380;
+            let header_lbl = format!("💭 Resonnering ({} ord)", thought_words);
+
+            egui::Frame::none()
+                .fill(Color32::from_rgb(20, 23, 30))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(46, 54, 70)))
+                .rounding(egui::Rounding::same(5.0))
+                .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                .show(ui, |ui| {
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new(header_lbl)
+                            .color(Color32::from_rgb(155, 185, 225))
+                            .size(13.0)
+                            .strong(),
+                    )
+                    .id_source(("thought_collapse", msg_id))
+                    .default_open(default_open)
+                    .show(ui, |ui| {
+                        let body_size = (chat_body_font_size(ui) - 1.2).max(12.5);
+                        if thought_body.len() > 1400 {
+                            egui::ScrollArea::vertical()
+                                .id_source(("thought_scroll", msg_id))
+                                .max_height(240.0)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(thought_body)
+                                                .size(body_size)
+                                                .color(Color32::from_rgb(176, 188, 206)),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                });
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(thought_body)
+                                        .size(body_size)
+                                        .color(Color32::from_rgb(176, 188, 206)),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                        }
+                    });
+                });
+
+            if !answer_body.is_empty() || streaming_suffix.is_some() {
+                ui.add_space(6.0);
+                render_chat_message_inner(
+                    ui,
+                    answer_body,
+                    render_math,
+                    streaming_suffix,
+                    msg_id.wrapping_mul(17).wrapping_add(3),
+                );
+            }
+            return;
+        } else if streaming_suffix.is_some() {
+            // Aktivt resonnerende: vis kompakt strømmevisning uten tung 2D-matte på rå tenking
+            let body_size = (chat_body_font_size(ui) - 1.0).max(12.5);
+            let words = after_hdr.split_whitespace().count();
+            let suf = streaming_suffix.unwrap_or("");
+            egui::Frame::none()
+                .fill(Color32::from_rgb(20, 23, 30))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 68, 92)))
+                .rounding(egui::Rounding::same(5.0))
+                .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                .show(ui, |ui| {
+                    ui.colored_label(
+                        Color32::from_rgb(145, 195, 245),
+                        format!("💭 Resonnerer... ({} ord) {}", words, suf),
+                    );
+                    let display_slice = if after_hdr.len() > 2600 {
+                        let mut start = after_hdr.len() - 2400;
+                        while start < after_hdr.len() && !after_hdr.is_char_boundary(start) {
+                            start += 1;
+                        }
+                        format!("…\n{}", &after_hdr[start..])
+                    } else {
+                        after_hdr.to_string()
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(display_slice)
+                                .size(body_size)
+                                .color(Color32::from_rgb(180, 192, 210)),
+                        )
+                        .wrap()
+                        .selectable(false),
+                    );
+                });
+            return;
+        }
+    }
+
+    render_chat_message_inner(ui, msg, render_math, streaming_suffix, msg_id);
+}
+
+fn render_chat_message_inner(
     ui: &mut egui::Ui,
     msg: &str,
     render_math: bool,

@@ -370,7 +370,16 @@ impl CudaKvCacheF16 {
         if need_tokens <= self.cap_tokens {
             return true;
         }
-        let new_cap = (need_tokens.next_power_of_two()).max(self.cap_tokens * 2).max(256);
+        // Myk stegvis vekst over 1024 tokens (+512 av gangen i stedet for brå dobling 2048 -> 4096)
+        // for å hindre brå VRAM-topper ved lang Gemma 4-resonnering!
+        let new_cap = if need_tokens <= 1024 {
+            (need_tokens.next_power_of_two())
+                .max(self.cap_tokens.saturating_mul(2))
+                .max(256)
+                .min(1024)
+        } else {
+            ((need_tokens + 511) / 512) * 512
+        };
         let new_side_bytes = new_cap * self.kv_dim * 2;
         let new_total_bytes = new_side_bytes * 2;
         // Under reallokering eksisterer både ny og gammel buffer samtidig før gammel frigjøres!
@@ -1122,7 +1131,7 @@ impl CudaEngine {
     }
 
     /// Sikkerhetssjekk for små, kritiske kjøretidsbuffere (GPU FP16 KV-cache, 1D RMSNorm-vekter og scratch).
-    /// Bruker reell fysisk NVML-VRAM med minst ~256 MB dedikert OS-margin.
+    /// Bruker reell fysisk NVML-VRAM med romslig margin (~280–420 MB) for Windows WDDM + OpenGL GUI!
     pub fn can_safely_alloc_runtime(&self, bytes: usize) -> bool {
         if bytes == 0 {
             return true;
@@ -1141,14 +1150,17 @@ impl CudaEngine {
                     let nvml_free = (tel.vram_free_mb as usize) * 1024 * 1024;
                     let nvml_total = (tel.vram_total_mb as usize) * 1024 * 1024;
                     total_vram = total_vram.max(nvml_total);
-                    (nvml_free, (total_vram / 48).clamp(160 * 1024 * 1024, 260 * 1024 * 1024))
+                    (
+                        nvml_free,
+                        (total_vram / 28).clamp(280 * 1024 * 1024, 420 * 1024 * 1024),
+                    )
                 } else {
-                    (cu_free, 128 * 1024 * 1024)
+                    (cu_free, 192 * 1024 * 1024)
                 }
             } else {
-                (cu_free, 128 * 1024 * 1024)
+                (cu_free, 192 * 1024 * 1024)
             };
-            let max_runtime_bytes = (total_vram * 96) / 100;
+            let max_runtime_bytes = (total_vram * 94) / 100;
             let current_offloaded = self.offloaded_bytes.load(Ordering::Relaxed);
             free_vram.saturating_sub(min_os_floor) >= bytes
                 && current_offloaded.saturating_add(bytes) <= max_runtime_bytes
@@ -1171,15 +1183,18 @@ impl CudaEngine {
                     let nvml_free = (tel.vram_free_mb as usize) * 1024 * 1024;
                     let nvml_total = (tel.vram_total_mb as usize) * 1024 * 1024;
                     total_vram = total_vram.max(nvml_total);
-                    (nvml_free, (total_vram / 36).clamp(200 * 1024 * 1024, 340 * 1024 * 1024))
+                    (
+                        nvml_free,
+                        (total_vram / 24).clamp(320 * 1024 * 1024, 480 * 1024 * 1024),
+                    )
                 } else {
-                    (cu_free, 100 * 1024 * 1024)
+                    (cu_free, 160 * 1024 * 1024)
                 }
             } else {
-                (cu_free, 100 * 1024 * 1024)
+                (cu_free, 160 * 1024 * 1024)
             };
 
-            let max_offload_bytes = (total_vram * 95) / 100;
+            let max_offload_bytes = (total_vram * 93) / 100;
             let current_offloaded = self.offloaded_bytes.load(Ordering::Relaxed);
             free_vram < pressure_floor || current_offloaded > max_offload_bytes
         }

@@ -1,3 +1,4 @@
+mod chat_db;
 mod chat_template;
 mod downloader;
 mod gemma4;

@@ -1809,3 +1809,295 @@ fn repro_gemma4_long_generation_past_256() {
         "Genereringen degenererte!"
     );
 }
+
+#[test]
+fn test_chat_db_multi_thread_and_crash_recovery() {
+    use crate::chat_db::{ChatDatabase, MessageStatus};
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "hf_assistant_test_db_{}.sqlite",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let db = ChatDatabase::open_at(&tmp_path).expect("open temp sqlite db");
+
+    // Tråd 1: fullført samtale (skal IKKE få oppsummering ved oppstart!)
+    let t1 = db
+        .create_thread("Matteoppgave", "Svar kort.", "Gemma 4 E4B")
+        .expect("create t1");
+    db.append_message(t1, "Du", "Hva er integralet av 1/x?", MessageStatus::Completed)
+        .unwrap();
+    db.append_message(
+        t1,
+        "Modell",
+        "$$\\int \\frac{1}{x} \\, dx = \\ln|x| + C$$",
+        MessageStatus::Completed,
+    )
+    .unwrap();
+
+    // Tråd 2: simulert krasj midt i generering (status = 'streaming')
+    let t2 = db
+        .create_thread("Python-algoritme", "Svar presist.", "Gemma 4 12B")
+        .expect("create t2");
+    db.append_message(
+        t2,
+        "Du",
+        "Skriv Python-kode for 0 <= N <= 1000000.",
+        MessageStatus::Completed,
+    )
+    .unwrap();
+    db.append_message(
+        t2,
+        "Modell",
+        "💭 Tenker:\nVi må bruke O(N log N) sortering.\n---\n```python\ndef solve():\n    n = int(input())",
+        MessageStatus::Streaming,
+    )
+    .unwrap();
+
+    // Verifiser at tråder holdes helt adskilt + søk fungerer
+    assert_eq!(db.load_messages(t1).unwrap().len(), 2);
+    assert_eq!(db.load_messages(t2).unwrap().len(), 2);
+    let filtered = db.list_threads(Some("Python")).unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].id, t2);
+
+    // Simuler omstart og krasj-gjenoppretting
+    let recovered = db.recover_interrupted_on_startup(8192).unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].0, t2);
+
+    // Tråd 1 er urørt og fullført (ingen oppsummering!)
+    let t1_msgs = db.load_messages(t1).unwrap();
+    assert_eq!(t1_msgs.len(), 2);
+    assert!(!t1_msgs.iter().any(|m| m.status == MessageStatus::Summary));
+
+    // Tråd 2 er merket avbrutt og har nå oppsummering som SISTE melding
+    let t2_msgs = db.load_messages(t2).unwrap();
+    assert_eq!(t2_msgs.len(), 3);
+    assert_eq!(t2_msgs[1].status, MessageStatus::Interrupted);
+    assert_eq!(t2_msgs[2].status, MessageStatus::Summary);
+    assert_eq!(t2_msgs[2].sender, "Oppsummering");
+    assert!(
+        t2_msgs[2].content.contains("def solve()"),
+        "Oppsummeringen bør bevare kodesignatur: {}",
+        t2_msgs[2].content
+    );
+
+    let threads_after = db.list_threads(None).unwrap();
+    let row_t1 = threads_after.iter().find(|r| r.id == t1).unwrap();
+    let row_t2 = threads_after.iter().find(|r| r.id == t2).unwrap();
+    assert!(!row_t1.interrupted);
+    assert!(row_t2.interrupted);
+    assert!(row_t2.summary_budget_tokens >= 48);
+
+    // Test omdøping og sletting
+    db.rename_thread(t1, "Integrasjon av 1/x").unwrap();
+    assert_eq!(
+        db.list_threads(Some("Integrasjon")).unwrap()[0].title,
+        "Integrasjon av 1/x"
+    );
+    db.delete_thread(t1).unwrap();
+    assert_eq!(db.list_threads(None).unwrap().len(), 1);
+
+    drop(db);
+    let _ = std::fs::remove_file(&tmp_path);
+}
+
+#[test]
+fn test_summary_budget_algorithm_scaling_and_conditional_need() {
+    use crate::chat_db::{compute_summary_budget, MessageStatus, StoredMessage, SummarySizingContext};
+
+    let mk = |sender: &str, content: &str| StoredMessage {
+        id: 1,
+        thread_id: 1,
+        seq: 1,
+        sender: sender.to_string(),
+        content: content.to_string(),
+        status: MessageStatus::Completed,
+        estimated_tokens: 0,
+        created_at: 0,
+        updated_at: 0,
+    };
+
+    let ctx_done = SummarySizingContext {
+        effective_ctx_limit: 8192,
+        max_gen_tokens: 1024,
+        is_hybrid_cpu_heavy: false,
+        is_interrupted: false,
+        active_model_name: "Gemma 4".to_string(),
+    };
+
+    // Tom tråd -> baseline 48 tokens, ingen oppsummering nødvendig
+    let b_empty = compute_summary_budget(&[], &ctx_done);
+    assert_eq!(b_empty.target_tokens, 48);
+    assert!(!b_empty.summary_needed_now);
+
+    // Kort vs lang tråd -> monoton sublineær vekst
+    let short_msgs = vec![
+        mk("Du", "Hva er hovedstaden i Norge?"),
+        mk("Modell", "Hovedstaden i Norge er Oslo."),
+    ];
+    let long_prose = "Dette er en lengre forklaring om algoritmer, datastrukturer og dynamisk programmering. ".repeat(40);
+    let long_msgs = vec![
+        mk("Du", "Forklar dynamisk programmering grundig."),
+        mk("Modell", &long_prose),
+    ];
+    let b_short = compute_summary_budget(&short_msgs, &ctx_done);
+    let b_long = compute_summary_budget(&long_msgs, &ctx_done);
+    assert!(b_long.target_tokens > b_short.target_tokens);
+    assert!(!b_long.summary_needed_now);
+
+    // Avbrutt midt i kodeblokk + matte + resonnering -> anker-bonus + summary_needed_now = true
+    let interrupted_msgs = vec![
+        mk("Du", "Løs oppgaven der $0 \\le N \\le 10^6$ og $\\int_0^1 x^2 dx$."),
+        mk(
+            "Modell",
+            "💭 Tenker:\nVi sorterer først og bruker to pekere.\n---\n```python\ndef solve(n):\n    ans = 0\n    for i in range(n):\n        ans += i",
+        ),
+    ];
+    let mut ctx_interrupted = ctx_done.clone();
+    ctx_interrupted.is_interrupted = true;
+    let b_inter = compute_summary_budget(&interrupted_msgs, &ctx_interrupted);
+    assert!(b_inter.summary_needed_now);
+    assert_eq!(b_inter.unclosed_anchor_bonus, 55);
+    assert!(b_inter.code_tokens > 0);
+    assert!(b_inter.math_tokens > 0);
+    assert!(b_inter.thought_tokens > 0);
+    assert!(b_inter.target_tokens <= (8192 * 24) / 100);
+
+    // Hybrid CPU-tung skalering reduserer målbudsjettet for raskere prefill ved gjenopptakelse
+    let mut ctx_hybrid = ctx_interrupted.clone();
+    ctx_hybrid.is_hybrid_cpu_heavy = true;
+    let b_hybrid = compute_summary_budget(&interrupted_msgs, &ctx_hybrid);
+    assert!(b_hybrid.target_tokens <= b_inter.target_tokens);
+}
+
+#[test]
+fn test_extractive_summary_and_resume_context_safety() {
+    use crate::chat_db::{
+        build_extractive_interruption_summary, build_resume_messages, compute_summary_budget,
+        estimate_tokens, fit_messages_to_context_budget, MessageStatus, StoredMessage,
+        SummarySizingContext,
+    };
+    use crate::chat_template::ChatMessage;
+
+    let mk = |id: i64, sender: &str, content: &str, status: MessageStatus| StoredMessage {
+        id,
+        thread_id: 7,
+        seq: id,
+        sender: sender.to_string(),
+        content: content.to_string(),
+        status,
+        estimated_tokens: estimate_tokens(content),
+        created_at: 0,
+        updated_at: 0,
+    };
+
+    let msgs = vec![
+        mk(
+            1,
+            "Du",
+            "Lag Python-løsning for grensene 0 <= N <= 1000000 og 1 <= K <= 1000000.",
+            MessageStatus::Completed,
+        ),
+        mk(
+            2,
+            "Modell",
+            "💭 Tenker:\nSjekk kompleksitet O(N log N).\n---\n```python\ndef solve(n, k):\n    arr = sorted(range(n))\n    return arr",
+            MessageStatus::Interrupted,
+        ),
+    ];
+
+    let ctx = SummarySizingContext {
+        effective_ctx_limit: 4096,
+        max_gen_tokens: 512,
+        is_hybrid_cpu_heavy: false,
+        is_interrupted: true,
+        active_model_name: "Gemma 4".to_string(),
+    };
+    let budget = compute_summary_budget(&msgs, &ctx);
+    let summary = build_extractive_interruption_summary(&msgs, &budget, "avbrutt av bruker");
+    assert!(summary.contains("Oppsummering ved avbrudd"));
+    assert!(summary.contains("def solve(n, k)"));
+    let summary_words = summary.split_whitespace().count();
+    let max_words = ((budget.max_tokens as f64) * 0.85).ceil() as usize + 12;
+    assert!(
+        summary_words <= max_words,
+        "Oppsummering oversteg budsjett: {} ord > maks {}",
+        summary_words,
+        max_words
+    );
+
+    let resume_msgs = build_resume_messages(&msgs, Some(&summary), 2048, 512);
+    assert!(!resume_msgs.is_empty());
+    assert_eq!(resume_msgs.last().unwrap().role, "user");
+    assert!(resume_msgs.last().unwrap().content.contains("Fortsett"));
+
+    // Verifiser at 40 lange turer alltid trimmes trygt under stram kontekstgrense (1024 tokens)
+    let mut huge_history = Vec::new();
+    for i in 0..40 {
+        huge_history.push(ChatMessage {
+            role: "user".to_string(),
+            content: format!("Spørsmål {} med mye bakgrunnstekst: {}", i, "ord ".repeat(60)),
+        });
+        huge_history.push(ChatMessage {
+            role: "assistant".to_string(),
+            content: format!("Svar {} med detaljert analyse: {}", i, "tekst ".repeat(60)),
+        });
+    }
+    let fitted = fit_messages_to_context_budget(
+        &huge_history,
+        "System prompt.",
+        1024,
+        256,
+        Some("Kort oppsummering av tidligere turer."),
+    );
+    let total_est: usize = fitted.iter().map(|m| estimate_tokens(&m.content)).sum();
+    assert!(
+        total_est < 820,
+        "Trimmet historikk overskred kontekstbudsjett: {} tokens",
+        total_est
+    );
+}
+
+#[test]
+fn test_gemma4_thought_budget_guard_bounds() {
+    use crate::inference::LocalLlm;
+
+    // Liten max_tokens (128) -> må alltid sette av minst halvparten til synlig svar
+    let b_small = LocalLlm::compute_gemma4_thought_budget(128, 100, 8192);
+    assert!(b_small >= 64 && b_small < 128);
+
+    // Normal max_tokens (800) -> ~65 % til tenking, >= 35 % reservert til slutt-svar
+    let b_mid = LocalLlm::compute_gemma4_thought_budget(800, 200, 8192);
+    assert!(b_mid <= 520 && b_mid >= 200);
+
+    // Stor max_tokens (4096) -> hardt tak <= 2048 så Gemma 4 aldri spinner evig i tenkekanalen
+    let b_big = LocalLlm::compute_gemma4_thought_budget(4096, 300, 8192);
+    assert!(b_big <= 2048);
+
+    // Nær kontekstgrensen -> krymper automatisk så det aldri krasjer/overskrider KV
+    let b_near = LocalLlm::compute_gemma4_thought_budget(2048, 7800, 8192);
+    assert!(b_near <= 200);
+}
+
+#[test]
+fn test_deeply_nested_malformed_latex_no_stack_overflow() {
+    use crate::math_render::{latex_to_unicode, needs_2d_rendering, parse_latex_math};
+
+    // 200 nivåer dypt nøstet uferdig LaTeX (kan oppstå under kuttet/lang matte-resonnering)
+    let mut pathological = String::new();
+    for _ in 0..200 {
+        pathological.push_str(r"\frac{1}{");
+    }
+    pathological.push('x');
+    // Intensjonelt ubalanserte krøllparenteser + 200 \left(
+    for _ in 0..200 {
+        pathological.push_str(r"\left(");
+    }
+    let ast = parse_latex_math(&pathological);
+    let _ = needs_2d_rendering(&ast);
+    let uni = latex_to_unicode(&pathological);
+    assert!(!uni.is_empty());
+}

@@ -1,6 +1,6 @@
 [package]
 name = "hf_local_assistant"
-version = "0.2.8"
+version = "0.2.9"
 edition = "2021"
 
 [dependencies]
@@ -15,6 +15,7 @@ futures-util = "0.3"
 rayon = "1.10"
 tokenizers = "0.21"
 eframe = { version = "0.28", features = ["glow"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [profile.release]
 opt-level = 3

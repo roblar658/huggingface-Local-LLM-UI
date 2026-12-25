@@ -5505,6 +5505,7 @@ pub struct Qwen35NativeEngine {
     ssm_state_size: usize,
     ssm_time_step_rank: usize,
     ssm_n_group: usize,
+    last_kv_evict: Option<std::time::Instant>,
 }
 
 impl Qwen35NativeEngine {
@@ -5625,6 +5626,7 @@ impl Qwen35NativeEngine {
             ssm_state_size,
             ssm_time_step_rank,
             ssm_n_group,
+            last_kv_evict: None,
         };
 
         if let Some(cuda) = crate::gpu::CudaEngine::global() {
@@ -5700,6 +5702,7 @@ impl Qwen35NativeEngine {
         // KRITISK: Evakuer KUN fra GPU VRAM ved reelt VRAM-trykk eller overoppheting –
         // ALDRI pga. høyt system-RAM-forbruk (det ville flyttet lag INN i den fulle system-RAM-en!).
         if cuda.is_vram_under_pressure() || snap.gpu_temp_c >= 88 {
+            self.last_kv_evict = Some(std::time::Instant::now());
             for i in (0..self.blocks.len()).rev() {
                 if self.blocks[i].gpu_bytes() > 0 {
                     self.blocks[i].evict_from_gpu();
@@ -5716,7 +5719,13 @@ impl Qwen35NativeEngine {
                 self.output.evict_from_gpu();
                 return Some("⚡ Dynamisk avlasting: flyttet output-lag til CPU".to_string());
             }
-        } else if !cuda.is_vram_under_pressure() && snap.gpu_temp_c < 82 {
+        } else if !cuda.is_vram_under_pressure()
+            && snap.gpu_temp_c < 82
+            && self
+                .last_kv_evict
+                .map(|t| t.elapsed() >= std::time::Duration::from_secs(30))
+                .unwrap_or(true)
+        {
             for i in 0..self.blocks.len() {
                 if !self.blocks[i].is_on_gpu() {
                     let needed = self.blocks[i]
@@ -6265,6 +6274,7 @@ pub struct StandardNativeEngine {
     sliding_window: usize,
     attn_logit_softcapping: f32,
     final_logit_softcapping: f32,
+    last_kv_evict: Option<std::time::Instant>,
 }
 
 impl StandardNativeEngine {
@@ -6442,6 +6452,7 @@ impl StandardNativeEngine {
             sliding_window,
             attn_logit_softcapping,
             final_logit_softcapping,
+            last_kv_evict: None,
         };
 
         if let Some(cuda) = crate::gpu::CudaEngine::global() {
@@ -6534,6 +6545,7 @@ impl StandardNativeEngine {
         // KRITISK: Evakuer KUN fra GPU VRAM ved reelt VRAM-trykk eller overoppheting –
         // ALDRI pga. høyt system-RAM-forbruk (det ville flyttet lag INN i den fulle system-RAM-en!).
         if cuda.is_vram_under_pressure() || snap.gpu_temp_c >= 88 {
+            self.last_kv_evict = Some(std::time::Instant::now());
             for i in (0..self.blocks.len()).rev() {
                 if self.blocks[i].gpu_bytes() > 0 {
                     self.blocks[i].evict_from_gpu();
@@ -6550,7 +6562,13 @@ impl StandardNativeEngine {
                 self.output.evict_from_gpu();
                 return Some("⚡ Dynamisk avlasting: flyttet output-lag til CPU".to_string());
             }
-        } else if !cuda.is_vram_under_pressure() && snap.gpu_temp_c < 82 {
+        } else if !cuda.is_vram_under_pressure()
+            && snap.gpu_temp_c < 82
+            && self
+                .last_kv_evict
+                .map(|t| t.elapsed() >= std::time::Duration::from_secs(30))
+                .unwrap_or(true)
+        {
             for i in 0..self.blocks.len() {
                 if !self.blocks[i].is_on_gpu() {
                     let needed = self.blocks[i]
@@ -6683,15 +6701,18 @@ impl StandardNativeEngine {
                         kv_sync_ok = true;
                         break;
                     }
+                    self.last_kv_evict = Some(std::time::Instant::now());
                     let evict_idx = gpu_prefix - 1;
                     self.blocks[evict_idx].evict_from_gpu();
                     gpu_prefix -= 1;
                 }
                 if !kv_sync_ok {
+                    self.last_kv_evict = Some(std::time::Instant::now());
                     for blk in &mut self.blocks {
                         if let Some(ref gkv) = blk.gpu_kv {
                             let _ = gkv.download_tail_to_cpu_f32(&mut blk.k_cache, &mut blk.v_cache);
                         }
+                        blk.gpu_kv = None;
                     }
                 }
                 if kv_sync_ok && gpu_prefix > 0 {
@@ -7165,13 +7186,19 @@ pub struct LocalLlm {
     pub default_temp: Option<f32>,
     pub default_top_p: Option<f32>,
     pub default_top_k: Option<usize>,
+    #[allow(dead_code)]
+    pub model_context_length: usize,
+    safe_context_limit: usize,
     eos_ids: Vec<u32>,
     gemma4_end_channel_id: Option<u32>,
+    qwen_end_think_id: Option<u32>,
     current_pos: usize,
     cached_tokens: Vec<u32>,
     pending_token: Option<u32>,
     stopped_at_limit: bool,
-    last_disable_thinking: bool,
+    hit_context_limit: bool,
+    thought_guarded: bool,
+    in_open_gemma4_thought: bool,
     pub last_stats: GenerationStats,
     governor: std::sync::Arc<crate::hardware::ResourceGovernor>,
     last_dynamic_adjust: std::time::Instant,
@@ -7437,16 +7464,44 @@ impl LocalLlm {
         } else {
             None
         };
+        let qwen_end_think_id = tokenizer.token_to_id("</think>");
+
+        let model_context_length = gguf
+            .get_usize(&format!("{}.context_length", architecture))
+            .or_else(|_| gguf.get_usize("llama.context_length"))
+            .unwrap_or(8192)
+            .max(1024);
+
+        let hw_ctx_cap = {
+            let mut sys = sysinfo::System::new();
+            sys.refresh_memory();
+            let total_ram_gb = sys.total_memory() as f64 / (1024.0 * 1024.0 * 1024.0);
+            let vram_mb = crate::gpu::query_gpu_telemetry()
+                .map(|t| t.vram_total_mb)
+                .unwrap_or(0);
+            if vram_mb >= 20_000 && total_ram_gb >= 30.0 {
+                32_768
+            } else if vram_mb >= 11_000 && total_ram_gb >= 15.0 {
+                16_384
+            } else if total_ram_gb >= 24.0 {
+                12_288
+            } else {
+                8_192
+            }
+        };
+        let safe_context_limit = model_context_length.min(hw_ctx_cap).max(1024);
 
         let default_temp = gguf.get_f32("general.sampling.temp").ok();
         let default_top_p = gguf.get_f32("general.sampling.top_p").ok();
         let default_top_k = gguf.get_usize("general.sampling.top_k").ok();
 
         println!(
-            "Bygger hybrid CUDA PTX / AVX2+FMA inferensmotor for '{}' (arkitektur: '{}', chat-mal: {}, EOS: {:?})...",
+            "Bygger hybrid CUDA PTX / AVX2+FMA inferensmotor for '{}' (arkitektur: '{}', chat-mal: {}, trygg ctx: {}/{}, EOS: {:?})...",
             model_name,
             architecture,
             chat_style.display_name(),
+            safe_context_limit,
+            model_context_length,
             eos_ids
         );
 
@@ -7482,17 +7537,63 @@ impl LocalLlm {
             default_temp,
             default_top_p,
             default_top_k,
+            model_context_length,
+            safe_context_limit,
             eos_ids,
             gemma4_end_channel_id,
+            qwen_end_think_id,
             current_pos: 0,
             cached_tokens: Vec::new(),
             pending_token: None,
             stopped_at_limit: false,
-            last_disable_thinking: true,
+            hit_context_limit: false,
+            thought_guarded: false,
+            in_open_gemma4_thought: false,
             last_stats: GenerationStats::default(),
             governor,
             last_dynamic_adjust: std::time::Instant::now() - std::time::Duration::from_secs(10),
         })
+    }
+
+    pub fn effective_context_limit(&self) -> usize {
+        self.safe_context_limit
+    }
+
+    #[allow(dead_code)]
+    pub fn current_kv_tokens(&self) -> usize {
+        self.current_pos
+    }
+
+    pub fn last_stopped_at_limit(&self) -> bool {
+        self.stopped_at_limit
+    }
+
+    pub fn last_hit_context_limit(&self) -> bool {
+        self.hit_context_limit
+    }
+
+    #[allow(dead_code)]
+    pub fn last_thought_guarded(&self) -> bool {
+        self.thought_guarded
+    }
+
+    /// Beregner et trygt tak for antall resonnerings-tokens i Gemma 4 `<|channel>thought` slik at
+    /// modellen ALDRI resonnerer seg forbi KV-/VRAM-grensen eller brenner opp hele svarbudsjettet.
+    pub fn compute_gemma4_thought_budget(
+        max_tokens: usize,
+        current_pos: usize,
+        effective_ctx: usize,
+    ) -> usize {
+        let answer_reserve = if max_tokens < 256 {
+            (max_tokens / 2).max(48)
+        } else {
+            ((max_tokens * 35) / 100).clamp(128, 768)
+        };
+        let from_gen = max_tokens.saturating_sub(answer_reserve).min(2048);
+        let ctx_headroom = effective_ctx
+            .saturating_sub(current_pos)
+            .saturating_sub(answer_reserve.max(192));
+        from_gen.min(ctx_headroom).max(64)
     }
 
     pub fn set_sampling_extras(&mut self, top_k: usize, repeat_penalty: f32) {
@@ -7506,6 +7607,9 @@ impl LocalLlm {
         self.current_pos = 0;
         self.pending_token = None;
         self.stopped_at_limit = false;
+        self.hit_context_limit = false;
+        self.thought_guarded = false;
+        self.in_open_gemma4_thought = false;
     }
 
     fn check_and_adjust_placement(
@@ -7545,6 +7649,15 @@ impl LocalLlm {
     {
         if tokens.is_empty() {
             bail!("Ingen tokens å prosessere i prefill");
+        }
+        let ctx_limit = self.safe_context_limit;
+        if self.current_pos.saturating_add(tokens.len()) >= ctx_limit {
+            self.hit_context_limit = true;
+            bail!(
+                "Konteksten ({} tokens) overskrider trygg kontekstgrense ({} tokens). Start en ny tråd eller bruk «Fortsett der du slapp» med oppsummering.",
+                self.current_pos.saturating_add(tokens.len()),
+                ctx_limit
+            );
         }
         let mut offset = 0usize;
         let mut last_logits = Vec::new();
@@ -7652,7 +7765,10 @@ impl LocalLlm {
         self.sampler.top_p = top_p as f32;
         self.pending_token = None;
         self.stopped_at_limit = false;
-        self.last_disable_thinking = disable_thinking;
+        self.hit_context_limit = false;
+        self.thought_guarded = false;
+        self.in_open_gemma4_thought = false;
+        let effective_ctx = self.safe_context_limit;
 
         let sys_clean = if system_prompt.trim().is_empty() {
             "Du er en ekstremt kortfattet assistent. Svar kun med selve svaret på norsk i maksimalt 1–2 korte setninger uten innledning. Om ikke mulig, øk antall setninger med 1 inntil det gir mening."
@@ -7677,6 +7793,15 @@ impl LocalLlm {
         let prompt_tokens = tokens.get_ids().to_vec();
         if prompt_tokens.is_empty() {
             return Ok(String::new());
+        }
+        if prompt_tokens.len().saturating_add(32) >= effective_ctx {
+            self.hit_context_limit = true;
+            self.stopped_at_limit = true;
+            bail!(
+                "Samtalekonteksten ({} tokens) er for nær trygg grense ({} tokens). Bruk oppsummering eller ny tråd for å fortsette trygt.",
+                prompt_tokens.len(),
+                effective_ctx
+            );
         }
 
         // Prefix KV-Cache Reuse! Sammenlign med tidligere cached_tokens:
@@ -7709,8 +7834,17 @@ impl LocalLlm {
         let t_start = std::time::Instant::now();
         let eos_ids = self.eos_ids.clone();
         let gemma4_end_ch = self.gemma4_end_channel_id;
+        let qwen_end_think = self.qwen_end_think_id;
         let mut in_gemma4_thought = self.chat_style == ChatTemplateStyle::Gemma4 && !disable_thinking;
         let mut emitted_thought_header = false;
+        let mut thought_tokens_emitted = 0usize;
+        let thought_budget = Self::compute_gemma4_thought_budget(
+            max_tokens,
+            prompt_tokens.len(),
+            effective_ctx,
+        );
+        let mut in_xml_think = false;
+        let mut xml_think_tokens = 0usize;
 
         let mut generated_tokens: Vec<u32> = Vec::with_capacity(max_tokens.min(1024));
         let mut decoder = FastIncrementalDecoder::new();
@@ -7746,19 +7880,20 @@ impl LocalLlm {
 
         // Hjelpefunksjon for å håndtere Gemma 4 `<channel|>`-overgang fra tenking til endelig svar
         let mut emit_token_piece = |tok: u32,
+                                    in_thought: &mut bool,
                                     dec: &mut FastIncrementalDecoder,
                                     tok_ref: &Tokenizer,
                                     vis: &mut String,
                                     cb: &mut F|
          -> Result<bool> {
-            if Some(tok) == gemma4_end_ch && in_gemma4_thought {
+            if Some(tok) == gemma4_end_ch && *in_thought {
                 if let Ok(Some(rest)) = dec.finish(tok_ref) {
                     vis.push_str(&rest);
                     if !cb(&rest) {
                         return Ok(false);
                     }
                 }
-                in_gemma4_thought = false;
+                *in_thought = false;
                 if emitted_thought_header {
                     let sep = "\n---\n";
                     vis.push_str(sep);
@@ -7768,7 +7903,7 @@ impl LocalLlm {
                 }
                 return Ok(true);
             }
-            if in_gemma4_thought && !emitted_thought_header {
+            if *in_thought && !emitted_thought_header {
                 let hdr = "💭 Tenker:\n";
                 emitted_thought_header = true;
                 vis.push_str(hdr);
@@ -7787,19 +7922,25 @@ impl LocalLlm {
 
         generated_tokens.push(next_token);
         self.pending_token = Some(next_token);
+        if in_gemma4_thought && Some(next_token) != gemma4_end_ch {
+            thought_tokens_emitted += 1;
+        }
         if !emit_token_piece(
             next_token,
+            &mut in_gemma4_thought,
             &mut decoder,
             &self.tokenizer,
             &mut visible_text,
             &mut on_token,
         )? {
+            self.in_open_gemma4_thought = in_gemma4_thought;
             return Ok(visible_text);
         }
 
         let mut last_speed_report = std::time::Instant::now();
+        let max_decode_steps = max_tokens.saturating_sub(1);
 
-        for _ in 0..max_tokens.saturating_sub(1) {
+        for step_idx in 0..max_decode_steps {
             let snap = self.governor.pace_and_recover(cancel_flag, &mut on_status)?;
             if let Some(msg) = self.check_and_adjust_placement(&snap) {
                 on_status(&msg);
@@ -7808,7 +7949,122 @@ impl LocalLlm {
                 self.pending_token = None;
                 break;
             }
+            // Hard kontekstgrense-vakt: stopp alltid ryddig FØR KV-cache kan krasje eller overskride VRAM/RAM!
+            if self.current_pos.saturating_add(2) >= effective_ctx {
+                self.stopped_at_limit = true;
+                self.hit_context_limit = true;
+                on_status("Nådde trygg kontekstgrense – avslutter svar ryddig.");
+                break;
+            }
+
             let tok_to_feed = self.pending_token.take().unwrap_or(next_token);
+
+            // GEMMA 4 RESONNERINGSVAKT: Hvis modellen resonnerer for lenge inni `<|channel>thought`
+            // uten å lukke med `<channel|>`, lukk tenkekanalen kontrollert slik at modellen skriver
+            // det endelige svaret i stedet for å brenne opp VRAM/kontekst og krasje!
+            let remaining_steps = max_decode_steps.saturating_sub(step_idx);
+            let ctx_near_for_thought = self.current_pos.saturating_add(192) >= effective_ctx;
+            let force_close_gemma4_thought = in_gemma4_thought
+                && gemma4_end_ch.is_some()
+                && (thought_tokens_emitted >= thought_budget
+                    || ctx_near_for_thought
+                    || (remaining_steps <= 96 && thought_tokens_emitted >= 64));
+
+            if force_close_gemma4_thought {
+                let end_ch_id = gemma4_end_ch.unwrap();
+                if let Ok(Some(rest)) = decoder.finish(&self.tokenizer) {
+                    visible_text.push_str(&rest);
+                    if !on_token(&rest) {
+                        self.in_open_gemma4_thought = false;
+                        break;
+                    }
+                }
+                in_gemma4_thought = false;
+                self.thought_guarded = true;
+                let notice = "\n[Resonneringsgrense nådd – skriver endelig svar]\n---\n";
+                visible_text.push_str(notice);
+                if !on_token(notice) {
+                    break;
+                }
+                on_status("Gemma 4 resonneringsgrense nådd – går over til endelig svar...");
+
+                // Mat siste tenke-token + `<channel|>` inn i KV-cachen i trygg rekkefølge
+                let pos = self.current_pos;
+                let pair = [tok_to_feed, end_ch_id];
+                let engine_ref = &mut self.engine;
+                let mut logits = self.governor.run_in_optimal_pool(snap.level, || {
+                    engine_ref.forward(&pair, pos, true, cancel_flag)
+                })?;
+                self.current_pos += 2;
+                self.cached_tokens.push(tok_to_feed);
+                self.cached_tokens.push(end_ch_id);
+
+                next_token = self
+                    .sampler
+                    .sample_with_history_mut(&mut logits, &generated_tokens);
+                if eos_ids.contains(&next_token) {
+                    self.pending_token = None;
+                    break;
+                }
+                generated_tokens.push(next_token);
+                self.pending_token = Some(next_token);
+                if !emit_token_piece(
+                    next_token,
+                    &mut in_gemma4_thought,
+                    &mut decoder,
+                    &self.tokenizer,
+                    &mut visible_text,
+                    &mut on_token,
+                )? {
+                    break;
+                }
+                continue;
+            }
+
+            // Tilsvarende vakt for `<think>...</think>`-modeller (Qwen 3 / DeepSeek-R1)
+            if in_xml_think
+                && qwen_end_think.is_some()
+                && (xml_think_tokens >= thought_budget || ctx_near_for_thought)
+            {
+                let end_th_id = qwen_end_think.unwrap();
+                in_xml_think = false;
+                self.thought_guarded = true;
+                let notice = "\n</think>\n";
+                visible_text.push_str(notice);
+                if !on_token(notice) {
+                    break;
+                }
+                let pos = self.current_pos;
+                let pair = [tok_to_feed, end_th_id];
+                let engine_ref = &mut self.engine;
+                let mut logits = self.governor.run_in_optimal_pool(snap.level, || {
+                    engine_ref.forward(&pair, pos, true, cancel_flag)
+                })?;
+                self.current_pos += 2;
+                self.cached_tokens.push(tok_to_feed);
+                self.cached_tokens.push(end_th_id);
+                next_token = self
+                    .sampler
+                    .sample_with_history_mut(&mut logits, &generated_tokens);
+                if eos_ids.contains(&next_token) {
+                    self.pending_token = None;
+                    break;
+                }
+                generated_tokens.push(next_token);
+                self.pending_token = Some(next_token);
+                if !emit_token_piece(
+                    next_token,
+                    &mut in_gemma4_thought,
+                    &mut decoder,
+                    &self.tokenizer,
+                    &mut visible_text,
+                    &mut on_token,
+                )? {
+                    break;
+                }
+                continue;
+            }
+
             let pos = self.current_pos;
             let engine_ref = &mut self.engine;
             let mut logits = self.governor.run_in_optimal_pool(snap.level, || {
@@ -7828,12 +8084,29 @@ impl LocalLlm {
             generated_tokens.push(next_token);
             self.pending_token = Some(next_token);
 
+            if in_gemma4_thought && Some(next_token) != gemma4_end_ch {
+                thought_tokens_emitted += 1;
+            }
+            if !in_gemma4_thought {
+                if !in_xml_think && visible_text.ends_with("<think>") {
+                    in_xml_think = true;
+                }
+                if in_xml_think {
+                    if Some(next_token) == qwen_end_think || visible_text.ends_with("</think>") {
+                        in_xml_think = false;
+                    } else {
+                        xml_think_tokens += 1;
+                    }
+                }
+            }
+
             if has_excessive_repetition(&generated_tokens) {
                 break;
             }
 
             if !emit_token_piece(
                 next_token,
+                &mut in_gemma4_thought,
                 &mut decoder,
                 &self.tokenizer,
                 &mut visible_text,
@@ -7856,6 +8129,8 @@ impl LocalLlm {
                 }
             }
         }
+
+        self.in_open_gemma4_thought = in_gemma4_thought;
 
         if let Ok(Some(rest)) = decoder.finish(&self.tokenizer) {
             visible_text.push_str(&rest);
@@ -7893,7 +8168,13 @@ impl LocalLlm {
         self.sampler.temperature = temperature as f32;
         self.sampler.top_p = top_p as f32;
         let eos_ids = self.eos_ids.clone();
+        let effective_ctx = self.safe_context_limit;
         let mut accumulated_answer = current_answer.to_string();
+
+        // Sikkerhetsvakt: aldri fortsett forbi trygg kontekstgrense (ellers risikerer vi OOM/krasj)
+        if self.hit_context_limit || self.current_pos.saturating_add(96) >= effective_ctx {
+            return Ok(accumulated_answer);
+        }
 
         // Hurtigutgang: Hvis modellen stoppet naturlig på EOS og svaret IKKE er avkuttet,
         // unngå unødvendig ekstra genereringsrunde for raskest mulig svartid!
@@ -7901,9 +8182,12 @@ impl LocalLlm {
             return Ok(accumulated_answer);
         }
 
-        // Steg 1: Hvis modellen traff maks-tokens midt i en setning, la den skrive ferdig
-        // den påbegynte setningen direkte fra eksisterende KV-posisjon uten avbrudd.
-        if self.stopped_at_limit && looks_cut_off(&accumulated_answer) && self.pending_token.is_some()
+        // Steg 1: Hvis modellen traff maks-tokens midt i en setning (og ikke sitter fast inni åpen tenkekanal),
+        // la den skrive ferdig den påbegynte setningen direkte fra eksisterende KV-posisjon uten avbrudd.
+        if self.stopped_at_limit
+            && !self.in_open_gemma4_thought
+            && looks_cut_off(&accumulated_answer)
+            && self.pending_token.is_some()
         {
             on_status("Fullfører påbegynt setning (gjenbruker KV-cache)...");
             let mut tail_tokens: Vec<u32> = Vec::new();
@@ -7911,6 +8195,10 @@ impl LocalLlm {
             let extra_budget = (max_tokens / 2).clamp(80, 260);
 
             for step in 0..extra_budget {
+                if self.current_pos.saturating_add(2) >= effective_ctx {
+                    self.hit_context_limit = true;
+                    break;
+                }
                 let snap = self.governor.pace_and_recover(cancel_flag, &mut on_status)?;
                 if let Some(msg) = self.check_and_adjust_placement(&snap) {
                     on_status(&msg);
@@ -7931,6 +8219,7 @@ impl LocalLlm {
                     .sample_with_history_mut(&mut logits, &tail_tokens);
                 if eos_ids.contains(&next_token) {
                     self.pending_token = None;
+                    self.stopped_at_limit = false;
                     break;
                 }
                 tail_tokens.push(next_token);
@@ -7948,6 +8237,7 @@ impl LocalLlm {
                 }
 
                 if step >= 24 && !looks_cut_off(&accumulated_answer) {
+                    self.stopped_at_limit = false;
                     break;
                 }
             }
@@ -7958,16 +8248,28 @@ impl LocalLlm {
             }
         }
 
-        // Steg 2: Hvis svaret fortsatt er avkuttet, be modellen fortsette i sin egen chat-mal
-        if looks_cut_off(&accumulated_answer) {
+        // Steg 2: Hvis svaret fortsatt er avkuttet (og vi har trygg kontekstplass), be modellen
+        // fortsette i sin egen chat-mal med TENKING DEAKTIVERT så den aldri starter en ny tenkespiral!
+        if looks_cut_off(&accumulated_answer)
+            && !self.hit_context_limit
+            && self.current_pos.saturating_add(128) < effective_ctx
+        {
             on_status("Svaret ble kuttet – fortsetter direkte fra hurtigbuffer...");
-            let turn_prompt = format_followup_turn(
+            let base_turn_prompt = format_followup_turn(
                 self.chat_style,
                 &self.architecture,
                 &self.model_name,
                 "Svaret ovenfor ble avbrutt før det var ferdig. Fortsett direkte der det sluttet, uten innledning og uten å gjenta noe.",
-                self.last_disable_thinking,
+                true, // ALLTID disable_thinking = true i oppfølging for å hindre uendelig Gemma 4 tenkespiral!
             );
+            let turn_prompt = if self.chat_style == ChatTemplateStyle::Gemma4
+                && self.in_open_gemma4_thought
+            {
+                self.in_open_gemma4_thought = false;
+                format!("<channel|>{}", base_turn_prompt)
+            } else {
+                base_turn_prompt
+            };
 
             let encoded = self
                 .tokenizer
@@ -7980,6 +8282,11 @@ impl LocalLlm {
                 delta_tokens.push(unfed);
             }
             delta_tokens.extend_from_slice(&turn_ids);
+
+            if self.current_pos.saturating_add(delta_tokens.len() + 32) >= effective_ctx {
+                self.hit_context_limit = true;
+                return Ok(accumulated_answer);
+            }
 
             let mut logits = self.prefill_tokens_chunked(&delta_tokens, cancel_flag, &mut on_status)?;
             let mut next_token = self.sampler.sample_with_history_mut(&mut logits, &[]);
@@ -8003,12 +8310,17 @@ impl LocalLlm {
                     cb(sep)
                 };
 
-                let round_budget = ((max_tokens * 3) / 4).max(160);
+                let round_budget = ((max_tokens * 3) / 4).clamp(160, 1024);
                 for _ in 0..round_budget.saturating_sub(1) {
+                    if self.current_pos.saturating_add(2) >= effective_ctx {
+                        self.hit_context_limit = true;
+                        break;
+                    }
                     if !streaming_started {
                         match classify_eval_buffer(&eval_buffer) {
                             EvalDecision::Complete => {
                                 self.pending_token = None;
+                                self.stopped_at_limit = false;
                                 break;
                             }
                             EvalDecision::ContinueWith(cleaned) => {
@@ -8040,6 +8352,7 @@ impl LocalLlm {
                         .sample_with_history_mut(&mut logits, &round_tokens);
                     if eos_ids.contains(&next_token) {
                         self.pending_token = None;
+                        self.stopped_at_limit = false;
                         break;
                     }
                     round_tokens.push(next_token);
