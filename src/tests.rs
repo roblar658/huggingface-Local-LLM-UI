@@ -2101,3 +2101,225 @@ fn test_deeply_nested_malformed_latex_no_stack_overflow() {
     let uni = latex_to_unicode(&pathological);
     assert!(!uni.is_empty());
 }
+
+#[test]
+fn test_python_code_detection_and_sample_input_extractor() {
+    use crate::chat_db::{MessageStatus, StoredMessage};
+    use crate::math_render::is_python_code_block;
+    use crate::py_runner::extract_sample_input_from_messages;
+
+    assert!(is_python_code_block("python", "print(1)"));
+    assert!(is_python_code_block("python3", "x = 42"));
+    assert!(is_python_code_block("py", "import sys"));
+    assert!(is_python_code_block("", "def solve():\n    print(42)"));
+    assert!(!is_python_code_block("rust", "fn main() {}"));
+    assert!(!is_python_code_block("", "fn main() { println!(\"hi\"); }"));
+    assert!(!is_python_code_block("", "#include <iostream>\nint main() {}"));
+
+    let msgs = vec![StoredMessage {
+        id: 1,
+        thread_id: 1,
+        seq: 1,
+        sender: "Du".to_string(),
+        content: "Sample Input 1          Sample Output 1\n5 200                   1\n4 4\n4 -4\n".to_string(),
+        status: MessageStatus::Completed,
+        estimated_tokens: 20,
+        created_at: 0,
+        updated_at: 0,
+    }];
+    let sample = extract_sample_input_from_messages(&msgs).expect("extract sample input");
+    assert_eq!(sample, "5 200\n4 4\n4 -4");
+}
+
+#[test]
+fn test_python_runner_with_stdin_and_cprofile_e2e() {
+    use crate::py_runner::{
+        detect_python3, format_run_result_for_chat, run_python_blocking, ProfileSortKey,
+        PythonRunRequest,
+    };
+
+    if detect_python3().is_none() {
+        return;
+    }
+
+    let code = r#"import sys
+
+def compute_squares(n):
+    return sum(i * i for i in range(1, n + 1))
+
+def main():
+    line = sys.stdin.readline().strip()
+    n = int(line)
+    print(f"RESULT={compute_squares(n)}")
+
+if __name__ == "__main__":
+    main()
+"#;
+
+    let res = run_python_blocking(PythonRunRequest {
+        code: code.to_string(),
+        stdin_input: "2500\n".to_string(),
+        interactive_stdin: false,
+        enable_cprofile: true,
+        sort_key: ProfileSortKey::CumTime,
+        top_rows: 15,
+        timeout_secs: 15,
+    });
+
+    assert!(res.error_msg.is_none(), "error_msg: {:?}", res.error_msg);
+    assert!(!res.timed_out && !res.cancelled);
+    assert_eq!(res.exit_code, Some(0), "stderr: {}", res.stderr);
+    // sum(1..=2500 of i^2) = 2500 * 2501 * 5001 / 6 = 5211458750
+    assert!(
+        res.stdout.contains("RESULT=5211458750"),
+        "Uventet stdout: {:?}",
+        res.stdout
+    );
+    assert!(res.profile_total_calls > 0, "cProfile skal rapportere kall");
+    assert!(
+        res.profile_table.contains("script.py") && res.profile_table.contains("compute_squares"),
+        "cProfile-tabell mangler script.py/compute_squares:\n{}",
+        res.profile_table
+    );
+    assert!(
+        res.top_user_hotspot.is_some(),
+        "Skal identifisere største brukerfunksjon"
+    );
+
+    let msg = format_run_result_for_chat(
+        &res,
+        "2500\n",
+        true,
+        true,
+        true,
+        "Optimaliser gjerne koden.",
+    );
+    assert!(msg.contains("Optimaliser gjerne koden."));
+    assert!(msg.contains("RESULT=5211458750"));
+    assert!(msg.contains("cProfile-profilering"));
+}
+
+#[test]
+fn test_python_runner_exception_still_profiles_and_timeout_kills() {
+    use crate::py_runner::{detect_python3, run_python_blocking, ProfileSortKey, PythonRunRequest};
+
+    if detect_python3().is_none() {
+        return;
+    }
+
+    // 1. Unntak skal gi ren script.py-traceback OG fortsatt produsere cProfile-tabell!
+    let err_res = run_python_blocking(PythonRunRequest {
+        code: "def boom():\n    raise ValueError('testfeil_123')\nboom()\n".to_string(),
+        stdin_input: String::new(),
+        interactive_stdin: false,
+        enable_cprofile: true,
+        sort_key: ProfileSortKey::CumTime,
+        top_rows: 10,
+        timeout_secs: 10,
+    });
+    assert_eq!(err_res.exit_code, Some(1));
+    assert!(err_res.stderr.contains("ValueError: testfeil_123"));
+    assert!(err_res.stderr.contains("script.py"));
+    assert!(
+        err_res.profile_total_calls > 0 && err_res.profile_table.contains("boom"),
+        "cProfile skal lagres selv når skriptet kaster unntak!"
+    );
+
+    // 2. Timeout skal terminere prosessen kontrollert uten å henge
+    let t0 = std::time::Instant::now();
+    let to_res = run_python_blocking(PythonRunRequest {
+        code: "import time\ntime.sleep(10)\n".to_string(),
+        stdin_input: String::new(),
+        interactive_stdin: false,
+        enable_cprofile: false,
+        sort_key: ProfileSortKey::CumTime,
+        top_rows: 10,
+        timeout_secs: 2,
+    });
+    assert!(to_res.timed_out);
+    assert!(t0.elapsed().as_secs() < 6);
+}
+
+#[test]
+fn test_ocr_math_symbols_series_integrals_roots_fractions_e2e() {
+    use crate::ocr::{OcrEngine, OcrMode};
+
+    // Lag 2 testbilder med Cambria Math (rekke + brøk + integral + rot, samt symbolrekke) via Python+PIL
+    let tmp_dir = std::env::temp_dir();
+    let p_2d = tmp_dir.join(format!("hf_test_math2d_{}.png", std::process::id()));
+    let p_sym = tmp_dir.join(format!("hf_test_mathsym_{}.png", std::process::id()));
+
+    let py_gen = format!(
+        r#"from PIL import Image, ImageDraw, ImageFont
+f_math = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 34, index=1)
+f_big  = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 54, index=1)
+f_sm   = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 20, index=1)
+
+img1 = Image.new('RGB', (960, 260), (255, 255, 255))
+d1 = ImageDraw.Draw(img1)
+d1.text((30, 25), '∀ x ∈ ℝ, ∃ ε > 0 ⇒ |f(x) - L| < ε', fill=0, font=f_math)
+d1.text((30, 95), 'α + β = π, Δx ≈ 0, a ≠ b, x ± 2, 6 ÷ 2 = 3', fill=0, font=f_math)
+d1.text((30, 165), '∂f / ∂x + ∇g = ∞, 0 ≤ N ≤ 1000, A ⊆ B', fill=0, font=f_math)
+img1.save(r'{}')
+
+img2 = Image.new('RGB', (760, 220), (255, 255, 255))
+d2 = ImageDraw.Draw(img2)
+d2.text((78, 22), '∞', fill=0, font=f_sm)
+d2.text((64, 46), '∑', fill=0, font=f_big)
+d2.text((66, 118), 'n=1', fill=0, font=f_sm)
+d2.text((168, 48), '1', fill=0, font=f_math)
+d2.line([(145, 92), (210, 92)], fill=0, width=3)
+d2.text((160, 98), 'n', fill=0, font=f_math)
+d2.text((181, 95), '2', fill=0, font=f_sm)
+d2.text((232, 66), '=', fill=0, font=f_math)
+d2.text((318, 30), '∞', fill=0, font=f_sm)
+d2.text((290, 44), '∫', fill=0, font=f_big)
+d2.text((318, 108), '0', fill=0, font=f_sm)
+d2.line([(395, 86), (402, 82), (410, 110), (422, 56), (522, 56)], fill=0, width=3)
+d2.text((428, 66), 'x + 1', fill=0, font=f_math)
+d2.text((536, 66), 'dx', fill=0, font=f_math)
+img2.save(r'{}')
+"#,
+        p_sym.display(),
+        p_2d.display()
+    );
+
+    let status = std::process::Command::new("python")
+        .arg("-c")
+        .arg(&py_gen)
+        .status();
+    if !status.map(|s| s.success()).unwrap_or(false) {
+        return;
+    }
+
+    let out_2d = OcrEngine::recognize_file_with_mode(&p_2d, OcrMode::MathFormula)
+        .expect("math 2d ocr");
+    let out_sym = OcrEngine::recognize_file_with_mode(&p_sym, OcrMode::MathFormula)
+        .expect("math symbols ocr");
+
+    let _ = std::fs::remove_file(&p_2d);
+    let _ = std::fs::remove_file(&p_sym);
+
+    assert!(
+        out_2d.text.contains("∑_{n=1}^{∞}") && out_2d.text.contains(r"\frac{1}{n^2}"),
+        "Mangler rekke/brøk i 2D Matte-OCR: {:?}",
+        out_2d.text
+    );
+    assert!(
+        out_2d.text.contains("∫_{0}^{∞}") && out_2d.text.contains("√("),
+        "Mangler integral/kvadratrot i 2D Matte-OCR: {:?}",
+        out_2d.text
+    );
+
+    for expected in [
+        "∀", "∈", "ℝ", "∃", "⇒", "α", "β", "π", "Δ", "≈", "≠", "±", "÷", "∂", "∇", "∞", "≤",
+        "⊆",
+    ] {
+        assert!(
+            out_sym.text.contains(expected),
+            "Mangler mattesymbol '{}' i Matte-OCR-utskrift:\n{}",
+            expected,
+            out_sym.text
+        );
+    }
+}

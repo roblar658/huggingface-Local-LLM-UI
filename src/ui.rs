@@ -8,6 +8,12 @@ use crate::chat_template::ChatMessage;
 use crate::hardware::{HardwareSpec, ResourceGovernor, ResourceLevel, ResourceSnapshot};
 use crate::hf_client::{GgufFileEntry, HfModel, HfPoliteClient};
 use crate::inference::{GenerationStats, HybridStatus, LocalLlm};
+use crate::math_render::ChatRenderAction;
+use crate::py_runner::{
+    detect_python3, extract_sample_input_from_messages, format_run_result_for_chat,
+    spawn_python_run, ProfileSortKey, PythonRunEvent, PythonRunRequest, PythonRunResult,
+    PythonRuntimeInfo, RunningPythonJob,
+};
 use crate::recommender::{assess_model, FitLevel};
 use eframe::egui;
 use std::path::PathBuf;
@@ -82,6 +88,69 @@ pub struct AttachedImage {
     pub ocr_ms: Option<u64>,
     pub ocr_running: bool,
     pub show_ocr_editor: bool,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum PyResultView {
+    Split,
+    OutputOnly,
+    ProfileOnly,
+}
+
+struct PythonPopupState {
+    open: bool,
+    code: String,
+    show_code_editor: bool,
+    stdin_input: String,
+    interactive_stdin: bool,
+    interactive_line_buf: String,
+    enable_cprofile: bool,
+    sort_key: ProfileSortKey,
+    top_rows: usize,
+    timeout_secs: u64,
+    runtime_checked: bool,
+    runtime_info: Option<PythonRuntimeInfo>,
+    running_job: Option<RunningPythonJob>,
+    live_stdout: String,
+    live_stderr: String,
+    last_result: Option<PythonRunResult>,
+    last_stdin_used: String,
+    view_tab: PyResultView,
+    send_include_output: bool,
+    send_include_profile: bool,
+    send_include_input: bool,
+    send_comment: String,
+    sent_notice: Option<String>,
+}
+
+impl Default for PythonPopupState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            code: String::new(),
+            show_code_editor: false,
+            stdin_input: String::new(),
+            interactive_stdin: false,
+            interactive_line_buf: String::new(),
+            enable_cprofile: true,
+            sort_key: ProfileSortKey::CumTime,
+            top_rows: 20,
+            timeout_secs: 30,
+            runtime_checked: false,
+            runtime_info: None,
+            running_job: None,
+            live_stdout: String::new(),
+            live_stderr: String::new(),
+            last_result: None,
+            last_stdin_used: String::new(),
+            view_tab: PyResultView::Split,
+            send_include_output: true,
+            send_include_profile: true,
+            send_include_input: true,
+            send_comment: String::new(),
+            sent_notice: None,
+        }
+    }
 }
 
 pub struct HfAssistantApp {
@@ -159,6 +228,7 @@ pub struct HfAssistantApp {
     is_pasting_image: bool,
     is_generating: bool,
     cancel_flag: Arc<AtomicBool>,
+    py_popup: PythonPopupState,
     egui_ctx: egui::Context,
     resource_governor: Arc<ResourceGovernor>,
     resource_snapshot: ResourceSnapshot,
@@ -252,6 +322,7 @@ impl HfAssistantApp {
             is_pasting_image: false,
             is_generating: false,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            py_popup: PythonPopupState::default(),
             egui_ctx: cc.egui_ctx.clone(),
             resource_governor,
             resource_snapshot: initial_snapshot,
@@ -792,6 +863,671 @@ impl HfAssistantApp {
         if self.is_generating {
             self.cancel_flag.store(true, Ordering::SeqCst);
             self.status_msg = "Avbryter generering og lager oppsummering...".to_string();
+        }
+    }
+
+    fn open_python_runner_popup(&mut self, code: String) {
+        if !self.py_popup.runtime_checked {
+            self.py_popup.runtime_info = detect_python3();
+            self.py_popup.runtime_checked = true;
+        }
+        // Hvis ny kode åpnes mens ingenting kjører, nullstill forrige kjøreresultat
+        if self.py_popup.running_job.is_none() && self.py_popup.code != code {
+            self.py_popup.last_result = None;
+            self.py_popup.live_stdout.clear();
+            self.py_popup.live_stderr.clear();
+            self.py_popup.sent_notice = None;
+        }
+        self.py_popup.code = code;
+        if self.py_popup.stdin_input.trim().is_empty() {
+            if let Some(sample) = extract_sample_input_from_messages(&self.chat_messages) {
+                self.py_popup.stdin_input = sample;
+            }
+        }
+        self.py_popup.open = true;
+    }
+
+    fn start_python_popup_run(&mut self) {
+        if let Some(ref job) = self.py_popup.running_job {
+            job.cancel();
+        }
+        if !self.py_popup.runtime_checked {
+            self.py_popup.runtime_info = detect_python3();
+            self.py_popup.runtime_checked = true;
+        }
+        self.py_popup.live_stdout.clear();
+        self.py_popup.live_stderr.clear();
+        self.py_popup.last_result = None;
+        self.py_popup.sent_notice = None;
+        self.py_popup.last_stdin_used = self.py_popup.stdin_input.clone();
+
+        let req = PythonRunRequest {
+            code: self.py_popup.code.clone(),
+            stdin_input: self.py_popup.stdin_input.clone(),
+            interactive_stdin: self.py_popup.interactive_stdin,
+            enable_cprofile: self.py_popup.enable_cprofile,
+            sort_key: self.py_popup.sort_key,
+            top_rows: self.py_popup.top_rows,
+            timeout_secs: self.py_popup.timeout_secs,
+        };
+        let job = spawn_python_run(
+            req,
+            self.py_popup.runtime_info.clone(),
+            Some(self.egui_ctx.clone()),
+        );
+        self.py_popup.running_job = Some(job);
+    }
+
+    fn poll_python_runner_events(&mut self) {
+        let mut finished_res: Option<PythonRunResult> = None;
+        if let Some(ref job) = self.py_popup.running_job {
+            while let Ok(ev) = job.event_rx.try_recv() {
+                match ev {
+                    PythonRunEvent::StdoutChunk(chunk) => {
+                        self.py_popup.live_stdout.push_str(&chunk);
+                    }
+                    PythonRunEvent::StderrChunk(chunk) => {
+                        self.py_popup.live_stderr.push_str(&chunk);
+                    }
+                    PythonRunEvent::Finished(res) => {
+                        finished_res = Some(res);
+                    }
+                }
+            }
+        }
+        if let Some(res) = finished_res {
+            self.py_popup.running_job = None;
+            self.py_popup.live_stdout = res.stdout.clone();
+            self.py_popup.live_stderr = res.stderr.clone();
+            self.py_popup.last_result = Some(res);
+        }
+    }
+
+    fn send_python_result_to_active_thread(&mut self, ask_model: bool) {
+        let Some(ref res) = self.py_popup.last_result else {
+            return;
+        };
+        let formatted = format_run_result_for_chat(
+            res,
+            &self.py_popup.last_stdin_used,
+            self.py_popup.send_include_output,
+            self.py_popup.send_include_profile,
+            self.py_popup.send_include_input,
+            &self.py_popup.send_comment,
+        );
+        if formatted.trim().is_empty() {
+            return;
+        }
+
+        if ask_model && !self.is_generating {
+            self.current_prompt = formatted;
+            self.py_popup.send_comment.clear();
+            self.py_popup.sent_notice =
+                Some("✓ Sendt til chattråden og startet svar fra modellen!".to_string());
+            self.send_prompt();
+            return;
+        }
+
+        // Legg direkte inn som en lagret melding i nåværende chattråd (uten å vente på modell)
+        let tid = self.ensure_active_thread();
+        let stored = if let (Some(ref db), Some(thread_id)) = (&self.chat_db, tid) {
+            db.append_message(thread_id, "Du", &formatted, MessageStatus::Completed)
+                .unwrap_or_else(|_| StoredMessage {
+                    id: -1,
+                    thread_id,
+                    seq: self.chat_messages.len() as i64 + 1,
+                    sender: "Du".to_string(),
+                    content: formatted.clone(),
+                    status: MessageStatus::Completed,
+                    estimated_tokens: estimate_tokens(&formatted),
+                    created_at: 0,
+                    updated_at: 0,
+                })
+        } else {
+            StoredMessage {
+                id: -1,
+                thread_id: tid.unwrap_or(-1),
+                seq: self.chat_messages.len() as i64 + 1,
+                sender: "Du".to_string(),
+                content: formatted.clone(),
+                status: MessageStatus::Completed,
+                estimated_tokens: estimate_tokens(&formatted),
+                created_at: 0,
+                updated_at: 0,
+            }
+        };
+        self.chat_messages.push(stored);
+        let inter = self.active_thread_interrupted;
+        let _ = self.recalculate_and_save_summary_budget(inter, None, None);
+        self.refresh_threads_list();
+        self.py_popup.send_comment.clear();
+        self.py_popup.sent_notice =
+            Some("✓ Resultat og cProfile-rapport lagt til i nåværende chattråd!".to_string());
+        self.status_msg = "Python-kjøreresultat og cProfile ble sendt til aktiv chattråd.".to_string();
+    }
+
+    fn render_python_runner_popup(&mut self, ctx: &egui::Context) {
+        if !self.py_popup.open {
+            return;
+        }
+
+        let mut is_open = self.py_popup.open;
+        let mut trigger_run = false;
+        let mut trigger_stop = false;
+        let mut trigger_fetch_sample = false;
+        let mut trigger_send_only = false;
+        let mut trigger_send_and_ask = false;
+
+        egui::Window::new("🐍 Python 3 Runner & cProfile")
+            .open(&mut is_open)
+            .resizable(true)
+            .collapsible(true)
+            .default_size([780.0, 640.0])
+            .min_size([520.0, 420.0])
+            .show(ctx, |ui| {
+                let is_running = self.py_popup.running_job.is_some();
+
+                // 1. Topp-verktøylinje: Python-versjon, cProfile-innstillinger, Kjør/Stopp
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(ref rt) = self.py_popup.runtime_info {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(100, 235, 145),
+                            egui::RichText::new(format!("🐍 {}", rt.version)).strong(),
+                        );
+                    } else {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 115, 100),
+                            "⚠️ Python 3 ikke funnet i PATH",
+                        );
+                    }
+
+                    ui.separator();
+                    ui.checkbox(&mut self.py_popup.enable_cprofile, "cProfile");
+
+                    if self.py_popup.enable_cprofile {
+                        egui::ComboBox::from_id_source("py_cprofile_sort")
+                            .selected_text(self.py_popup.sort_key.as_pstats_key())
+                            .width(92.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.py_popup.sort_key,
+                                    ProfileSortKey::CumTime,
+                                    ProfileSortKey::CumTime.label(),
+                                );
+                                ui.selectable_value(
+                                    &mut self.py_popup.sort_key,
+                                    ProfileSortKey::TotTime,
+                                    ProfileSortKey::TotTime.label(),
+                                );
+                                ui.selectable_value(
+                                    &mut self.py_popup.sort_key,
+                                    ProfileSortKey::Calls,
+                                    ProfileSortKey::Calls.label(),
+                                );
+                                ui.selectable_value(
+                                    &mut self.py_popup.sort_key,
+                                    ProfileSortKey::Name,
+                                    ProfileSortKey::Name.label(),
+                                );
+                            });
+                        ui.label("Topp:");
+                        ui.add(
+                            egui::DragValue::new(&mut self.py_popup.top_rows)
+                                .range(5..=60)
+                                .speed(1),
+                        );
+                    }
+
+                    ui.label("Timeout (s):");
+                    ui.add(
+                        egui::DragValue::new(&mut self.py_popup.timeout_secs)
+                            .range(2..=300)
+                            .speed(1),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if is_running {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("⏹ Stopp prosess")
+                                            .color(egui::Color32::WHITE)
+                                            .strong(),
+                                    )
+                                    .fill(egui::Color32::from_rgb(175, 48, 48))
+                                    .rounding(egui::Rounding::same(4.0)),
+                                )
+                                .clicked()
+                            {
+                                trigger_stop = true;
+                            }
+                            if let Some(ref job) = self.py_popup.running_job {
+                                ui.spinner();
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(255, 215, 85),
+                                    format!("Kjører i egen tråd ({:.1}s)...", job.started_at.elapsed().as_secs_f32()),
+                                );
+                            }
+                        } else {
+                            let run_lbl = if self.py_popup.enable_cprofile {
+                                "▶ Kjør med cProfile"
+                            } else {
+                                "▶ Kjør Python 3"
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(run_lbl)
+                                            .color(egui::Color32::from_rgb(18, 28, 22))
+                                            .strong(),
+                                    )
+                                    .fill(egui::Color32::from_rgb(95, 228, 145))
+                                    .rounding(egui::Rounding::same(4.0)),
+                                )
+                                .clicked()
+                            {
+                                trigger_run = true;
+                            }
+                        }
+                    });
+                });
+
+                ui.separator();
+
+                // 2. Sammenleggbar redigerbar Python-kode (slik at du kan justere kode før ny kjøring)
+                let code_lines = self.py_popup.code.lines().count().max(1);
+                ui.horizontal(|ui| {
+                    let toggle_lbl = if self.py_popup.show_code_editor {
+                        format!("▼ Python 3-kode ({} linjer – redigerbar)", code_lines)
+                    } else {
+                        format!("▶ Vis / rediger Python 3-kode ({} linjer)", code_lines)
+                    };
+                    if ui.small_button(toggle_lbl).clicked() {
+                        self.py_popup.show_code_editor = !self.py_popup.show_code_editor;
+                    }
+                });
+                if self.py_popup.show_code_editor {
+                    egui::ScrollArea::vertical()
+                        .id_source("py_popup_code_scroll")
+                        .max_height(145.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.py_popup.code)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(7)
+                                    .font(egui::TextStyle::Monospace)
+                                    .code_editor(),
+                            );
+                        });
+                }
+
+                ui.add_space(4.0);
+
+                // 3. Manuelt input (stdin) gjennom prompt
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("⌨ Manuelt input (stdin):")
+                            .color(egui::Color32::from_rgb(155, 210, 255))
+                            .strong(),
+                    );
+                    if ui
+                        .small_button("📥 Hent Sample Input")
+                        .on_hover_text("Hent eventuelt Sample Input automatisk fra aktiv chattråd")
+                        .clicked()
+                    {
+                        trigger_fetch_sample = true;
+                    }
+                    if ui.small_button("Tøm").clicked() {
+                        self.py_popup.stdin_input.clear();
+                    }
+                    ui.checkbox(
+                        &mut self.py_popup.interactive_stdin,
+                        "Interaktiv stdin (send linjer mens programmet kjører)",
+                    )
+                    .on_hover_text(
+                        "La av for standard stdin-fil/Kattis-input (sender EOF med én gang). Slå på for interaktive input()-spørsmål.",
+                    );
+                });
+
+                egui::ScrollArea::vertical()
+                    .id_source("py_popup_stdin_scroll")
+                    .max_height(88.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.py_popup.stdin_input)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(3)
+                                .font(egui::TextStyle::Monospace)
+                                .hint_text(
+                                    "Skriv eller lim inn input som mates til programmet via stdin (f.eks. Sample Input)...",
+                                ),
+                        );
+                    });
+
+                // Interaktiv linje-sending mens prosessen kjører
+                if is_running && self.py_popup.interactive_stdin {
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Live stdin:");
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.py_popup.interactive_line_buf)
+                                .desired_width((ui.available_width() - 155.0).max(120.0))
+                                .font(egui::TextStyle::Monospace)
+                                .hint_text("Skriv én linje og trykk Enter..."),
+                        );
+                        let send_clicked = ui.small_button("Send linje ↵").clicked()
+                            || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                        if send_clicked {
+                            let line = std::mem::take(&mut self.py_popup.interactive_line_buf);
+                            if let Some(ref job) = self.py_popup.running_job {
+                                let _ = job.send_stdin_line(line);
+                            }
+                        }
+                        if ui
+                            .small_button("Send EOF")
+                            .on_hover_text("Lukk stdin (Ctrl+D/Ctrl+Z) så programmet vet at input er ferdig")
+                            .clicked()
+                        {
+                            if let Some(ref mut job) = self.py_popup.running_job {
+                                job.send_eof();
+                            }
+                        }
+                    });
+                }
+
+                ui.separator();
+
+                // 4. Statuslinje & visningsvalg for Output + cProfile
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut self.py_popup.view_tab, PyResultView::Split, "📊 Delt visning");
+                    ui.selectable_value(&mut self.py_popup.view_tab, PyResultView::OutputOnly, "📤 Output");
+                    ui.selectable_value(&mut self.py_popup.view_tab, PyResultView::ProfileOnly, "⏱ cProfile");
+
+                    if let Some(ref res) = self.py_popup.last_result {
+                        ui.separator();
+                        if let Some(ref err) = res.error_msg {
+                            ui.colored_label(egui::Color32::from_rgb(255, 110, 100), format!("❌ {}", err));
+                        } else if res.timed_out {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(255, 185, 75),
+                                format!("⏱ Tidsavbrudd ({:.0} ms)", res.wall_ms),
+                            );
+                        } else if res.cancelled {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(255, 185, 75),
+                                format!("⏹ Avbrutt ({:.0} ms)", res.wall_ms),
+                            );
+                        } else {
+                            let (col, icon) = if res.exit_code == Some(0) {
+                                (egui::Color32::from_rgb(95, 235, 145), "✅")
+                            } else {
+                                (egui::Color32::from_rgb(255, 115, 100), "❌")
+                            };
+                            ui.colored_label(
+                                col,
+                                format!(
+                                    "{} Exit {} • {:.2} ms • {} kall",
+                                    icon,
+                                    res.exit_code.unwrap_or(-1),
+                                    res.wall_ms,
+                                    res.profile_total_calls
+                                ),
+                            );
+                        }
+                    }
+                });
+
+                if let Some(ref res) = self.py_popup.last_result {
+                    if let Some(ref hot) = res.top_user_hotspot {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 200, 105),
+                            egui::RichText::new(format!("🔥 Flaskehals: {}", hot)).small().strong(),
+                        );
+                    }
+                }
+
+                ui.add_space(3.0);
+
+                // 5. Resultatområde (Output + cProfile)
+                let footer_reserve = if self.py_popup.last_result.is_some() { 94.0 } else { 12.0 };
+                let results_h = (ui.available_height() - footer_reserve).max(150.0);
+
+                let render_output_pane = |ui: &mut egui::Ui, max_h: f32, stdout: &str, stderr: &str| {
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgb(18, 20, 26))
+                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(48, 54, 68)))
+                        .rounding(egui::Rounding::same(5.0))
+                        .inner_margin(egui::Margin::same(7.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("📤 Output (stdout / stderr)")
+                                        .color(egui::Color32::from_rgb(175, 225, 195))
+                                        .small()
+                                        .strong(),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if !stdout.is_empty() && ui.small_button("📋 Kopier output").clicked() {
+                                        ui.ctx().copy_text(stdout.to_string());
+                                    }
+                                });
+                            });
+                            egui::ScrollArea::both()
+                                .id_source("py_popup_out_scroll")
+                                .max_height((max_h - 32.0).max(60.0))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    if stdout.is_empty() && stderr.is_empty() {
+                                        ui.colored_label(
+                                            egui::Color32::from_gray(145),
+                                            "(Trykk «▶ Kjør med cProfile» for å se utskrift her)",
+                                        );
+                                    } else {
+                                        if !stdout.is_empty() {
+                                            let mut s_ref: &str = stdout;
+                                            ui.add(
+                                                egui::TextEdit::multiline(&mut s_ref)
+                                                    .frame(false)
+                                                    .desired_width(f32::INFINITY)
+                                                    .font(egui::TextStyle::Monospace)
+                                                    .text_color(egui::Color32::from_rgb(232, 240, 248)),
+                                            );
+                                        }
+                                        if !stderr.is_empty() {
+                                            ui.add_space(4.0);
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(255, 125, 110),
+                                                egui::RichText::new("stderr:").small().strong(),
+                                            );
+                                            let mut e_ref: &str = stderr;
+                                            ui.add(
+                                                egui::TextEdit::multiline(&mut e_ref)
+                                                    .frame(false)
+                                                    .desired_width(f32::INFINITY)
+                                                    .font(egui::TextStyle::Monospace)
+                                                    .text_color(egui::Color32::from_rgb(255, 145, 130)),
+                                            );
+                                        }
+                                    }
+                                });
+                        });
+                };
+
+                let prof_text = self
+                    .py_popup
+                    .last_result
+                    .as_ref()
+                    .map(|r| r.profile_table.as_str())
+                    .unwrap_or("");
+
+                let render_profile_pane = |ui: &mut egui::Ui, max_h: f32, prof: &str, running: bool| {
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgb(17, 21, 28))
+                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(52, 68, 92)))
+                        .rounding(egui::Rounding::same(5.0))
+                        .inner_margin(egui::Margin::same(7.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("⏱ cProfile-profilering (pstats)")
+                                        .color(egui::Color32::from_rgb(135, 205, 255))
+                                        .small()
+                                        .strong(),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if !prof.is_empty() && ui.small_button("📋 Kopier cProfile").clicked() {
+                                        ui.ctx().copy_text(prof.to_string());
+                                    }
+                                });
+                            });
+                            egui::ScrollArea::both()
+                                .id_source("py_popup_prof_scroll")
+                                .max_height((max_h - 32.0).max(60.0))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    if running {
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(255, 215, 95),
+                                            "Samler inn cProfile-målinger...",
+                                        );
+                                    } else if prof.is_empty() {
+                                        ui.colored_label(
+                                            egui::Color32::from_gray(145),
+                                            "(cProfile-tabell vises her etter kjøring)",
+                                        );
+                                    } else {
+                                        let mut p_ref: &str = prof;
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut p_ref)
+                                                .frame(false)
+                                                .desired_width(f32::INFINITY)
+                                                .font(egui::TextStyle::Monospace)
+                                                .text_color(egui::Color32::from_rgb(205, 226, 248)),
+                                        );
+                                    }
+                                });
+                        });
+                };
+
+                match self.py_popup.view_tab {
+                    PyResultView::Split => {
+                        let half_h = (results_h * 0.48).max(85.0);
+                        render_output_pane(
+                            ui,
+                            half_h,
+                            &self.py_popup.live_stdout,
+                            &self.py_popup.live_stderr,
+                        );
+                        ui.add_space(4.0);
+                        render_profile_pane(ui, half_h, prof_text, is_running);
+                    }
+                    PyResultView::OutputOnly => {
+                        render_output_pane(
+                            ui,
+                            results_h,
+                            &self.py_popup.live_stdout,
+                            &self.py_popup.live_stderr,
+                        );
+                    }
+                    PyResultView::ProfileOnly => {
+                        render_profile_pane(ui, results_h, prof_text, is_running);
+                    }
+                }
+
+                // 6. Send resultat + cProfile tilbake til nåværende chattråd
+                if let Some(ref res) = self.py_popup.last_result {
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new("Send til aktiv tråd:")
+                                .color(egui::Color32::WHITE)
+                                .strong(),
+                        );
+                        ui.checkbox(&mut self.py_popup.send_include_output, "Output");
+                        ui.checkbox(&mut self.py_popup.send_include_profile, "cProfile");
+                        ui.checkbox(&mut self.py_popup.send_include_input, "Input");
+                        if ui.small_button("📋 Kopier rapport").clicked() {
+                            let rep = format_run_result_for_chat(
+                                res,
+                                &self.py_popup.last_stdin_used,
+                                self.py_popup.send_include_output,
+                                self.py_popup.send_include_profile,
+                                self.py_popup.send_include_input,
+                                &self.py_popup.send_comment,
+                            );
+                            ui.ctx().copy_text(rep);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.py_popup.send_comment)
+                                .desired_width((ui.available_width() - 335.0).max(120.0))
+                                .hint_text("Valgfri kommentar / spørsmål (f.eks. «Optimaliser flaskehalsen»)..."),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("💬 Send til chattråd")
+                                        .color(egui::Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(egui::Color32::from_rgb(44, 78, 122))
+                                .rounding(egui::Rounding::same(4.0)),
+                            )
+                            .on_hover_text("Lagre output og cProfile-profilering som melding i nåværende chattråd")
+                            .clicked()
+                        {
+                            trigger_send_only = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.is_generating,
+                                egui::Button::new(
+                                    egui::RichText::new("🤖 Send & spør modellen")
+                                        .color(egui::Color32::from_rgb(20, 30, 24))
+                                        .strong(),
+                                )
+                                .fill(egui::Color32::from_rgb(95, 225, 155))
+                                .rounding(egui::Rounding::same(4.0)),
+                            )
+                            .on_hover_text("Send output + cProfile til nåværende chattråd og be modellen svare/optimalisere")
+                            .clicked()
+                        {
+                            trigger_send_and_ask = true;
+                        }
+                    });
+                    if let Some(ref note) = self.py_popup.sent_notice {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(100, 235, 145),
+                            egui::RichText::new(note).small(),
+                        );
+                    }
+                }
+            });
+
+        self.py_popup.open = is_open;
+        if !self.py_popup.open {
+            if let Some(ref job) = self.py_popup.running_job {
+                job.cancel();
+            }
+        }
+        if trigger_stop {
+            if let Some(ref job) = self.py_popup.running_job {
+                job.cancel();
+            }
+        }
+        if trigger_fetch_sample {
+            if let Some(sample) = extract_sample_input_from_messages(&self.chat_messages) {
+                self.py_popup.stdin_input = sample;
+            }
+        }
+        if trigger_run {
+            self.start_python_popup_run();
+        }
+        if trigger_send_only {
+            self.send_python_result_to_active_thread(false);
+        } else if trigger_send_and_ask {
+            self.send_python_result_to_active_thread(true);
         }
     }
 
@@ -1556,6 +2292,7 @@ impl eframe::App for HfAssistantApp {
         }
 
         // Tøm hele meldingskøen på én frame for maksimal utprintingshastighet!
+        self.poll_python_runner_events();
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
                 AppEvent::HardwareDetected(hw) => {
@@ -2103,10 +2840,14 @@ impl eframe::App for HfAssistantApp {
             ActiveTab::Chat => self.render_chat_tab(ui),
         });
 
+        // Flytende Python 3 + cProfile popup-vindu (kjører skript i egen OS-tråd)
+        self.render_python_runner_popup(ctx);
+
         if self.downloading_filename.is_some()
             || self.is_generating
             || self.is_loading_llm
             || self.is_refining_summary
+            || self.py_popup.running_job.is_some()
         {
             let repaint_ms = if is_focused { 50 } else { 200 };
             ctx.request_repaint_after(std::time::Duration::from_millis(repaint_ms));
@@ -2962,12 +3703,17 @@ impl HfAssistantApp {
             if self.enable_ocr_paste {
                 egui::ComboBox::from_id_source("ocr_mode_combo")
                     .selected_text(self.ocr_mode.label())
-                    .width(155.0)
+                    .width(175.0)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(
                             &mut self.ocr_mode,
                             crate::ocr::OcrMode::AutoHybrid,
                             "Auto (Hybrid)",
+                        );
+                        ui.selectable_value(
+                            &mut self.ocr_mode,
+                            crate::ocr::OcrMode::MathFormula,
+                            "Matte & Symboler (∑ ∫ √)",
                         );
                         ui.selectable_value(
                             &mut self.ocr_mode,
@@ -3055,6 +3801,8 @@ impl HfAssistantApp {
         let chat_height =
             (ui.available_height() - input_height - attached_extra - resume_banner_extra - 24.0)
                 .max(160.0);
+
+        let mut pending_render_action: Option<ChatRenderAction> = None;
 
         egui::ScrollArea::vertical()
             .id_source(("chat_scroll", self.active_thread_id.unwrap_or(0)))
@@ -3233,13 +3981,15 @@ impl HfAssistantApp {
                                 } else {
                                     None
                                 };
-                                crate::math_render::render_chat_message(
+                                if let Some(act) = crate::math_render::render_chat_message(
                                     ui,
                                     msg,
                                     use_math,
                                     stream_suf,
                                     msg_salt,
-                                );
+                                ) {
+                                    pending_render_action = Some(act);
+                                }
                             }
 
                             // Bunn-handlingslinje for lange svar slik at du slipper å scrolle opp for å kopiere
@@ -3304,6 +4054,10 @@ impl HfAssistantApp {
                     ui.add_space(6.0);
                 }
             });
+
+        if let Some(ChatRenderAction::RunPython { code }) = pending_render_action {
+            self.open_python_runner_popup(code);
+        }
 
         // Tydelig gjenopptakelseslinje når denne tråden ble avbrutt (fungerer også etter omstart!)
         if self.active_thread_interrupted && !self.is_generating {

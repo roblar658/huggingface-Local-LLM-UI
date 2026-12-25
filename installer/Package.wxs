@@ -2,7 +2,7 @@
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package Name="Hugging Face Local Assistant"
            Manufacturer="Roblar"
-           Version="0.2.9"
+           Version="0.2.10"
            UpgradeCode="9B24D982-F02A-4B29-873E-2A4B8F3C5912"
            Scope="perMachine">
 
@@ -62,6 +62,9 @@
     <ComponentGroup Id="ToolComponents" Directory="ToolsFolder">
       <Component Id="OcrEnginePy" Guid="3E49E0F2-7212-4589-9A24-F8A389D6C024">
         <File Id="OcrEnginePyFile" Source="..\tools\ocr_engine.py" KeyPath="yes" />
+      </Component>
+      <Component Id="MathOcrPy" Guid="7C5A841E-3B19-4F02-9D6E-8A2C51B4E903">
+        <File Id="MathOcrPyFile" Source="..\tools\math_ocr.py" KeyPath="yes" />
       </Component>
     </ComponentGroup>
 

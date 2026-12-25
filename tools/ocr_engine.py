@@ -28,6 +28,17 @@ except Exception:
 
 import numpy as np
 
+# Sørg for at søstermodulen `math_ocr.py` i samme mappe alltid kan importeres
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+try:
+    from math_ocr import enhance_math_ocr_boxes, get_math_classifier
+except Exception:
+    enhance_math_ocr_boxes = None
+    get_math_classifier = None
+
 _RAPID_ENGINE = None
 
 
@@ -272,7 +283,8 @@ def extract_boxes_from_rapidocr(result, scale=1.0, border=0.0):
 
         # Filtrer ut lav-tillits støy fra UI-ikoner/rammer, men behold korte kode-/matte-symboler
         is_short_op = len(text) <= 3 and any(
-            c in "{}[]()<>!=+-*/&|;:,0123456789≤≥≠→" for c in text
+            c in "{}[]()<>!=+-*/&|;:,0123456789≤≥≠→←↔⇒⇔≈≡±∓×÷∑∏∫∬∭∮√∞∂∇∈∉⊂⊆∪∩∅∀∃ℝℤℕℚℂαβγδεθλμπρστφψωΔΘΛΣΠΦΨΩ⊥∥∠"
+            for c in text
         )
         min_score = 0.25 if is_short_op else 0.42
         if score_f < min_score:
@@ -780,7 +792,7 @@ def rescue_isolated_glyphs_cv2(engine, prep_img: np.ndarray, existing_boxes, sca
             continue
 
         is_num = bool(num_pat.match(txt))
-        is_single_var = len(txt) == 1 and txt.isascii() and txt.isupper()
+        is_single_var = len(txt) == 1 and txt.isascii() and (txt.isupper() or txt in "nxkiyatm")
         is_clean_tok = bool(tok_pat.match(txt)) and len(txt) <= 8
         if is_num:
             if sc_f < 0.22:
@@ -1211,7 +1223,7 @@ def reconstruct_layout(boxes) -> str:
     return fix_ocr_numeric_traps(_normalize_numeric_dashes(output))
 
 
-def recognize_image_with_boxes(image_path: str):
+def recognize_image_with_boxes(image_path: str, force_math_mode: bool = False):
     if not os.path.exists(image_path):
         raise FileNotFoundError(f"FILE_NOT_FOUND: {image_path}")
 
@@ -1261,6 +1273,11 @@ def recognize_image_with_boxes(image_path: str):
             boxes.append(cb)
     # Pass 2.6: Pikselbasert verifisering av `<` / `>` -> `≤` / `≥` på eksisterende bokser!
     refine_math_inequality_symbols_cv2(prep_img, boxes, scale, border_px)
+    # Pass 2.7: Full mattesymbol- og 2D-formelgjenkjenning (∑, ∏, ∫, ∬, ∮, √, ∞, ∂, ∇, gresk, mengder, brøker, grenser)!
+    if enhance_math_ocr_boxes is not None:
+        boxes, _ = enhance_math_ocr_boxes(
+            prep_img, boxes, scale, border_px, force_math_mode=force_math_mode, engine=engine
+        )
 
     # Redningspass 3: hvis fortsatt helt tom og bildet ikke ble invertert, prøv invertert
     if not boxes and not was_dark:
@@ -1269,12 +1286,16 @@ def recognize_image_with_boxes(image_path: str):
         )
         res_inv, _ = engine(inv_img, use_cls=False, box_thresh=0.30, unclip_ratio=1.8)
         boxes = extract_boxes_from_rapidocr(res_inv, scale=inv_scale, border=inv_border)
-        if boxes:
+        if boxes or force_math_mode:
             cc_inv = rescue_isolated_glyphs_cv2(engine, inv_img, boxes, inv_scale, inv_border)
             for cb in cc_inv:
                 if not any(_box_2d_overlap_ratio(b1, cb) > 0.25 for b1 in boxes):
                     boxes.append(cb)
             refine_math_inequality_symbols_cv2(inv_img, boxes, inv_scale, inv_border)
+            if enhance_math_ocr_boxes is not None:
+                boxes, _ = enhance_math_ocr_boxes(
+                    inv_img, boxes, inv_scale, inv_border, force_math_mode=force_math_mode, engine=engine
+                )
 
     for b in boxes:
         b["text"] = fix_ocr_numeric_traps(_normalize_numeric_dashes(b["text"]))
@@ -1294,20 +1315,22 @@ def recognize_image_with_boxes(image_path: str):
     return text, export_boxes
 
 
-def recognize_image_to_text(image_path: str) -> str:
-    text, _ = recognize_image_with_boxes(image_path)
+def recognize_image_to_text(image_path: str, force_math_mode: bool = False) -> str:
+    text, _ = recognize_image_with_boxes(image_path, force_math_mode=force_math_mode)
     return text
 
 
 def run_daemon_server():
     """
     Persistent JSON-lines bakgrunnstjeneste (`--serve`):
-    Holder RapidOCR + ONNX Runtime varm i minnet slik at hvert bilde tar ~200–450 ms
-    i stedet for 10–17 sekunder kaldstart per bilde!
+    Holder RapidOCR + ONNX Runtime + mattesymbol-malbanken varm i minnet slik at hvert bilde
+    tar ~200–450 ms i stedet for 10–17 sekunder kaldstart per bilde!
     """
-    # Last inn motoren med en gang ved oppstart og signaliser READY
+    # Last inn motorene med en gang ved oppstart og signaliser READY
     try:
         get_rapid_engine()
+        if get_math_classifier is not None:
+            get_math_classifier()
         sys.stdout.write(json.dumps({"ready": True}) + "\n")
         sys.stdout.flush()
     except Exception as e:
@@ -1324,7 +1347,8 @@ def run_daemon_server():
         try:
             req = json.loads(line)
             path = req.get("path", "")
-            text, boxes = recognize_image_with_boxes(path)
+            math_mode = bool(req.get("math_mode", False))
+            text, boxes = recognize_image_with_boxes(path, force_math_mode=math_mode)
             sys.stdout.write(
                 json.dumps({"ok": True, "text": text, "boxes": boxes}, ensure_ascii=False)
                 + "\n"
@@ -1337,9 +1361,9 @@ def run_daemon_server():
             sys.stdout.flush()
 
 
-def run_ocr_on_file(image_path: str, as_json: bool = False):
+def run_ocr_on_file(image_path: str, as_json: bool = False, force_math_mode: bool = False):
     try:
-        text, boxes = recognize_image_with_boxes(image_path)
+        text, boxes = recognize_image_with_boxes(image_path, force_math_mode=force_math_mode)
         if as_json:
             print(json.dumps({"text": text, "boxes": boxes}, ensure_ascii=False))
         elif text:
@@ -1359,13 +1383,14 @@ if __name__ == "__main__":
         grab_clipboard_to_files(sys.argv[2], sys.argv[3])
     elif len(sys.argv) >= 2:
         as_json = "--json" in sys.argv[1:]
-        args_clean = [a for a in sys.argv[1:] if a not in ("--json", "--ocr")]
+        force_math = "--math" in sys.argv[1:]
+        args_clean = [a for a in sys.argv[1:] if a not in ("--json", "--ocr", "--math")]
         if not args_clean:
             sys.stderr.write("Mangler bildefil.\n")
             sys.exit(1)
-        run_ocr_on_file(args_clean[0], as_json=as_json)
+        run_ocr_on_file(args_clean[0], as_json=as_json, force_math_mode=force_math)
     else:
         sys.stderr.write(
-            "Bruk: ocr_engine.py --serve | --grab-clipboard <dest_img> <dest_thumb> | --ocr [--json] <image_path>\n"
+            "Bruk: ocr_engine.py --serve | --grab-clipboard <dest_img> <dest_thumb> | --ocr [--json] [--math] <image_path>\n"
         )
         sys.exit(1)

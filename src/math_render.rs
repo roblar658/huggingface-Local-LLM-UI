@@ -3670,7 +3670,50 @@ fn is_code_keyword(w: &str) -> bool {
     )
 }
 
-/// Tegner en fullbredde kodeblokk med egen topp-linje (språk + «Kopier kode»-knapp),
+/// Handling som kan utløses fra en rendret chat-melding (f.eks. kjøring av Python 3-kodeblokk).
+#[derive(Debug, Clone)]
+pub enum ChatRenderAction {
+    RunPython { code: String },
+}
+
+/// Returnerer `true` dersom kodeblokken er Python 3 (eksplisitt språkmerke `python`/`python3`/`py`,
+/// eller automatisk gjenkjent som Python 3 når språkmerke mangler).
+pub fn is_python_code_block(lang: &str, code: &str) -> bool {
+    let l = lang.trim().to_lowercase();
+    if matches!(l.as_str(), "python" | "python3" | "py" | "py3") {
+        return true;
+    }
+    if !l.is_empty() {
+        return false;
+    }
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Unngå Rust / C / C++ / JS / Java-blokker med krøllparentes-syntaks
+    if trimmed.contains("fn main(")
+        || trimmed.contains("#include")
+        || trimmed.contains("public static void")
+        || trimmed.contains("console.log(")
+    {
+        return false;
+    }
+    let has_def = trimmed.lines().any(|ln| {
+        let lt = ln.trim_start();
+        lt.starts_with("def ") && lt.ends_with(':')
+    });
+    let has_py_import = trimmed.lines().any(|ln| {
+        let lt = ln.trim_start();
+        lt.starts_with("import ") || (lt.starts_with("from ") && lt.contains(" import "))
+    });
+    let has_py_io = trimmed.contains("print(")
+        || trimmed.contains("input(")
+        || trimmed.contains("sys.stdin")
+        || trimmed.contains("if __name__");
+    has_def || (has_py_import && has_py_io) || trimmed.contains("if __name__ == \"__main__\"") || trimmed.contains("if __name__ == '__main__'")
+}
+
+/// Tegner en fullbredde kodeblokk med egen topp-linje (språk + «Kjør Python» + «Kopier kode»-knapp),
 /// horisontal rulling uten ødelagt innrykk, syntaksfarging og full tekstmerking (drag + Ctrl+A/C).
 fn render_code_block(
     ui: &mut egui::Ui,
@@ -3678,11 +3721,13 @@ fn render_code_block(
     code: &str,
     block_salt: usize,
     is_streaming: bool,
-) {
+) -> Option<ChatRenderAction> {
     let avail_w = ui.available_width().max(220.0);
     let code_font_size = (chat_body_font_size(ui) - 1.2).max(12.5);
     let copy_id = ui.make_persistent_id(("code_copy_btn", block_salt));
     let copied = was_recently_copied(ui.ctx(), copy_id);
+    let is_python = !is_streaming && is_python_code_block(lang, code);
+    let mut action: Option<ChatRenderAction> = None;
 
     let outer = egui::Frame::none()
         .fill(Color32::from_rgb(18, 20, 26))
@@ -3695,7 +3740,7 @@ fn render_code_block(
         ui.set_max_width(avail_w);
         ui.spacing_mut().item_spacing.y = 0.0;
 
-        // Topp-linje med språk-merkelapp og tydelig Kopier-knapp
+        // Topp-linje med språk-merkelapp, «Kopier kode» og «Kjør Python» (ved siden av Kopier!)
         let header_frame = egui::Frame::none()
             .fill(Color32::from_rgb(28, 32, 42))
             .rounding(egui::Rounding {
@@ -3710,7 +3755,7 @@ fn render_code_block(
             ui.set_min_width((avail_w - 20.0).max(120.0));
             ui.horizontal(|ui| {
                 let badge = if lang.trim().is_empty() {
-                    "kode"
+                    if is_python { "python3" } else { "kode" }
                 } else {
                     lang.trim()
                 };
@@ -3743,6 +3788,30 @@ fn render_code_block(
                         .clicked()
                     {
                         copy_with_feedback(ui.ctx(), copy_id, code.to_string());
+                    }
+
+                    if is_python {
+                        ui.add_space(4.0);
+                        let run_text = egui::RichText::new("▶ Kjør Python")
+                            .color(Color32::from_rgb(155, 250, 190))
+                            .size(12.0)
+                            .strong();
+                        if ui
+                            .add(
+                                egui::Button::new(run_text)
+                                    .fill(Color32::from_rgb(24, 64, 44))
+                                    .stroke(Stroke::new(0.9_f32, Color32::from_rgb(66, 175, 115)))
+                                    .rounding(egui::Rounding::same(4.0)),
+                            )
+                            .on_hover_text(
+                                "Kjør denne Python 3-koden med cProfile i eget popup-vindu (kjører i egen tråd med valgfri input)",
+                            )
+                            .clicked()
+                        {
+                            action = Some(ChatRenderAction::RunPython {
+                                code: code.to_string(),
+                            });
+                        }
                     }
                 });
             });
@@ -3784,6 +3853,12 @@ fn render_code_block(
                                 .layouter(&mut layouter),
                         );
                         resp.context_menu(|ui| {
+                            if is_python && ui.button("▶ Kjør Python (cProfile)").clicked() {
+                                action = Some(ChatRenderAction::RunPython {
+                                    code: code.to_string(),
+                                });
+                                ui.close_menu();
+                            }
                             if ui.button("📋 Kopier all kode").clicked() {
                                 copy_with_feedback(ui.ctx(), copy_id, code.to_string());
                                 ui.close_menu();
@@ -3793,6 +3868,8 @@ fn render_code_block(
                 });
         });
     });
+
+    action
 }
 
 /// Formaterer enkel inline-matte med ekte Cambria Math kursive variabler (𝑥, 𝑦, 𝐶)
@@ -3888,7 +3965,7 @@ pub fn render_chat_message(
     render_math: bool,
     streaming_suffix: Option<&str>,
     msg_id: usize,
-) {
+) -> Option<ChatRenderAction> {
     // Håndter Gemma 4 / resonneringsblokker (`💭 Tenker:\n...\n---\n...`) ryddig og krasjsikkert:
     // - Ferdig resonnering legges i en sammenleggbar seksjon så lange tankerekker ikke gjør UI tregt.
     // - Pågående strømming av veldig lang resonnering viser et kompakt vindu av slutten (60 FPS).
@@ -3947,7 +4024,7 @@ pub fn render_chat_message(
 
             if !answer_body.is_empty() || streaming_suffix.is_some() {
                 ui.add_space(6.0);
-                render_chat_message_inner(
+                return render_chat_message_inner(
                     ui,
                     answer_body,
                     render_math,
@@ -3955,7 +4032,7 @@ pub fn render_chat_message(
                     msg_id.wrapping_mul(17).wrapping_add(3),
                 );
             }
-            return;
+            return None;
         } else if streaming_suffix.is_some() {
             // Aktivt resonnerende: vis kompakt strømmevisning uten tung 2D-matte på rå tenking
             let body_size = (chat_body_font_size(ui) - 1.0).max(12.5);
@@ -3990,11 +4067,11 @@ pub fn render_chat_message(
                         .selectable(false),
                     );
                 });
-            return;
+            return None;
         }
     }
 
-    render_chat_message_inner(ui, msg, render_math, streaming_suffix, msg_id);
+    render_chat_message_inner(ui, msg, render_math, streaming_suffix, msg_id)
 }
 
 fn render_chat_message_inner(
@@ -4003,12 +4080,13 @@ fn render_chat_message_inner(
     render_math: bool,
     streaming_suffix: Option<&str>,
     msg_id: usize,
-) {
+) -> Option<ChatRenderAction> {
     let body_size = chat_body_font_size(ui);
     let is_streaming = streaming_suffix.is_some();
+    let mut action: Option<ChatRenderAction> = None;
 
     if !render_math {
-        // Vis rå LaTeX, men gi likevel fullbredde kodeblokker med «Kopier kode»-knapp!
+        // Vis rå LaTeX, men gi likevel fullbredde kodeblokker med «Kopier kode» + «Kjør Python»-knapp!
         if msg.contains("```") {
             let blocks = parse_code_blocks_only(msg);
             let last_idx = blocks.len().saturating_sub(1);
@@ -4017,13 +4095,15 @@ fn render_chat_message_inner(
                 match block {
                     MessageBlock::CodeBlock { lang, code } => {
                         ui.add_space(4.0);
-                        render_code_block(
+                        if let Some(a) = render_code_block(
                             ui,
                             &lang,
                             &code,
                             msg_id.wrapping_mul(1009) ^ b_idx,
                             is_streaming,
-                        );
+                        ) {
+                            action = Some(a);
+                        }
                         ui.add_space(5.0);
                     }
                     MessageBlock::Paragraph(spans) => {
@@ -4053,7 +4133,7 @@ fn render_chat_message_inner(
                     _ => {}
                 }
             }
-            return;
+            return action;
         }
 
         let display = if let Some(suf) = streaming_suffix {
@@ -4070,7 +4150,7 @@ fn render_chat_message_inner(
             .wrap()
             .selectable(!is_streaming),
         );
-        return;
+        return None;
     }
 
     if !has_rich_math_or_code_markup(msg) {
@@ -4088,7 +4168,7 @@ fn render_chat_message_inner(
             .wrap()
             .selectable(!is_streaming),
         );
-        return;
+        return None;
     }
 
     let blocks = parse_message_blocks(msg);
@@ -4096,7 +4176,7 @@ fn render_chat_message_inner(
         if let Some(suf) = streaming_suffix {
             ui.label(egui::RichText::new(suf).size(body_size).color(Color32::WHITE));
         }
-        return;
+        return None;
     }
 
     let last_idx = blocks.len().saturating_sub(1);
@@ -4106,7 +4186,9 @@ fn render_chat_message_inner(
         match block {
             MessageBlock::CodeBlock { lang, code } => {
                 ui.add_space(4.0);
-                render_code_block(ui, &lang, &code, block_salt, is_streaming);
+                if let Some(a) = render_code_block(ui, &lang, &code, block_salt, is_streaming) {
+                    action = Some(a);
+                }
                 ui.add_space(6.0);
                 if is_last_block {
                     if let Some(suf) = streaming_suffix {
@@ -4169,6 +4251,8 @@ fn render_chat_message_inner(
             }
         }
     }
+
+    action
 }
 
 fn render_inline_spans_block(

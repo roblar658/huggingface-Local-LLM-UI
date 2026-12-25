@@ -8,6 +8,7 @@ mod hf_client;
 mod inference;
 mod math_render;
 mod ocr;
+mod py_runner;
 mod recommender;
 mod ui;
 #[cfg(test)]

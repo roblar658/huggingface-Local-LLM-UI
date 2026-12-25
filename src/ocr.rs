@@ -15,13 +15,15 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OcrMode {
-    /// Smart Hybrid: kjører både forbedret Windows OCR (ekte norsk æ/ø/å) og RapidOCR+OpenCV
-    /// parallelt, og fusjonerer/velger automatisk beste resultat!
+    /// Smart Hybrid: kjører både forbedret Windows OCR (ekte norsk æ/ø/å) og RapidOCR+OpenCV+Matte-OCR
+    /// og fusjonerer/velger automatisk beste resultat!
     AutoHybrid,
     /// Kun native Windows OCR (lynrask ~300–600 ms, 0 Python-avhengighet, 100 % norsk)
     WinOcrOnly,
-    /// Kun RapidOCR + OpenCV (spesialist på mørk-modus kode, matte-operatorer og tette utklipp)
+    /// Kun RapidOCR + OpenCV + Mattesymbol-OCR (spesialist på mørk-modus kode, matte-operatorer og tette utklipp)
     RapidOcrOnly,
+    /// Dedikert Matte & Symboler-modus: aggressiv gjenkjenning av ∑, ∏, ∫, √, ∞, ∂, ∇, gresk, mengder, brøker og grenser!
+    MathFormula,
 }
 
 impl OcrMode {
@@ -30,6 +32,7 @@ impl OcrMode {
             Self::AutoHybrid => "Auto (Hybrid)",
             Self::WinOcrOnly => "Windows OCR (Rask/Norsk)",
             Self::RapidOcrOnly => "RapidOCR (Kode/Matte)",
+            Self::MathFormula => "Matte & Symboler (∑ ∫ √)",
         }
     }
 }
@@ -147,8 +150,11 @@ impl RapidOcrDaemon {
         Err(anyhow!("Kunne ikke starte RapidOCR bakgrunnstjeneste"))
     }
 
-    fn recognize(&mut self, image_path: &Path) -> Result<RawOcrResult> {
-        let req = serde_json::json!({ "path": image_path.to_string_lossy() });
+    fn recognize(&mut self, image_path: &Path, math_mode: bool) -> Result<RawOcrResult> {
+        let req = serde_json::json!({
+            "path": image_path.to_string_lossy(),
+            "math_mode": math_mode
+        });
         let mut payload = req.to_string();
         payload.push('\n');
         self.stdin.write_all(payload.as_bytes())?;
@@ -381,7 +387,7 @@ impl OcrEngine {
         None
     }
 
-    fn run_rapid_ocr(path: &Path) -> Option<RawOcrResult> {
+    fn run_rapid_ocr(path: &Path, math_mode: bool) -> Option<RawOcrResult> {
         let script = Self::get_python_script_path()?;
 
         // 1. Prøv persistent varm bakgrunnsprosess (unngår 10–17s kaldstart på etterfølgende bilder!)
@@ -393,7 +399,7 @@ impl OcrEngine {
                 }
             }
             if let Some(ref mut daemon) = *guard {
-                match daemon.recognize(path) {
+                match daemon.recognize(path, math_mode) {
                     Ok(res) => {
                         if !res.text.is_empty() || !res.boxes.is_empty() {
                             return Some(res);
@@ -404,7 +410,7 @@ impl OcrEngine {
                         // Start på nytt én gang dersom daemonen falt ut
                         *guard = None;
                         if let Ok(mut fresh) = RapidOcrDaemon::spawn(&script) {
-                            if let Ok(res) = fresh.recognize(path) {
+                            if let Ok(res) = fresh.recognize(path, math_mode) {
                                 *guard = Some(fresh);
                                 if !res.text.is_empty() || !res.boxes.is_empty() {
                                     return Some(res);
@@ -417,14 +423,17 @@ impl OcrEngine {
             }
         }
 
-        // 2. Fallback: én-gangs kjøring av ocr_engine.py (--json)
-        let output = Self::execute_python(&[
+        // 2. Fallback: én-gangs kjøring av ocr_engine.py (--json [--math])
+        let mut py_args: Vec<&std::ffi::OsStr> = vec![
             script.as_os_str(),
             std::ffi::OsStr::new("--json"),
             std::ffi::OsStr::new("--ocr"),
-            path.as_os_str(),
-        ])
-        .ok()?;
+        ];
+        if math_mode {
+            py_args.push(std::ffi::OsStr::new("--math"));
+        }
+        py_args.push(path.as_os_str());
+        let output = Self::execute_python(&py_args).ok()?;
         if output.status.success() {
             let raw = String::from_utf8_lossy(&output.stdout);
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) {
@@ -462,10 +471,32 @@ impl OcrEngine {
                 })
             }
             OcrMode::RapidOcrOnly => {
-                let text = Self::run_rapid_ocr(path).map(|r| r.text).unwrap_or_default();
+                let text = Self::run_rapid_ocr(path, false).map(|r| r.text).unwrap_or_default();
                 Ok(OcrOutput {
                     text,
                     engine_used: "RapidOCR (Kode/Matte)".to_string(),
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                })
+            }
+            OcrMode::MathFormula => {
+                let rapid_res = Self::run_rapid_ocr(path, true);
+                let win_res = Self::run_win_ocr(path);
+                let text = match (rapid_res, win_res) {
+                    (Some(r), Some(w)) => {
+                        // Bevar eventuelle ekte norske ord i oppgavetekst rundt formlene
+                        if count_genuine_norwegian_words(&w.text) > 0 {
+                            restore_norwegian_diacritics(&r.text, &w.text)
+                        } else {
+                            r.text
+                        }
+                    }
+                    (Some(r), None) => r.text,
+                    (None, Some(w)) => w.text,
+                    (None, None) => String::new(),
+                };
+                Ok(OcrOutput {
+                    text,
+                    engine_used: "Matte-OCR (∑ ∫ √ + 2D)".to_string(),
                     elapsed_ms: t0.elapsed().as_millis() as u64,
                 })
             }
@@ -488,8 +519,8 @@ impl OcrEngine {
                         )
                     } else if has_py {
                         // Steg 2: Bildet er kode, matte, tall-rutenett, tabell eller engelsk ->
-                        // kjør RapidOCR+OpenCV (varm daemon + CC-sifferredning) og fusjoner på 2D-boksnivå!
-                        let rapid_res = Self::run_rapid_ocr(path);
+                        // kjør RapidOCR+OpenCV+Matte-OCR og fusjoner på 2D-boksnivå!
+                        let rapid_res = Self::run_rapid_ocr(path, false);
                         match (win_res, rapid_res) {
                             (Some(w), Some(r)) => fuse_ocr_results_2d(&w, &r),
                             (Some(w), None) => (w.text, "WinOCR"),
@@ -503,7 +534,7 @@ impl OcrEngine {
                         }
                     }
                 } else {
-                    match Self::run_rapid_ocr(path) {
+                    match Self::run_rapid_ocr(path, false) {
                         Some(r) => (r.text, "RapidOCR"),
                         None => (String::new(), "Ingen"),
                     }
@@ -553,14 +584,37 @@ fn is_cjk(c: char) -> bool {
 
 fn count_code_math_ops(s: &str) -> usize {
     const OPS: &[&str] = &[
-        "<=", ">=", "!=", "==", "->", "=>", "&&", "||", "+=", "-=", "::", "..", "&[", "≤", "≥",
-        "≠", "→",
+        "<=", ">=", "!=", "==", "->", "=>", "&&", "||", "+=", "-=", "::", "..", "&[",
+        "≤", "≥", "≠", "≈", "≡", "±", "∓", "×", "÷", "→", "←", "↔", "⇒", "⇐", "⇔",
+        "∑", "∏", "∫", "∬", "∭", "∮", "⋃", "⋂", "√", "∞", "∂", "∇",
+        "∀", "∃", "¬", "∧", "∨", "∈", "∉", "⊂", "⊃", "⊆", "⊇", "∪", "∩", "∅",
+        "ℝ", "ℤ", "ℕ", "ℚ", "ℂ", "⊥", "∥", "∠", "∝",
+        "α", "β", "γ", "δ", "ε", "θ", "λ", "μ", "π", "ρ", "σ", "τ", "φ", "ψ", "ω",
+        "Δ", "Θ", "Λ", "Σ", "Π", "Φ", "Ψ", "Ω",
+        r"\frac", r"\sqrt",
     ];
     let mut total = 0usize;
     for op in OPS {
         total += s.matches(op).count();
     }
     total
+}
+
+fn contains_rich_math_symbol(s: &str) -> bool {
+    s.contains(r"\frac")
+        || s.contains(r"\sqrt")
+        || s.chars().any(|c| {
+            matches!(
+                c,
+                '∑' | '∏' | '∫' | '∬' | '∭' | '∮' | '⋃' | '⋂' | '√' | '∞' | '∂' | '∇'
+                    | '≤' | '≥' | '≠' | '≈' | '≡' | '±' | '∓' | '×' | '÷' | '∝'
+                    | '∀' | '∃' | '∄' | '¬' | '∧' | '∨' | '⇒' | '⇐' | '⇔' | '→' | '←' | '↔' | '↦'
+                    | '∈' | '∉' | '⊂' | '⊃' | '⊆' | '⊇' | '∪' | '∩' | '∅'
+                    | 'ℝ' | 'ℤ' | 'ℕ' | 'ℚ' | 'ℂ' | '⊥' | '∥' | '∠'
+                    | 'α' | 'β' | 'γ' | 'δ' | 'ε' | 'ζ' | 'η' | 'θ' | 'λ' | 'μ' | 'ξ' | 'π' | 'ρ' | 'σ' | 'τ' | 'φ' | 'χ' | 'ψ' | 'ω'
+                    | 'Γ' | 'Δ' | 'Θ' | 'Λ' | 'Ξ' | 'Π' | 'Σ' | 'Φ' | 'Ψ' | 'Ω'
+            )
+        })
 }
 
 fn looks_like_code(s: &str) -> bool {
@@ -1255,7 +1309,15 @@ fn is_win_ocr_high_confidence_fastpath(win: &RawOcrResult) -> bool {
     if has_numeric_grid_or_multicolumn_layout(win) {
         return false;
     }
-    if s.contains('<') || s.contains('>') || s.contains('≤') || s.contains('≥') {
+    if s.contains('<')
+        || s.contains('>')
+        || s.contains('=')
+        || s.contains('^')
+        || contains_rich_math_symbol(s)
+        || s.contains("dx")
+        || s.contains("dt")
+        || s.contains("lim")
+    {
         return false;
     }
     count_genuine_norwegian_words(s) >= 1
@@ -1288,8 +1350,12 @@ pub(crate) fn fuse_ocr_boxes_2d(
     let w_alnum = w_trim.chars().filter(|c| c.is_alphanumeric()).count();
     let r_alnum = r_trim.chars().filter(|c| c.is_alphanumeric()).count();
 
+    let r_has_rich_math = contains_rich_math_symbol(r_trim);
+    let w_has_rich_math = contains_rich_math_symbol(w_trim);
+
     let choose_rapid_primary = if (is_code_doc
         && (r_ops > w_ops || w_slashed > 0 || r_alnum > w_alnum + 12))
+        || (r_has_rich_math && r_ops > w_ops && !w_has_rich_math)
         || (r_ops > w_ops && w_gaps > r_gaps)
         || (w_slashed >= 2 && r_cjk == 0)
     {
@@ -1383,6 +1449,23 @@ pub(crate) fn fuse_ocr_boxes_2d(
             }
             if r_clean.chars().any(is_cjk) {
                 continue;
+            }
+
+            // Oppgrader overlappende WinOCR-bokser med rike mattesymboler (∑, ∏, ∫, √, ∞, ∂, ∇, π, α..ω, \frac, ≤, ≥, ≠, ≈, ±, ∈, ∀, ∃, ⇒, ℝ...)
+            if contains_rich_math_symbol(&r_clean) {
+                let mut replaced_any = false;
+                for fb in &mut fused {
+                    if !contains_rich_math_symbol(&fb.text)
+                        && !fb.text.chars().any(is_norwegian_diacritic)
+                        && box_containment_overlap(fb, rb) > 0.35
+                    {
+                        fb.text = r_clean.clone();
+                        replaced_any = true;
+                    }
+                }
+                if replaced_any {
+                    continue;
+                }
             }
 
             // Oppgrader overlappende WinOCR `<` / `>` til `≤` / `≥` når RapidOCR piksel-verifiserte understrek
