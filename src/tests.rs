@@ -2323,3 +2323,32 @@ img2.save(r'{}')
         );
     }
 }
+
+#[test]
+fn test_prompt_box_height_growth_and_scroll_cap() {
+    use crate::ui::compute_prompt_box_height;
+
+    let max_h = 168.0;
+    let h_empty = compute_prompt_box_height("", 700.0, max_h);
+    let h_one = compute_prompt_box_height("Hei, løs oppgaven", 700.0, max_h);
+    let h_three = compute_prompt_box_height("Linje 1\nLinje 2\nLinje 3", 700.0, max_h);
+    let h_wrapped = compute_prompt_box_height(&"a".repeat(350), 700.0, max_h);
+    let h_huge = compute_prompt_box_height(&"Linje\n".repeat(40), 700.0, max_h);
+
+    assert_eq!(h_empty, 38.0);
+    assert_eq!(h_one, 38.0);
+    assert!(
+        h_three > h_one && h_three < max_h,
+        "3 linjer skal vokse mellom min og maks, fikk {}",
+        h_three
+    );
+    assert!(
+        h_wrapped > h_one && h_wrapped < max_h,
+        "Lang innpakket linje uten \\n skal også vokse automatisk, fikk {}",
+        h_wrapped
+    );
+    assert_eq!(
+        h_huge, max_h,
+        "Svært lang prompt skal låses til max_h slik at vertikal scroll overtar"
+    );
+}

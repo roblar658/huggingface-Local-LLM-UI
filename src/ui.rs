@@ -3253,11 +3253,15 @@ impl HfAssistantApp {
                     .color(egui::Color32::WHITE)
                     .strong(),
             );
-            ui.add_sized(
-                [ui.available_width(), 110.0],
-                egui::TextEdit::multiline(&mut self.system_prompt)
-                    .text_color(egui::Color32::WHITE)
-                    .hint_text("Skriv inn System Prompt her..."),
+            let sys_w = ui.available_width().max(180.0);
+            render_scrollable_multiline_prompt(
+                ui,
+                &mut self.system_prompt,
+                sys_w,
+                130.0,
+                "system_prompt_scroll",
+                "system_prompt_input",
+                "Skriv inn System Prompt her...",
             );
 
             ui.add_space(4.0);
@@ -3793,14 +3797,20 @@ impl HfAssistantApp {
         } else {
             0.0
         };
-        let input_height = if self.current_prompt.contains('\n') {
-            74.0
-        } else {
-            42.0
-        };
-        let chat_height =
-            (ui.available_height() - input_height - attached_extra - resume_banner_extra - 24.0)
-                .max(160.0);
+        let mut right_reserve = if self.is_generating { 155.0 } else { 90.0 };
+        if self.enable_ocr_paste {
+            right_reserve += 165.0;
+        }
+        let prompt_est_w = (ui.available_width() - right_reserve).max(160.0);
+        let max_prompt_h = (ui.available_height() * 0.28).clamp(96.0, 168.0);
+        let prompt_box_height =
+            compute_prompt_box_height(&self.current_prompt, prompt_est_w, max_prompt_h);
+        let chat_height = (ui.available_height()
+            - prompt_box_height
+            - attached_extra
+            - resume_banner_extra
+            - 28.0)
+            .max(140.0);
 
         let mut pending_render_action: Option<ChatRenderAction> = None;
 
@@ -4267,10 +4277,7 @@ impl HfAssistantApp {
         }
 
         ui.horizontal(|ui| {
-            let mut right_reserve = if self.is_generating { 150.0 } else { 85.0 };
-            if self.enable_ocr_paste {
-                right_reserve += 165.0;
-            }
+            let prompt_w = (ui.available_width() - right_reserve).max(160.0);
 
             let prompt_hint = if self.is_generating {
                 format!("{} Genererer... Vent litt eller trykk [⏹ Avbryt] / Esc", hourglass)
@@ -4278,18 +4285,14 @@ impl HfAssistantApp {
                 "Skriv melding... (Enter sender, Shift+Enter for ny linje, Ctrl+V eller dra bilde hit)".to_string()
             };
 
-            let response = ui.add_sized(
-                [
-                    (ui.available_width() - right_reserve).max(160.0),
-                    if self.current_prompt.contains('\n') {
-                        70.0
-                    } else {
-                        34.0
-                    },
-                ],
-                egui::TextEdit::multiline(&mut self.current_prompt)
-                    .text_color(egui::Color32::WHITE)
-                    .hint_text(prompt_hint),
+            let response = render_scrollable_multiline_prompt(
+                ui,
+                &mut self.current_prompt,
+                prompt_w,
+                prompt_box_height,
+                "chat_prompt_scroll",
+                "chat_prompt_input",
+                prompt_hint,
             );
 
             if response.lost_focus()
@@ -4325,4 +4328,105 @@ impl HfAssistantApp {
             }
         });
     }
+}
+
+/// Beregner dynamisk høyde for prompt-feltet basert på både eksplisitte linjeskift og linjebryting,
+/// begrenset til `max_height` slik at vertikal scroll overtar ved lange tekster.
+pub(crate) fn compute_prompt_box_height(text: &str, box_width: f32, max_height: f32) -> f32 {
+    const MIN_HEIGHT: f32 = 38.0;
+    const LINE_HEIGHT: f32 = 18.0;
+    const VERTICAL_PAD: f32 = 14.0;
+
+    let clamped_max = max_height.max(MIN_HEIGHT);
+    if text.is_empty() {
+        return MIN_HEIGHT;
+    }
+
+    let chars_per_line = ((box_width - 28.0) / 7.2).max(16.0);
+    let mut visual_lines: usize = 0;
+    for line in text.split('\n') {
+        let len = line.chars().count();
+        if len == 0 {
+            visual_lines += 1;
+        } else {
+            visual_lines += ((len as f32) / chars_per_line).ceil().max(1.0) as usize;
+        }
+    }
+
+    let desired = VERTICAL_PAD + (visual_lines.max(1) as f32) * LINE_HEIGHT;
+    desired.clamp(MIN_HEIGHT, clamped_max)
+}
+
+/// Rendrer et flerlinjes tekstfelt med fast ramme og vertikal scrollbar når innholdet
+/// overstiger bokshøyden (uten at scrollbaren dekker teksten).
+fn render_scrollable_multiline_prompt(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    width: f32,
+    height: f32,
+    scroll_id: &str,
+    edit_id: &str,
+    hint_text: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    let prompt_edit_id = ui.make_persistent_id(edit_id);
+    let is_focused = ui.memory(|m| m.has_focus(prompt_edit_id));
+    let frame_stroke = if is_focused {
+        ui.visuals().selection.stroke
+    } else {
+        ui.visuals().widgets.inactive.bg_stroke
+    };
+
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, height),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            let inner_margin = egui::Margin::symmetric(6.0, 4.0);
+            let inner_w = (width - inner_margin.left - inner_margin.right).max(120.0);
+            let inner_h = (height - inner_margin.top - inner_margin.bottom).max(24.0);
+
+            egui::Frame::none()
+                .fill(ui.visuals().extreme_bg_color)
+                .stroke(frame_stroke)
+                .rounding(ui.visuals().widgets.inactive.rounding)
+                .inner_margin(inner_margin)
+                .show(ui, |ui| {
+                    let mut scroll_style = egui::style::ScrollStyle::solid();
+                    scroll_style.bar_width = 7.0;
+                    scroll_style.handle_min_length = 18.0;
+                    scroll_style.dormant_background_opacity = 0.25;
+                    scroll_style.dormant_handle_opacity = 0.55;
+                    scroll_style.active_handle_opacity = 0.85;
+                    scroll_style.interact_handle_opacity = 1.0;
+                    ui.spacing_mut().scroll = scroll_style;
+
+                    ui.set_width(inner_w);
+                    ui.set_height(inner_h);
+
+                    egui::ScrollArea::vertical()
+                        .id_source(scroll_id)
+                        .max_width(inner_w)
+                        .max_height(inner_h)
+                        .min_scrolled_height(inner_h)
+                        .auto_shrink([false, false])
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                        )
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(text)
+                                    .id(prompt_edit_id)
+                                    .frame(false)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(1)
+                                    .min_size(egui::vec2(0.0, inner_h))
+                                    .text_color(egui::Color32::WHITE)
+                                    .hint_text(hint_text),
+                            )
+                        })
+                        .inner
+                })
+                .inner
+        },
+    )
+    .inner
 }
