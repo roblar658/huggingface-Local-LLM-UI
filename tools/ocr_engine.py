@@ -34,10 +34,19 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 try:
-    from math_ocr import enhance_math_ocr_boxes, get_math_classifier
+    from math_ocr import (
+        enhance_math_ocr_boxes,
+        get_math_classifier,
+        is_leading_bullet_cc,
+        _extract_local_ink_mask,
+        _prep_crop_for_rapid_recognizer,
+    )
 except Exception:
     enhance_math_ocr_boxes = None
     get_math_classifier = None
+    is_leading_bullet_cc = None
+    _extract_local_ink_mask = None
+    _prep_crop_for_rapid_recognizer = None
 
 _RAPID_ENGINE = None
 
@@ -1176,7 +1185,13 @@ def reconstruct_layout(boxes) -> str:
                     cur_col = target_col
             else:
                 h_gap = b["left"] - last_item["right"]
-                if h_gap > char_w * 1.75:
+                if len(parts) == 1 and parts[0] == "*" and h_gap <= char_w * 4.0:
+                    parts.append(" ")
+                    cur_col += 1
+                elif len(parts) == 2 and parts[0].strip() == "" and parts[1] == "*" and h_gap <= char_w * 4.0:
+                    parts.append(" ")
+                    cur_col += 1
+                elif h_gap > char_w * 1.75:
                     x_snap = _snap_x(b["left"])
                     target_col = int(round(max(0.0, x_snap - snapped_min_x) / grid_char_w))
                     if target_col > cur_col + 1:
@@ -1221,6 +1236,379 @@ def reconstruct_layout(boxes) -> str:
 
     output = "\n".join(formatted_rows)
     return fix_ocr_numeric_traps(_normalize_numeric_dashes(output))
+
+
+_UNICODE_LIST_BULLETS = {"•", "●", "▪", "■", "◦", "‣", "⁃", "∙", "·", "○", "\uf0b7"}
+_NUMERIC_BOX_RE = re.compile(r"^[+\-−]?\d[\d\s.,+\-−]*$")
+_SINGLE_NUM_RE = re.compile(r"^[+\-−]?\d[\d.,]*$")
+
+
+def normalize_list_bullets_cv2(prep_img: np.ndarray, boxes: list, scale: float, border_px: float) -> None:
+    """
+    Konverterer alle listepunkter helt til venstre på en rad til Markdown-stjerne `* `:
+      1. Eksplisitte Unicode-kulepunkter (`•`, `●`, `▪`, `◦`, `·` m.fl.) -> `*` / `* `.
+      2. Feilleste kulepunkter (`.0`, `: 0`, `. Tekst`) der pikselen helt til venstre i boksen
+         bevises geometrisk som en midtstilt kulepunkt-prikk med tydelig luft til høyre
+         (rører aldri vanlige desimaltall som `.5` eller `0.5`!).
+    """
+    if not boxes:
+        return
+
+    gray = None
+    mask = None
+    if cv2 is not None and _extract_local_ink_mask is not None and prep_img is not None and prep_img.size > 0:
+        gray, mask = _extract_local_ink_mask(prep_img, scale)
+
+    H, W = mask.shape[:2] if mask is not None else (0, 0)
+
+    for bi, b in enumerate(boxes):
+        txt = b["text"].strip()
+        if not txt:
+            continue
+
+        # Kun den venstre-ytterste boksen på sin visuelle rad kan ha listepunkt
+        is_leftmost = not any(
+            oi != bi
+            and abs(ob["center_y"] - b["center_y"]) <= max(b["height"], ob["height"]) * 0.60
+            and ob["right"] < b["left"] + 2.0
+            for oi, ob in enumerate(boxes)
+        )
+        if not is_leftmost:
+            continue
+
+        first_ch = txt[0]
+        if first_ch in _UNICODE_LIST_BULLETS:
+            rest = txt[1:].lstrip()
+            b["text"] = f"* {rest}" if rest else "*"
+            continue
+
+        # Feillest kulepunkt som `.`, `:`, `°`, `-` eller `o ` -> verifiser mot eksakte piksler
+        # Utvid venstre søkekant med 1.1*linjehøyde i tilfelle DBNet kuttet kulepunktet på midten (f.eks. `-0`!)
+        looks_like_misread_bullet = (
+            first_ch in (".", ":", "°", "-", "−", "–", "—")
+            or (first_ch in ("o", "O") and len(txt) >= 3 and txt[1] == " ")
+        )
+        if looks_like_misread_bullet and mask is not None and is_leading_bullet_cc is not None:
+            left_pad = max(2, int(np.ceil(max(8.0, float(b["height"])) * scale * 1.15)))
+            bx0 = max(int(border_px * 0.45), int(np.floor(b["left"] * scale + border_px)) - left_pad)
+            by0 = max(0, int(np.floor(b["top"] * scale + border_px)) - 3)
+            bx1 = min(W, int(np.ceil(b["right"] * scale + border_px)) + 2)
+            by1 = min(H, int(np.ceil(b["bottom"] * scale + border_px)) + 3)
+            if (bx1 - bx0) >= 8 and (by1 - by0) >= 6:
+                sub = mask[by0:by1, bx0:bx1]
+                num_l, _, stats, _ = cv2.connectedComponentsWithStats(sub, connectivity=8)
+                if num_l > 2:
+                    raw_ccs = []
+                    for i in range(1, num_l):
+                        lx = int(stats[i, cv2.CC_STAT_LEFT])
+                        ly = int(stats[i, cv2.CC_STAT_TOP])
+                        lw = int(stats[i, cv2.CC_STAT_WIDTH])
+                        lh = int(stats[i, cv2.CC_STAT_HEIGHT])
+                        area = int(stats[i, cv2.CC_STAT_AREA])
+                        if area >= max(3, int(3 * scale)):
+                            raw_ccs.append((lx, ly, lx + lw, ly + lh, area))
+                    raw_ccs.sort(key=lambda c: c[0])
+                    if len(raw_ccs) >= 2 and is_leading_bullet_cc(raw_ccs[0], raw_ccs[1:], sub, scale):
+                        rest = txt[1:].lstrip()
+                        b["text"] = f"* {rest}" if rest else "*"
+                        continue
+
+    # 3. Redde frittstående kulepunkter (`•`, `●`, `▪`, `◦`) i venstremargen som DBNet hoppet over helt!
+    if mask is not None and is_leading_bullet_cc is not None and cv2 is not None:
+        rescued_bullets = []
+        margin_lim = border_px * 0.45
+        for bi, b in enumerate(boxes):
+            txt = b["text"].strip()
+            if not txt or txt.startswith("*"):
+                continue
+            is_leftmost = not any(
+                oi != bi
+                and abs(ob["center_y"] - b["center_y"]) <= max(b["height"], ob["height"]) * 0.60
+                and ob["right"] < b["left"] + 2.0
+                for oi, ob in enumerate(boxes)
+            )
+            if not is_leftmost:
+                continue
+
+            row_h = max(8.0, float(b["height"])) * scale
+            bx0 = int(np.floor(b["left"] * scale + border_px))
+            by0 = max(0, int(np.floor(b["top"] * scale + border_px)) - 2)
+            by1 = min(H, int(np.ceil(b["bottom"] * scale + border_px)) + 2)
+            wx0 = max(int(margin_lim), int(np.floor(bx0 - row_h * 3.0)))
+            wx1 = max(wx0, int(np.floor(bx0 - max(2.0, row_h * 0.25))))
+            if (wx1 - wx0) < 4 or (by1 - by0) < 6:
+                continue
+
+            win_mask = mask[by0:by1, wx0:wx1]
+            num_l, _, stats, _ = cv2.connectedComponentsWithStats(win_mask, connectivity=8)
+            cands = []
+            for i in range(1, num_l):
+                lx = int(stats[i, cv2.CC_STAT_LEFT])
+                ly = int(stats[i, cv2.CC_STAT_TOP])
+                lw = int(stats[i, cv2.CC_STAT_WIDTH])
+                lh = int(stats[i, cv2.CC_STAT_HEIGHT])
+                area = int(stats[i, cv2.CC_STAT_AREA])
+                if area < max(4, int(4 * scale)):
+                    continue
+                # Må ikke berøre ytterkanten av søkevinduet (utelukker bokserammer/streker)
+                if lx == 0 or (lx + lw) >= (wx1 - wx0) or ly == 0 or (ly + lh) >= (by1 - by0):
+                    continue
+                cands.append((lx, ly, lx + lw, ly + lh, area))
+            if len(cands) != 1:
+                continue
+
+            cx0, cy0, cx1, cy1, carea = cands[0]
+            # Sjekk at denne komponenten oppfyller eksakte kulepunkt-kriterier relativt til tekstboksen `b`
+            ax0 = wx0 + cx0
+            ay0 = by0 + cy0
+            ax1 = wx0 + cx1
+            ay1 = by0 + cy1
+            ox0 = (ax0 - border_px) / scale
+            oy0 = (ay0 - border_px) / scale
+            ox1 = (ax1 - border_px) / scale
+            oy1 = (ay1 - border_px) / scale
+
+            # Ikke legg til hvis en annen eksisterende boks allerede dekker området
+            if any(
+                (ob["left"] - 2.0) <= 0.5 * (ox0 + ox1) <= (ob["right"] + 2.0)
+                and (ob["top"] - 2.0) <= 0.5 * (oy0 + oy1) <= (ob["bottom"] + 2.0)
+                for ob in boxes
+            ):
+                continue
+
+            # Kall `is_leading_bullet_cc` i et felles vindu med `b` som høyre nabo
+            comb_x0 = max(0, ax0 - 1)
+            comb_y0 = by0
+            comb_x1 = min(W, int(np.ceil(b["right"] * scale + border_px)) + 1)
+            comb_y1 = by1
+            comb_mask = mask[comb_y0:comb_y1, comb_x0:comb_x1]
+            c0_rel = (ax0 - comb_x0, ay0 - comb_y0, ax1 - comb_x0, ay1 - comb_y0, carea)
+            b_rel = (
+                max(0, bx0 - comb_x0),
+                max(0, int(np.floor(b["top"] * scale + border_px)) - comb_y0),
+                max(1, min(comb_x1 - comb_x0, int(np.ceil(b["right"] * scale + border_px)) - comb_x0)),
+                max(1, min(comb_y1 - comb_y0, int(np.ceil(b["bottom"] * scale + border_px)) - comb_y0)),
+                int(row_h * row_h),
+            )
+            if is_leading_bullet_cc(c0_rel, [b_rel], comb_mask, scale):
+                rescued_bullets.append(
+                    {
+                        "left": float(ox0),
+                        "top": float(oy0),
+                        "right": float(ox1),
+                        "bottom": float(oy1),
+                        "width": max(1.0, float(ox1 - ox0)),
+                        "height": max(1.0, float(oy1 - oy0)),
+                        "center_y": 0.5 * float(oy0 + oy1),
+                        "text": "*",
+                        "score": 0.94,
+                    }
+                )
+        boxes.extend(rescued_bullets)
+
+
+def split_spaced_numeric_boxes_cv2(engine, prep_img: np.ndarray, boxes: list, scale: float, border_px: float) -> None:
+    """
+    Løser problemet der DBNet legger to eller flere tall med mellomrom (f.eks. `8 4`, `5 200`, `4 -4`)
+    i ÉN boks og PP-OCRv4 mister mellomrommet (`84`, `5200`, `4-4`).
+    Inspiserer faktiske horisontale piksel-mellomrom mellom sifre inne i tallbokser og splitter
+    dem til separate bokser med eksakte X-koordinater når mellomrommet tydelig er et ekte ordmellomrom!
+    """
+    if (
+        cv2 is None
+        or engine is None
+        or not hasattr(engine, "text_recognizer")
+        or _extract_local_ink_mask is None
+        or _prep_crop_for_rapid_recognizer is None
+        or prep_img is None
+        or prep_img.size == 0
+    ):
+        return
+
+    gray, mask = _extract_local_ink_mask(prep_img, scale)
+    H, W = mask.shape[:2]
+
+    replacements = []
+    pending_rec = []  # (rep_idx, grp_idx, crop_bgr)
+
+    for bi, b in enumerate(boxes):
+        txt = _normalize_numeric_dashes(b["text"].strip())
+        if len(txt) < 2 or not _NUMERIC_BOX_RE.match(txt):
+            continue
+        digit_cnt = sum(1 for c in txt if c.isdigit())
+        if digit_cnt < 2:
+            continue
+
+        bx0 = max(0, int(np.floor(b["left"] * scale + border_px)) - 2)
+        by0 = max(0, int(np.floor(b["top"] * scale + border_px)) - 2)
+        bx1 = min(W, int(np.ceil(b["right"] * scale + border_px)) + 2)
+        by1 = min(H, int(np.ceil(b["bottom"] * scale + border_px)) + 2)
+        if (bx1 - bx0) < 12 or (by1 - by0) < 6:
+            continue
+
+        sub = mask[by0:by1, bx0:bx1]
+        num_l, _, stats, _ = cv2.connectedComponentsWithStats(sub, connectivity=8)
+        if num_l <= 2 or num_l > 80:
+            continue
+
+        raw_ccs = []
+        for i in range(1, num_l):
+            lx = int(stats[i, cv2.CC_STAT_LEFT])
+            ly = int(stats[i, cv2.CC_STAT_TOP])
+            lw = int(stats[i, cv2.CC_STAT_WIDTH])
+            lh = int(stats[i, cv2.CC_STAT_HEIGHT])
+            area = int(stats[i, cv2.CC_STAT_AREA])
+            if area >= max(3, int(3 * scale)):
+                raw_ccs.append([lx, ly, lx + lw, ly + lh, area])
+        if len(raw_ccs) < 2:
+            continue
+
+        # Slå sammen vertikalt overlappende deler av samme tegn
+        raw_ccs.sort(key=lambda c: c[0])
+        clusters = []
+        for c in raw_ccs:
+            lx0, ly0, lx1, ly1, area = c
+            cw = lx1 - lx0
+            attached = False
+            for cl in reversed(clusters):
+                cl_w = cl[2] - cl[0]
+                ov_x = min(lx1, cl[2]) - max(lx0, cl[0])
+                if ov_x >= max(1, min(cw, cl_w)) * 0.45:
+                    cl[0] = min(cl[0], lx0)
+                    cl[1] = min(cl[1], ly0)
+                    cl[2] = max(cl[2], lx1)
+                    cl[3] = max(cl[3], ly1)
+                    cl[4] += area
+                    attached = True
+                    break
+                if lx0 - cl[2] > 6 * scale:
+                    break
+            if not attached:
+                clusters.append([lx0, ly0, lx1, ly1, area])
+
+        if len(clusters) < 2:
+            continue
+
+        # Finn median sifferhøyde og enkelt-sifferbredde (utelukk korte minustegn/komma)
+        tall_hs = [float(c[3] - c[1]) for c in clusters if (c[3] - c[1]) >= 6]
+        if not tall_hs:
+            continue
+        gh = _median(tall_hs)
+        single_ws = [
+            float(c[2] - c[0])
+            for c in clusters
+            if (c[3] - c[1]) >= gh * 0.65 and (c[2] - c[0]) <= gh * 1.05
+        ]
+        gw = _median(single_ws) if single_ws else gh * 0.60
+        gw = max(gh * 0.42, min(gh * 0.80, gw))
+
+        split_thresh = max(3.8 * scale, gh * 0.45, gw * 0.62)
+
+        # Del inn i tallgrupper ved hvert tydelige mellomrom (hold minustegn festet til tallet til høyre!)
+        groups = [[clusters[0]]]
+        for ci in range(1, len(clusters)):
+            prev_c = groups[-1][-1]
+            cur_c = clusters[ci]
+            gap = float(cur_c[0] - prev_c[2])
+
+            # Sjekk om `prev_c` var et enslig minustegn foran dette sifferet (f.eks. `4 -4` -> `[4]`, `[-4]`)
+            prev_w = float(prev_c[2] - prev_c[0])
+            prev_h = float(prev_c[3] - prev_c[1])
+            prev_is_minus = (
+                prev_h <= gh * 0.36
+                and prev_w >= prev_h * 1.4
+                and len(groups[-1]) == 1
+            )
+            if prev_is_minus and gap <= max(5.0 * scale, gh * 0.55):
+                groups[-1].append(cur_c)
+                continue
+
+            if gap >= split_thresh:
+                groups.append([cur_c])
+            else:
+                groups[-1].append(cur_c)
+
+        if len(groups) <= 1:
+            continue
+
+        orig_compact = re.sub(r"\s+", "", txt)
+        rep_idx = len(replacements)
+        grp_metas = []
+        for gi, grp in enumerate(groups):
+            gx0 = bx0 + min(c[0] for c in grp)
+            gy0 = by0 + min(c[1] for c in grp)
+            gx1 = bx0 + max(c[2] for c in grp)
+            gy1 = by0 + max(c[3] for c in grp)
+            ox0 = (gx0 - border_px) / scale
+            oy0 = (gy0 - border_px) / scale
+            ox1 = (gx1 - border_px) / scale
+            oy1 = (gy1 - border_px) / scale
+            grp_metas.append((ox0, oy0, ox1, oy1, len(grp)))
+            crop_bgr = _prep_crop_for_rapid_recognizer(gray, gx0, gy0, gx1, gy1)
+            pending_rec.append((rep_idx, gi, crop_bgr))
+
+        replacements.append((bi, orig_compact, b["score"], grp_metas, [None] * len(groups)))
+
+    if not replacements:
+        return
+
+    # Én samlet batch gjennom text_recognizer for alle splittede tallgrupper
+    if pending_rec:
+        try:
+            rec_out, _ = engine.text_recognizer([item[2] for item in pending_rec])
+        except Exception:
+            rec_out = [("", 0.0)] * len(pending_rec)
+        for (rep_idx, gi, _), (raw_t, raw_sc) in zip(pending_rec, rec_out):
+            t_clean = _normalize_numeric_dashes(unicodedata.normalize("NFKC", str(raw_t or "")).strip())
+            try:
+                sc_f = float(raw_sc)
+            except Exception:
+                sc_f = 0.0
+            replacements[rep_idx][4][gi] = (t_clean, sc_f)
+
+    for bi, orig_compact, orig_sc, grp_metas, rec_results in reversed(replacements):
+        total_clusters = sum(m[4] for m in grp_metas)
+        can_slice_orig = total_clusters == len(orig_compact)
+
+        new_boxes = []
+        cursor = 0
+        all_ok = True
+        for (ox0, oy0, ox1, oy1, cl_cnt), rec in zip(grp_metas, rec_results):
+            r_txt, r_sc = rec if rec is not None else ("", 0.0)
+            fallback_slice = orig_compact[cursor : cursor + cl_cnt] if can_slice_orig else ""
+            cursor += cl_cnt
+
+            if r_txt and _SINGLE_NUM_RE.match(r_txt) and r_sc >= 0.30:
+                # Hvis antall klynger matcher originalstrengen eksakt og recognizer bommet på lengden, bruk eksakt skive
+                if can_slice_orig and len(r_txt) != len(fallback_slice) and _SINGLE_NUM_RE.match(fallback_slice):
+                    final_txt = fallback_slice
+                    final_sc = max(orig_sc, r_sc)
+                else:
+                    final_txt = r_txt
+                    final_sc = r_sc
+            elif fallback_slice and _SINGLE_NUM_RE.match(fallback_slice):
+                final_txt = fallback_slice
+                final_sc = orig_sc
+            else:
+                all_ok = False
+                break
+
+            new_boxes.append(
+                {
+                    "left": float(ox0),
+                    "top": float(oy0),
+                    "right": float(ox1),
+                    "bottom": float(oy1),
+                    "width": max(1.0, float(ox1 - ox0)),
+                    "height": max(1.0, float(oy1 - oy0)),
+                    "center_y": 0.5 * float(oy0 + oy1),
+                    "text": final_txt,
+                    "score": float(final_sc),
+                }
+            )
+
+        if all_ok and len(new_boxes) >= 2:
+            boxes[bi : bi + 1] = new_boxes
 
 
 def recognize_image_with_boxes(image_path: str, force_math_mode: bool = False):
@@ -1278,6 +1666,9 @@ def recognize_image_with_boxes(image_path: str, force_math_mode: bool = False):
         boxes, _ = enhance_math_ocr_boxes(
             prep_img, boxes, scale, border_px, force_math_mode=force_math_mode, engine=engine
         )
+    # Pass 2.8: Konverter listepunkter (`•` / feillest `.` / `:`) til `* `, og splitt tallbokser med tapt mellomrom (`8 4`)!
+    normalize_list_bullets_cv2(prep_img, boxes, scale, border_px)
+    split_spaced_numeric_boxes_cv2(engine, prep_img, boxes, scale, border_px)
 
     # Redningspass 3: hvis fortsatt helt tom og bildet ikke ble invertert, prøv invertert
     if not boxes and not was_dark:
@@ -1296,6 +1687,8 @@ def recognize_image_with_boxes(image_path: str, force_math_mode: bool = False):
                 boxes, _ = enhance_math_ocr_boxes(
                     inv_img, boxes, inv_scale, inv_border, force_math_mode=force_math_mode, engine=engine
                 )
+            normalize_list_bullets_cv2(inv_img, boxes, inv_scale, inv_border)
+            split_spaced_numeric_boxes_cv2(engine, inv_img, boxes, inv_scale, inv_border)
 
     for b in boxes:
         b["text"] = fix_ocr_numeric_traps(_normalize_numeric_dashes(b["text"]))

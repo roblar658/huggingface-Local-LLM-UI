@@ -2352,3 +2352,143 @@ fn test_prompt_box_height_growth_and_scroll_cap() {
         "Svært lang prompt skal låses til max_h slik at vertikal scroll overtar"
     );
 }
+
+#[test]
+fn test_ocr_bullets_as_asterisk_no_hallucinations_and_spaced_numbers() {
+    use crate::ocr::{
+        fuse_ocr_boxes_2d, reconstruct_2d_spatial_layout, OcrBox, OcrEngine, OcrMode,
+    };
+
+    let mk = |l: f64, t: f64, r: f64, b: f64, text: &str| OcrBox {
+        left: l,
+        top: t,
+        right: r,
+        bottom: b,
+        text: text.to_string(),
+        score: 0.9,
+    };
+
+    // 1. Enhetstest: listepunkter (`•`, `●`, `▪`) i 2D-layout og hybrid fusjon blir alltid `* ` (aldri `.0` / `•`)
+    let bullet_boxes = vec![
+        mk(26.0, 22.0, 32.0, 28.0, "•"),
+        mk(44.0, 16.0, 54.0, 30.0, "0"),
+        mk(61.0, 16.0, 74.0, 30.0, "≤"),
+        mk(81.0, 16.0, 99.0, 30.0, "N"),
+        mk(26.0, 52.0, 32.0, 58.0, "●"),
+        mk(44.0, 46.0, 54.0, 60.0, "1"),
+        mk(61.0, 46.0, 74.0, 60.0, "≤"),
+        mk(81.0, 46.0, 99.0, 60.0, "K"),
+    ];
+    let layout = reconstruct_2d_spatial_layout(&bullet_boxes);
+    assert!(
+        layout.contains("* 0 ≤ N") && layout.contains("* 1 ≤ K") && !layout.contains('•'),
+        "Listepunkter skal normaliseres til '* ', fikk:\n{}",
+        layout
+    );
+
+    // 2. Hybrid fusjon: WinOCR '•' oppgraderer feillest RapidOCR '.0' -> '* 0'
+    let win_b = vec![
+        mk(26.0, 22.0, 34.0, 29.0, "•"),
+        mk(44.0, 16.0, 140.0, 30.0, "0 <= N <= 1000000"),
+    ];
+    let rap_b = vec![
+        mk(26.0, 16.0, 54.0, 30.0, ".0"),
+        mk(60.0, 16.0, 74.0, 30.0, "≤"),
+        mk(80.0, 16.0, 96.0, 30.0, "N"),
+        mk(102.0, 16.0, 116.0, 30.0, "≤"),
+        mk(122.0, 16.0, 180.0, 30.0, "1 000 000"),
+    ];
+    let (fused, _) = fuse_ocr_boxes_2d(
+        &win_b,
+        &reconstruct_2d_spatial_layout(&win_b),
+        &rap_b,
+        &reconstruct_2d_spatial_layout(&rap_b),
+    );
+    assert!(
+        fused.contains("* 0 ≤ N ≤") && !fused.contains(".0"),
+        "Feillest '.0' skal oppgraderes til '* 0' i hybrid 2D-fusjon, fikk:\n{}",
+        fused
+    );
+
+    // 3. Live E2E pikseltest: kulepunkter + '1 000 000' + vanlig engelsk prosa + Sample Input '8 4' / '5 200' / '4 -4'
+    let tmp_img = std::env::temp_dir().join("test_ocr_bullets_spaced_nums_e2e.png");
+    let py_gen = format!(
+        r#"
+from PIL import Image, ImageDraw, ImageFont
+f_serif = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 22, index=0)
+f_math = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 22, index=1)
+f_mono = ImageFont.truetype(r'C:\Windows\Fonts\consola.ttf', 19)
+
+img = Image.new('RGB', (760, 390), (255, 255, 255))
+d = ImageDraw.Draw(img)
+d.text((22, 16), 'Limits', fill=(15, 15, 15), font=f_serif)
+# Tegn solide kulepunkter akkurat som i PDF/Kattis
+d.ellipse((42, 63, 50, 71), fill=(15, 15, 15))
+d.text((64, 54), '0 ≤ N ≤ 1 000 000', fill=(15, 15, 15), font=f_math)
+d.ellipse((42, 99, 50, 107), fill=(15, 15, 15))
+d.text((64, 90), '1 ≤ K ≤ 1 000 000', fill=(15, 15, 15), font=f_math)
+
+d.text((22, 136), 'Example explanation', fill=(15, 15, 15), font=f_serif)
+d.text((22, 172), 'one at each of the toll booths at kilometer mark 1 and 2.', fill=(15, 15, 15), font=f_serif)
+d.text((22, 224), 'Sample Input 1', fill=(15, 15, 15), font=f_serif)
+d.text((340, 224), 'Sample Output 1', fill=(15, 15, 15), font=f_serif)
+d.rectangle((22, 260, 310, 368), outline=(210, 214, 220), fill=(248, 249, 252))
+d.rectangle((340, 260, 620, 310), outline=(210, 214, 220), fill=(248, 249, 252))
+d.text((38, 274), '8 4', fill=(20, 20, 20), font=f_mono)
+d.text((38, 304), '5 200', fill=(20, 20, 20), font=f_mono)
+d.text((38, 334), '4 -4', fill=(20, 20, 20), font=f_mono)
+d.text((356, 274), '7', fill=(20, 20, 20), font=f_mono)
+img.save(r'{}')
+"#,
+        tmp_img.display()
+    );
+
+    let ok = std::process::Command::new("python")
+        .arg("-c")
+        .arg(&py_gen)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        return;
+    }
+
+    let out_auto =
+        OcrEngine::recognize_file_with_mode(&tmp_img, OcrMode::AutoHybrid).expect("auto ocr");
+    let out_math =
+        OcrEngine::recognize_file_with_mode(&tmp_img, OcrMode::MathFormula).expect("math ocr");
+    let _ = std::fs::remove_file(&tmp_img);
+
+    for (mode_name, txt) in [("Auto", &out_auto.text), ("MathFormula", &out_math.text)] {
+        assert!(
+            !txt.contains('⇔') && !txt.contains('∞') && !txt.contains('∝') && !txt.contains('Π'),
+            "[{}] Skal IKKE hallusinere mattesymboler (⇔/∞/∝/Π) fra 000 eller prosa:\n{}",
+            mode_name,
+            txt
+        );
+        assert!(
+            txt.contains("* 0") && txt.contains("* 1") && !txt.contains(".0") && !txt.contains(".1"),
+            "[{}] Kulepunkter skal bli '* 0' og '* 1' (ikke '.0'/'.1'):\n{}",
+            mode_name,
+            txt
+        );
+        assert!(
+            txt.contains("8 4") && !txt.contains("84"),
+            "[{}] Mellomrom mellom '8' og '4' skal bevares ('8 4', ikke '84'):\n{}",
+            mode_name,
+            txt
+        );
+        assert!(
+            txt.contains("5 200") && txt.contains("4 -4"),
+            "[{}] Mellomrom mellom tall ('5 200', '4 -4') skal bevares:\n{}",
+            mode_name,
+            txt
+        );
+        assert!(
+            txt.contains("toll booths") && txt.contains("kilometer") && txt.contains("Sample Output 1"),
+            "[{}] Vanlig prosa skal ikke forvrenges:\n{}",
+            mode_name,
+            txt
+        );
+    }
+}

@@ -61,10 +61,19 @@ BIG_OPERATORS = {"∑", "∏", "∫", "∬", "∭", "∮", "⋃", "⋂"}
 ASCII_CONFUSABLES: List[str] = (
     list("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
     + list("+-=<>()[]{}|/\\.,:;!?*&#~^_")
+    + [
+        # Sammenhengende flersiffer- og flertegns-klynger (hindrer at '000' / '88' / 'Ou' / 'er' / 'll'
+        # feilklassifiseres som brede mattesymboler som '⇔', '∞', '∝' eller 'Π' — uten å blokkere ekte '∞' med '00'/'oo'!)
+        "000", "0000", "10", "100", "88", "80", "08", "99", "66",
+        "ooo", "OOO", "Ou", "ou", "er", "re", "in", "on", "an", "en",
+        "mm", "nn", "rn", "cl", "ll", "fi", "fl", "ff", "ti", "tt", "tr", "st", "ar", "or",
+    ]
 )
 
+ARROW_MATH_SYMBOLS = {"→", "←", "↔", "⇒", "⇐", "⇔", "↦"}
+
 STRICT_MARGIN_MATH = {
-    "×", "∨", "∧", "∪", "∩", "⊂", "⊃", "∼", "∥", "Γ", "Λ", "Ξ", "Π", "Σ",
+    "×", "∨", "∧", "∪", "∩", "⊂", "⊃", "∼", "∥", "Γ", "Λ", "Ξ", "Π", "Σ", "∝", "∞",
     "α", "γ", "ε", "η", "ι", "κ", "ν", "ρ", "τ", "υ", "χ", "ω", "δ", "σ",
     "ℝ", "ℤ", "ℕ", "ℚ", "ℂ", "∂", "¬",
 }
@@ -425,8 +434,15 @@ class MathSymbolClassifier:
             req_score = max(0.66, min_score - 0.03)
             req_margin = max(0.025, min_margin - 0.015)
 
-        if best_sym == "∞" and log_ar < 0.22:
-            return None
+        if best_sym == "∞":
+            if log_ar < 0.22:
+                return None
+            # Ekte '∞' har en tydelig innsnevring i midten (i motsetning til brede ovale '00'/'000')
+            if not _is_valid_infinity_geometry(bin_crop):
+                return None
+        if best_sym in ARROW_MATH_SYMBOLS:
+            if not _is_valid_arrow_geometry(bin_crop, best_sym):
+                return None
         if best_sym == "∫" and log_ar > -0.35:
             return None
         # Høyt display-integraltegn (∫) ligner sterkt på skråstilt kursiv 'I' i 32x32, men skiller seg på høyde + S-krok!
@@ -544,6 +560,125 @@ def _make_box(ox0: float, oy0: float, ox1: float, oy1: float, text: str, score: 
         "text": text,
         "score": float(score),
     }
+
+
+def _is_valid_arrow_geometry(bin_crop: np.ndarray, sym: str) -> bool:
+    """
+    Streng geometrisk sjekk for pil-symboler (`→`, `←`, `↔`, `⇒`, `⇐`, `⇔`, `↦`):
+    En ekte pil har et horisontalt skaft (enkelt eller dobbelt) med luft over og under
+    i skaftpartiet, mens sammenhengende sifre som `000` / `888` / `OOO` har >= 3 hull / høy fyll
+    og fyller helt opp til topp- og bunnkanten i midten!
+    """
+    if bin_crop is None or bin_crop.size == 0:
+        return False
+    h, w = bin_crop.shape[:2]
+    if w < 6 or h < 4 or w < h * 0.90:
+        return False
+    fg = bin_crop > 0
+    fill = float(fg.mean())
+    if fill > 0.62:
+        return False
+    holes, _ = _count_holes_and_ccs((fg.astype(np.uint8) * 255))
+    if holes >= 3:
+        return False
+
+    # Velg faktisk skaft-område (unngå selve pilspissene!)
+    if sym in ("⇒", "→", "↦"):
+        sx0, sx1 = int(round(w * 0.16)), max(int(round(w * 0.16)) + 1, int(round(w * 0.52)))
+    elif sym in ("⇐", "←"):
+        sx0, sx1 = int(round(w * 0.48)), max(int(round(w * 0.48)) + 1, int(round(w * 0.84)))
+    else:
+        sx0, sx1 = int(round(w * 0.34)), max(int(round(w * 0.34)) + 1, int(round(w * 0.66)))
+
+    shaft = fg[:, sx0:sx1]
+    edge_h = max(1, int(round(h * 0.15)))
+    top_ink = float(shaft[:edge_h, :].mean())
+    bot_ink = float(shaft[h - edge_h:, :].mean())
+
+    if sym in ("⇒", "⇐", "⇔"):
+        if top_ink > 0.18 or bot_ink > 0.18:
+            return False
+    else:
+        if top_ink > 0.14 or bot_ink > 0.14:
+            return False
+    return True
+
+
+def _is_valid_infinity_geometry(bin_crop: np.ndarray) -> bool:
+    """Skiller ekte '∞' (<= 2 hull) fra sammenhengende flersiffer-klumper som '000' (>= 3 hull)."""
+    if bin_crop is None or bin_crop.size == 0:
+        return False
+    h, w = bin_crop.shape[:2]
+    if w < 6 or h < 4:
+        return False
+    fg = bin_crop > 0
+    if float(fg.mean()) > 0.68:
+        return False
+    holes, _ = _count_holes_and_ccs((fg.astype(np.uint8) * 255))
+    if holes >= 3:
+        return False
+    return True
+
+
+def is_leading_bullet_cc(
+    c0: Tuple[int, int, int, int, int],
+    rest_ccs: List[Tuple[int, int, int, int, int]],
+    line_mask: np.ndarray,
+    scale: float,
+) -> bool:
+    """
+    Pikselbasert deteksjon av et ekte listepunkt (`•`, `●`, `▪`, `■`, `◦`) helt til venstre på en linje.
+    Skiller sikkert mellom et midtstilt kulepunkt med luft til høyre (f.eks. `• 0 ≤ N`)
+    og et desimalpunktum på grunnlinjen (`0.5` / `.5`) eller anførselstegn øverst.
+    """
+    if not rest_ccs:
+        return False
+    x0, y0, x1, y1, area = c0
+    bw = float(x1 - x0)
+    bh = float(y1 - y0)
+    if bw < 2.0 or bh < 2.0:
+        return False
+
+    rest_hs = [float(c[3] - c[1]) for c in rest_ccs if (c[3] - c[1]) >= 5]
+    if not rest_hs:
+        return False
+    rest_h = _median(rest_hs)
+    rest_top = min(float(c[1]) for c in rest_ccs)
+    rest_bot = max(float(c[3]) for c in rest_ccs)
+    row_span = max(rest_h, rest_bot - rest_top)
+
+    # 1. Kompakt, omtrent kvadratisk størrelse (22%..68% av teksthøyden)
+    if bh < max(3.0, rest_h * 0.22) or bh > rest_h * 0.70:
+        return False
+    ar = bw / max(1.0, bh)
+    if ar < 0.60 or ar > 1.55:
+        return False
+
+    # 2. Vertikalt midtstilt — IKKE lite punktum nede på grunnlinjen (som '.') og IKKE øverst (som ''')
+    cy = 0.5 * (y0 + y1)
+    rel_cy = (cy - rest_top) / max(1.0, row_span)
+    if not (0.20 <= rel_cy <= 0.76):
+        return False
+    if float(y1) >= rest_bot - row_span * 0.04 and bh < rest_h * 0.34:
+        return False
+    if float(y0) < rest_top + row_span * 0.08:
+        return False
+
+    # 3. Tydelig horisontalt mellomrom til neste tegn til høyre (skiller fra `.0` / `.5`)
+    next_x0 = min(c[0] for c in rest_ccs)
+    gap = float(next_x0 - x1)
+    if gap < max(3.5 * scale, rest_h * 0.34):
+        return False
+
+    # 4. Solid prikk/firkant (`•`, `●`, `▪`) eller hul sirkel (`◦`)
+    fill = float(area) / max(1.0, bw * bh)
+    crop = line_mask[y0:y1, x0:x1]
+    holes, n_cc = _count_holes_and_ccs(crop)
+    if n_cc != 1:
+        return False
+    is_solid = fill >= 0.48
+    is_hollow = (0.24 <= fill <= 0.66) and holes == 1 and (0.76 <= ar <= 1.28)
+    return is_solid or is_hollow
 
 
 def _is_equals_sign_crop(bin_crop: np.ndarray) -> bool:
@@ -725,24 +860,58 @@ def _refine_math_lines_by_glyph_split(
         # Klassifiser hver klynge som enten sikkert mattesymbol eller vanlig tekst-klynge
         math_hits_in_line: Dict[int, Tuple[str, float]] = {}
         line_has_strong_math = False
-        for ci, (cx0, cy0, cx1, cy1, _) in enumerate(clusters):
+        b_txt_raw = b["text"].strip()
+        alpha_words = re.findall(r"[A-Za-zÆØÅæøå]{3,}", b_txt_raw)
+        is_clean_prose_line = (
+            b["score"] >= 0.84
+            and len(alpha_words) >= 2
+            and not _has_math_symbol(b_txt_raw)
+            and not any(op in b_txt_raw for op in "=<>+-/|^_~")
+            and "  " not in b_txt_raw
+        )
+
+        # Sjekk om venstre-klynge #0 er et ekte listepunkt (`•`, `●`, `▪`, `◦`) helt til venstre på raden!
+        is_leftmost_on_row = not any(
+            oi != bi
+            and abs(ob["center_y"] - b["center_y"]) <= max(b["height"], ob["height"]) * 0.60
+            and ob["right"] < b["left"] + 2.0
+            for oi, ob in enumerate(boxes)
+        )
+        if is_leftmost_on_row and len(clusters) >= 2:
+            c0_t = (clusters[0][0], clusters[0][1], clusters[0][2], clusters[0][3], clusters[0][4])
+            rest_t = [(c[0], c[1], c[2], c[3], c[4]) for c in clusters[1:]]
+            if is_leading_bullet_cc(c0_t, rest_t, line_mask, scale):
+                math_hits_in_line[0] = ("*", 0.96)
+
+        for ci, (cx0, cy0, cx1, cy1, c_area) in enumerate(clusters):
+            if ci in math_hits_in_line:
+                continue
             cw = cx1 - cx0
             ch = cy1 - cy0
             if cw < 4 or ch < max(5, int(bh * 0.24)):
                 continue
+            prev_touch = ci > 0 and (cx0 - clusters[ci - 1][2]) <= max(2, int(bh * 0.14))
+            next_touch = (ci + 1 < len(clusters)) and (clusters[ci + 1][0] - cx1) <= max(2, int(bh * 0.14))
+            # I en ren prosasetning med høy OCR-tillit skal vi ALDRI bryte opp bokstaver som sitter
+            # helt inntil nabobokstaver inni et vanlig ord (f.eks. 'Ou' i 'Output', 'll' i 'toll', 'er' i 'kilometer')!
+            if is_clean_prose_line and (prev_touch or next_touch):
+                continue
             crop = line_mask[cy0:cy1, cx0:cx1]
+            # Ikke la sammenhengende flersiffer-klumper (f.eks. '000' med høy bredde + høy fyll) matche mattesymboler!
+            c_fill = float(c_area) / max(1.0, float(cw * ch))
+            if cw > bh * 1.45 and c_fill > 0.50:
+                c_holes, _ = _count_holes_and_ccs(crop)
+                if c_holes >= 2:
+                    continue
             # Streng margin på første runde slik at vanlig tekst/kode ALDRI splittes ved en feil!
             res = clf.classify(
                 crop,
-                min_score=0.73 if force_math_mode else 0.77,
-                min_margin=0.045 if force_math_mode else 0.068,
-                in_math_context=force_math_mode,
+                min_score=0.73 if (force_math_mode and not is_clean_prose_line) else 0.78,
+                min_margin=0.045 if (force_math_mode and not is_clean_prose_line) else 0.072,
+                in_math_context=force_math_mode and not is_clean_prose_line,
             )
             if res is not None:
                 sym, sc, margin = res
-                # Unngå å splitte på bokstav-like tegn i ord med tett nabo-kerning hvis ikke tydelig matte
-                prev_touch = ci > 0 and (cx0 - clusters[ci - 1][2]) <= max(2, int(bh * 0.10))
-                next_touch = (ci + 1 < len(clusters)) and (clusters[ci + 1][0] - cx1) <= max(2, int(bh * 0.10))
                 # Hvis midt inni et tett ord (begge sider berører tett), krev svært tydelig margin (hindrer falske treff i norske ord!)
                 if prev_touch and next_touch and margin < 0.12 and sym in STRICT_MARGIN_MATH:
                     continue
@@ -755,7 +924,7 @@ def _refine_math_lines_by_glyph_split(
 
         # Andre runde (nå som linjen er BEKREFTET som mattelinje): fang opp eventuelle greske bokstaver
         # samt frittstående '=' (hindrer at små isolerte '=' mellom mattesymboler feilleses som 'II' / '"^'!)
-        for ci, (cx0, cy0, cx1, cy1, _) in enumerate(clusters):
+        for ci, (cx0, cy0, cx1, cy1, c_area) in enumerate(clusters):
             if ci in math_hits_in_line:
                 continue
             cw = cx1 - cx0
@@ -768,10 +937,15 @@ def _refine_math_lines_by_glyph_split(
                 continue
             if ch < max(5, int(bh * 0.24)):
                 continue
+            c_fill = float(c_area) / max(1.0, float(cw * ch))
+            if cw > bh * 1.45 and c_fill > 0.50:
+                c_holes, _ = _count_holes_and_ccs(crop)
+                if c_holes >= 2:
+                    continue
             res = clf.classify(
                 crop,
-                min_score=0.71,
-                min_margin=0.038,
+                min_score=0.73 if force_math_mode else 0.76,
+                min_margin=0.042 if force_math_mode else 0.055,
                 in_math_context=True,
             )
             if res is not None:

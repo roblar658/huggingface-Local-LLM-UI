@@ -866,6 +866,30 @@ fn restore_code_braces(rapid: &str, win: &str) -> String {
     fixed_lines.join("\n")
 }
 
+/// Returnerer `true` hvis tegnet er et typisk Unicode-listepunkt (`•`, `●`, `▪`, `◦`, `·` m.fl.).
+fn is_unicode_list_bullet(c: char) -> bool {
+    matches!(
+        c,
+        '•' | '●' | '▪' | '■' | '◦' | '‣' | '⁃' | '∙' | '·' | '○' | '\u{f0b7}'
+    )
+}
+
+/// Normaliserer innledende listepunkt-symboler på starten av en rad til `*` / `* `.
+fn normalize_leading_bullet_text(s: &str) -> String {
+    let trimmed = s.trim();
+    let mut chars = trimmed.chars();
+    if let Some(first) = chars.next() {
+        if is_unicode_list_bullet(first) {
+            let rest = chars.as_str().trim_start();
+            if rest.is_empty() {
+                return "*".to_string();
+            }
+            return format!("* {}", rest);
+        }
+    }
+    trimmed.to_string()
+}
+
 /// Normaliserer tankestrek/minus-Unicode (`—`, `–`, `−`) foran sifre til vanlig ASCII `-`.
 fn normalize_numeric_dashes(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
@@ -1138,8 +1162,15 @@ pub(crate) fn reconstruct_2d_spatial_layout(boxes: &[OcrBox]) -> String {
         let mut row_str = String::new();
         let mut cur_col = 0usize;
         let mut prev_box: Option<&OcrBox> = None;
+        let mut prev_was_leading_bullet = false;
 
         for b in &cur.boxes {
+            let box_text = if prev_box.is_none() {
+                normalize_leading_bullet_text(&b.text)
+            } else {
+                b.text.clone()
+            };
+
             if prev_box.is_none() {
                 let x_snap = snap_x(b.left);
                 let indent_px = (x_snap - snapped_min_x).max(0.0);
@@ -1152,7 +1183,10 @@ pub(crate) fn reconstruct_2d_spatial_layout(boxes: &[OcrBox]) -> String {
                 }
             } else if let Some(pb) = prev_box {
                 let h_gap = b.left - pb.right;
-                if h_gap > char_w * 1.75 {
+                if prev_was_leading_bullet && h_gap <= char_w * 4.0 {
+                    row_str.push(' ');
+                    cur_col += 1;
+                } else if h_gap > char_w * 1.75 {
                     let x_snap = snap_x(b.left);
                     let target_col =
                         (((x_snap - snapped_min_x).max(0.0)) / grid_char_w).round() as usize;
@@ -1167,14 +1201,14 @@ pub(crate) fn reconstruct_2d_spatial_layout(boxes: &[OcrBox]) -> String {
                     cur_col += spaces;
                 } else if h_gap > char_w * 0.18 {
                     let prev_end = pb.text.chars().last().unwrap_or(' ');
-                    let cur_start = b.text.chars().next().unwrap_or(' ');
+                    let cur_start = box_text.chars().next().unwrap_or(' ');
                     if !(prev_end == '-' && cur_start.is_ascii_digit() && h_gap <= char_w * 0.45) {
                         row_str.push(' ');
                         cur_col += 1;
                     }
                 } else {
                     let prev_end = pb.text.chars().last().unwrap_or(' ');
-                    let cur_start = b.text.chars().next().unwrap_or(' ');
+                    let cur_start = box_text.chars().next().unwrap_or(' ');
                     let glue = matches!(
                         cur_start,
                         '.' | ',' | ';' | ':' | ')' | ']' | '}' | '?' | '!'
@@ -1187,8 +1221,9 @@ pub(crate) fn reconstruct_2d_spatial_layout(boxes: &[OcrBox]) -> String {
                 }
             }
 
-            row_str.push_str(&b.text);
-            cur_col += b.text.chars().count();
+            prev_was_leading_bullet = prev_box.is_none() && box_text == "*";
+            row_str.push_str(&box_text);
+            cur_col += box_text.chars().count();
             prev_box = Some(b);
         }
 
@@ -1402,6 +1437,36 @@ pub(crate) fn fuse_ocr_boxes_2d(
                             fb.text = w_clean.clone();
                         }
                     }
+                }
+            }
+            // Hvis WinOCR gjenkjente et kulepunkt (`•`, `●`, `▪` ...) der RapidOCR feilleste `.` / `:` -> oppgrader til `* `!
+            if w_clean
+                .chars()
+                .next()
+                .map(is_unicode_list_bullet)
+                .unwrap_or(false)
+            {
+                let mut upgraded = false;
+                for fb in &mut fused {
+                    if box_containment_overlap(wb, fb) > 0.30 {
+                        let ft = fb.text.trim();
+                        if ft.starts_with('.')
+                            || ft.starts_with(':')
+                            || ft.starts_with('·')
+                            || ft.starts_with('-')
+                        {
+                            let rest = ft[1..].trim_start();
+                            fb.text = if rest.is_empty() {
+                                "*".to_string()
+                            } else {
+                                format!("* {}", rest)
+                            };
+                            upgraded = true;
+                        }
+                    }
+                }
+                if upgraded {
+                    continue;
                 }
             }
             if (is_code_doc || w_slashed > 0) && count_slashed_zero_artifacts(&w_clean) > 0 {
