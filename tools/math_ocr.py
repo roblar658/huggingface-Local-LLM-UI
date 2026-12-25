@@ -470,6 +470,39 @@ class MathSymbolClassifier:
             return best_sym, best_m_score, margin
         return None
 
+    def classify_ascii_char(
+        self,
+        bin_crop: np.ndarray,
+        allowed_chars: Optional[set] = None,
+        min_score: float = 0.58,
+    ) -> Optional[Tuple[str, float]]:
+        """Rask multi-font gjenkjenning av ett enkelt ASCII-tegn (siffer/variabel) som reserve for små brøktall/indekser."""
+        if not self.ready or self.ascii_blur is None:
+            return None
+        feat = extract_glyph_features(bin_crop)
+        if feat is None:
+            return None
+        b_vec, h_vec, log_ar, fill, holes, n_cc = feat
+        if fill < 0.04 or fill > 0.92:
+            return None
+        scores = self._score_against(
+            b_vec, h_vec, log_ar, holes, n_cc,
+            self.ascii_blur, self.ascii_hog, self.ascii_log_ar, self.ascii_holes, self.ascii_ncc,
+        )
+        if allowed_chars is not None:
+            mask = np.array([lbl in allowed_chars for lbl in self.ascii_labels], dtype=bool)
+            if not np.any(mask):
+                return None
+            scores = np.where(mask, scores, -10.0)
+        else:
+            mask = np.array([len(lbl) == 1 for lbl in self.ascii_labels], dtype=bool)
+            scores = np.where(mask, scores, -10.0)
+        best_i = int(np.argmax(scores))
+        best_sc = float(scores[best_i])
+        if best_sc >= min_score:
+            return self.ascii_labels[best_i], best_sc
+        return None
+
 
 _MATH_CLASSIFIER: Optional[MathSymbolClassifier] = None
 
@@ -681,6 +714,975 @@ def is_leading_bullet_cc(
     return is_solid or is_hollow
 
 
+def _classify_delimiter_crop(sub_mask: np.ndarray) -> Optional[str]:
+    """
+    Geometrisk klassifikator for høye og inline avgrensere: `(`, `)`, `[`, `]`, `{`, `}`, `|`.
+    Skiller sikkert mellom:
+      - `|` (rett vertikal strek)
+      - `[` / `]` (flate horisontale topp/bunn-armer i de ytterste 8 % + rett vertikal stamme i midten)
+      - `{` / `}` (skarp midtspiss + rett vertikal stamme ved 18..36 % og 64..82 % + utoverbøyde ender)
+      - `(` / `)` (jevn parabolsk bue uten horisontale haker eller skarp midtspiss).
+    """
+    if sub_mask is None or sub_mask.size == 0:
+        return None
+    fg = sub_mask > 0
+    h, w = fg.shape[:2]
+    if h < 14 or w < 2:
+        return None
+    ar = float(w) / max(1.0, float(h))
+    if ar > 0.52:
+        return None
+    fill = float(fg.mean())
+    if fill < 0.06:
+        return None
+
+    def _band_stats(y_a: float, y_b: float) -> Optional[Tuple[float, float]]:
+        r0 = max(0, int(round(h * y_a)))
+        r1 = min(h, max(r0 + 1, int(round(h * y_b))))
+        _, xs_b = np.where(fg[r0:r1, :])
+        if len(xs_b) == 0:
+            return None
+        mean_x = float(xs_b.mean()) / max(1.0, float(w - 1))
+        span_x = float(xs_b.max() - xs_b.min() + 1) / max(1.0, float(w))
+        return mean_x, span_x
+
+    st_vtop = _band_stats(0.0, 0.08)
+    st_vbot = _band_stats(0.92, 1.0)
+    st_top = _band_stats(0.0, 0.14)
+    st_bot = _band_stats(0.86, 1.0)
+    st_outer_t = _band_stats(0.14, 0.24)
+    st_outer_b = _band_stats(0.76, 0.86)
+    st_near_t = _band_stats(0.30, 0.40)
+    st_near_b = _band_stats(0.60, 0.70)
+    st_mid = _band_stats(0.42, 0.58)
+    if not (st_vtop and st_vbot and st_top and st_bot and st_mid):
+        return None
+
+    x_top, _ = st_top
+    x_bot, _ = st_bot
+    _, span_vtop = st_vtop
+    _, span_vbot = st_vbot
+    x_mid, _ = st_mid
+    x_ends = 0.5 * (x_top + x_bot)
+
+    # 1. Rett vertikal strek `|` (determinant / absoluttverdi — kan ha fill == 1.00!)
+    if ar <= 0.16 and fill >= 0.64 and abs(x_top - x_mid) <= 0.14 and abs(x_bot - x_mid) <= 0.14:
+        return "|"
+    if fill > 0.90:
+        return None
+
+    # Gjennomsnittlig radbredde i midtpartiet (utelukker lukkede bokstaver/bokser som 0/D/O)
+    mid_rows = fg[int(round(h * 0.25)):max(int(round(h * 0.25)) + 1, int(round(h * 0.75))), :]
+    row_spans = []
+    for row in mid_rows:
+        xs_r = np.where(row)[0]
+        if len(xs_r) > 0:
+            row_spans.append(float(xs_r[-1] - xs_r[0] + 1) / max(1.0, float(w)))
+    if not row_spans:
+        return None
+    med_mid_row_span = _median(row_spans)
+
+    # 2. Firkantparenteser `[` / `]`:
+    #    Må ha brede, flate horisontale armer helt øverst (0..8%) og helt nederst (92..100%)
+    #    OG helt rett vertikal stamme gjennom midtpartiet (liten krumming mellom outer og mid)!
+    if (
+        span_vtop >= 0.68
+        and span_vbot >= 0.68
+        and med_mid_row_span <= 0.46
+        and st_outer_t
+        and st_outer_b
+    ):
+        x_outer = 0.5 * (st_outer_t[0] + st_outer_b[0])
+        straight_stem = abs(x_outer - x_mid) <= 0.10
+        if straight_stem:
+            if x_mid <= 0.36 and (x_ends - x_mid) >= 0.10:
+                return "["
+            if x_mid >= 0.64 and (x_mid - x_ends) >= 0.10:
+                return "]"
+
+    # 3. Krøllparenteser `{` / `}`:
+    #    Skarp midtspiss (stor hopp fra x_mid til x_near allerede ved y=30..40%) + rett vertikal stamme
+    #    mellom y=18..36% (liten endring fra x_near til x_outer), mens parabolsk `(` buer jevnt hele veien!
+    if (
+        st_outer_t
+        and st_outer_b
+        and st_near_t
+        and st_near_b
+        and med_mid_row_span <= 0.56
+        and abs(x_top - x_bot) <= 0.24
+    ):
+        st_center = _band_stats(0.46, 0.54)
+        if st_center:
+            x_c = st_center[0]
+            x_near = 0.5 * (st_near_t[0] + st_near_b[0])
+            x_outer = 0.5 * (st_outer_t[0] + st_outer_b[0])
+            # For `{`: x_c (spiss venstre) << x_near ≈ x_outer << x_ends (kroker høyre)
+            tot_l = x_ends - x_c
+            if tot_l >= 0.28 and (x_near - x_c) >= tot_l * 0.36 and abs(x_outer - x_near) <= 0.16 and (x_ends - x_outer) >= 0.14:
+                return "{"
+            # For `}`: x_c (spiss høyre) >> x_near ≈ x_outer >> x_ends (kroker venstre)
+            tot_r = x_c - x_ends
+            if tot_r >= 0.28 and (x_c - x_near) >= tot_r * 0.36 and abs(x_outer - x_near) <= 0.16 and (x_outer - x_ends) >= 0.14:
+                return "}"
+
+    # 4. Runde parenteser `(` / `)` (jevn symmetrisk bue, slank enkeltstrek i midten)
+    if 0.08 <= fill <= 0.58 and 0.10 <= ar <= 0.48 and med_mid_row_span <= 0.56 and abs(x_top - x_bot) <= 0.24:
+        if (x_ends - x_mid) >= 0.15:
+            return "("
+        if (x_mid - x_ends) >= 0.15:
+            return ")"
+
+    return None
+
+
+def _recognize_small_math_crop_fallback(
+    raw_txt: str,
+    raw_sc: float,
+    mask_crop: np.ndarray,
+    clf: MathSymbolClassifier,
+    prefer_digits: bool = True,
+) -> str:
+    """Rydder/redder små brøktall og indekser (f.eks. '1', '3', '5', '15', 'x', '7') med multi-font mal-reserve."""
+    txt = unicodedata.normalize("NFKC", str(raw_txt or "")).strip()
+    txt = txt.replace("＋", "+").replace("－", "-").replace("＝", "=").replace("，", ",")
+    if prefer_digits and txt in ("I", "l", "|", "i", "!"):
+        txt = "1"
+    elif prefer_digits and txt in ("O", "o"):
+        txt = "0"
+
+    # Hvis prefer_digits=True og recognizer allerede ga et rent siffer med grei tillit (>= 0.30), stol på det!
+    if prefer_digits and txt and txt.isdigit() and raw_sc >= 0.30:
+        return txt
+
+    # Krev ekstra mal-verifisering hvis en forventet tall-teller/nevner ble lest som en enslig forvekselbar bokstav (f.eks. 't' for serif-'1'!)
+    ambig_single_letter = prefer_digits and len(txt) == 1 and txt in ("t", "f", "r", "J", "j", "S", "s", "Z", "z", "B", "g", "q") and raw_sc < 0.85
+    if txt and raw_sc >= 0.45 and not ambig_single_letter and re.match(r"^[A-Za-z0-9\+\-−\.\(\)]+$", txt):
+        return txt
+
+    if cv2 is None or mask_crop is None or mask_crop.size == 0 or not clf.ready:
+        return txt
+
+    num_l, _, stats, _ = cv2.connectedComponentsWithStats((mask_crop > 0).astype(np.uint8) * 255, connectivity=8)
+    ccs = []
+    for i in range(1, num_l):
+        lx, ly, lw, lh, area = [int(stats[i, k]) for k in range(5)]
+        if area >= 4:
+            ccs.append((lx, ly, lx + lw, ly + lh))
+    ccs.sort(key=lambda c: c[0])
+    if not ccs or len(ccs) > 6:
+        return txt
+
+    digit_set = set("0123456789")
+    alnum_set = set("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+-")
+    out_chars = []
+    for (x0, y0, x1, y1) in ccs:
+        sub = mask_crop[y0:y1, x0:x1]
+        if prefer_digits:
+            d_res = clf.classify_ascii_char(sub, allowed_chars=digit_set, min_score=0.56)
+            a_res = clf.classify_ascii_char(sub, allowed_chars=alnum_set, min_score=0.56)
+            if d_res and (not a_res or d_res[1] >= a_res[1] - 0.14 or (len(ccs) == 1 and d_res[0] == txt)):
+                out_chars.append(d_res[0])
+            elif a_res:
+                out_chars.append(a_res[0])
+        else:
+            a_res = clf.classify_ascii_char(sub, allowed_chars=alnum_set, min_score=0.56)
+            if a_res:
+                out_chars.append(a_res[0])
+
+    fb = "".join(out_chars)
+    if fb and (ambig_single_letter or not txt or raw_sc < 0.45 or not re.match(r"^[A-Za-z0-9\+\-−\.\(\)]+$", txt)):
+        return fb
+    return txt
+
+
+def _detect_inline_fractions_in_boxes(
+    engine,
+    gray: np.ndarray,
+    mask: np.ndarray,
+    boxes: List[dict],
+    clf: MathSymbolClassifier,
+    scale: float,
+    border_px: float,
+    ref_h_prep: float,
+) -> int:
+    """
+    Oppdager små inline stablede brøker (f.eks. `(1/3, 1/5, 1/5, 2/15, 2/15)` inne i en
+    vanlig tekstlinje!) direkte fra pikselkomponentene inni DBNet-linjebokser.
+    Splitter linjen rent ved brøkene/parentesene, gjenkjenner teller, nevner og omgivende
+    prosa i én batch, og setter sammen leselig inline-LaTeX (`$(\\frac{1}{3}, \\frac{1}{5}, ...)$`).
+    """
+    if cv2 is None or engine is None or not hasattr(engine, "text_recognizer"):
+        return 0
+
+    H, W = mask.shape[:2]
+    replacements: List[Tuple[int, List[dict]]] = []
+    # pending_rec: (rep_idx, item_type, item_idx, crop_bgr, mask_crop, prefer_digits)
+    pending_rec = []
+    # per replacement: list of tokens in left-to-right order
+    rep_tokens_list = []
+    total_fracs = 0
+
+    for bi, b in enumerate(boxes):
+        bx0 = max(0, int(math.floor(b["left"] * scale + border_px)) - 1)
+        by0 = max(0, int(math.floor(b["top"] * scale + border_px)) - 1)
+        bx1 = min(W, int(math.ceil(b["right"] * scale + border_px)) + 1)
+        by1 = min(H, int(math.ceil(b["bottom"] * scale + border_px)) + 1)
+        bw = bx1 - bx0
+        bh = by1 - by0
+        if bw < 16 or bh < max(18, int(round(ref_h_prep * 0.85))) or bh > 220:
+            continue
+
+        line_mask = mask[by0:by1, bx0:bx1]
+        num_l, labels_l, stats, _ = cv2.connectedComponentsWithStats(line_mask, connectivity=8)
+        if num_l <= 3 or num_l > 360:
+            continue
+
+        ccs = []
+        edge_sliver_h = max(6, int(round(bh * 0.16)))
+        for i in range(1, num_l):
+            lx = int(stats[i, cv2.CC_STAT_LEFT])
+            ly = int(stats[i, cv2.CC_STAT_TOP])
+            lw = int(stats[i, cv2.CC_STAT_WIDTH])
+            lh = int(stats[i, cv2.CC_STAT_HEIGHT])
+            area = int(stats[i, cv2.CC_STAT_AREA])
+            if area < max(3, int(3 * scale)):
+                continue
+            # Utelukk tynne avklippede fliser fra nabolinjene over/under som berører topp-/bunnkanten
+            if (ly <= 1 or (ly + lh) >= (bh - 1)) and lh <= edge_sliver_h:
+                continue
+            ccs.append(
+                {
+                    "id": len(ccs),
+                    "label": i,
+                    "x0": lx,
+                    "y0": ly,
+                    "x1": lx + lw,
+                    "y1": ly + lh,
+                    "w": lw,
+                    "h": lh,
+                    "cx": lx + 0.5 * lw,
+                    "cy": ly + 0.5 * lh,
+                    "area": area,
+                    "fill": float(area) / max(1.0, float(lw * lh)),
+                }
+            )
+        if len(ccs) < 3:
+            continue
+
+        # 1. Finn solide horisontale brøkstreker med ekte teller rett over og nevner rett under
+        used_cc_ids = set()
+        frac_items = []
+        bar_max_h = max(6, int(round(ref_h_prep * 0.25)))
+        bar_min_w = max(9, int(round(ref_h_prep * 0.30)))
+
+        # Sorter fra bredest til smalest strek
+        bar_cands = [
+            c for c in ccs
+            if c["h"] <= bar_max_h
+            and c["w"] >= bar_min_w
+            and (float(c["w"]) / max(1.0, float(c["h"]))) >= 2.2
+            and c["fill"] >= 0.70
+            and (bh * 0.22) <= c["cy"] <= (bh * 0.78)
+        ]
+        bar_cands.sort(key=lambda c: -c["w"])
+
+        for bar in bar_cands:
+            if bar["id"] in used_cc_ids:
+                continue
+            num_ccs = []
+            den_ccs = []
+            x_tol = max(3.0, bar["h"] * 0.8)
+            y_gap_max = max(8.0, bar["h"] * 3.5)
+
+            for c in ccs:
+                if c["id"] == bar["id"] or c["id"] in used_cc_ids:
+                    continue
+                ov_x = min(c["x1"], bar["x1"] + x_tol) - max(c["x0"], bar["x0"] - x_tol)
+                if ov_x < c["w"] * 0.55:
+                    continue
+                if c["x0"] < bar["x0"] - max(5.0, bar["w"] * 0.25) or c["x1"] > bar["x1"] + max(5.0, bar["w"] * 0.25):
+                    continue
+                if c["y1"] <= bar["y0"] + 2 and (bar["y0"] - c["y1"]) <= y_gap_max:
+                    num_ccs.append(c)
+                elif c["y0"] >= bar["y1"] - 2 and (c["y0"] - bar["y1"]) <= y_gap_max:
+                    den_ccs.append(c)
+
+            if not num_ccs or not den_ccs:
+                continue
+
+            nx0 = min(c["x0"] for c in num_ccs)
+            ny0 = min(c["y0"] for c in num_ccs)
+            nx1 = max(c["x1"] for c in num_ccs)
+            ny1 = max(c["y1"] for c in num_ccs)
+            dx0 = min(c["x0"] for c in den_ccs)
+            dy0 = min(c["y0"] for c in den_ccs)
+            dx1 = max(c["x1"] for c in den_ccs)
+            dy1 = max(c["y1"] for c in den_ccs)
+
+            num_h = ny1 - ny0
+            den_h = dy1 - dy0
+            min_glyph_h = max(7, int(round(bar["h"] * 2.0)))
+            if num_h < min_glyph_h or den_h < min_glyph_h:
+                continue
+            if (dy1 - ny0) < max(20, int(round(ref_h_prep * 0.82))):
+                continue
+            # Avvis `=` / `≡` / flate streker som teller/nevner
+            if len(num_ccs) == 1 and (float(num_h) / max(1.0, float(nx1 - nx0))) < 0.35:
+                continue
+            if len(den_ccs) == 1 and (float(den_h) / max(1.0, float(dx1 - dx0))) < 0.35:
+                continue
+
+            fx0 = min(bar["x0"], nx0, dx0)
+            fy0 = min(bar["y0"], ny0)
+            fx1 = max(bar["x1"], nx1, dx1)
+            fy1 = max(bar["y1"], dy1)
+
+            used_cc_ids.add(bar["id"])
+            for c in num_ccs:
+                used_cc_ids.add(c["id"])
+            for c in den_ccs:
+                used_cc_ids.add(c["id"])
+
+            frac_items.append(
+                {
+                    "kind": "frac",
+                    "x0": fx0,
+                    "y0": fy0,
+                    "x1": fx1,
+                    "y1": fy1,
+                    "bar_cy": bar["cy"],
+                    "num_rect": (nx0, ny0, nx1, ny1),
+                    "den_rect": (dx0, dy0, dx1, dy1),
+                    "num_txt": "",
+                    "den_txt": "",
+                }
+            )
+
+        if not frac_items:
+            continue
+
+        total_fracs += len(frac_items)
+        frac_items.sort(key=lambda f: f["x0"])
+        avg_bar_cy = _median([f["bar_cy"] for f in frac_items])
+
+        # 2. Klassifiser parenteser `(`, `)`, `[`, `]` og tegnsetting (`,`, `.`, `;`) rett ved brøkene
+        locked_tokens = list(frac_items)
+        frac_min_x = min(f["x0"] for f in frac_items)
+        frac_max_x = max(f["x1"] for f in frac_items)
+        near_pad = max(14.0 * scale, ref_h_prep * 1.15)
+
+        for c in ccs:
+            if c["id"] in used_cc_ids:
+                continue
+            # Sjekk kun CCs som ligger i eller rett ved brøkområdet
+            in_frac_zone = (frac_min_x - near_pad) <= c["cx"] <= (frac_max_x + near_pad)
+            if not in_frac_zone:
+                continue
+
+            # Parentes / klamme rundt brøk(er)
+            if c["h"] >= max(16, int(round(bh * 0.42))) and c["w"] <= c["h"] * 0.50:
+                sub_c = (labels_l[c["y0"]:c["y1"], c["x0"]:c["x1"]] == c["label"]).astype(np.uint8) * 255
+                delim = _classify_delimiter_crop(sub_c)
+                if delim in ("(", ")", "[", "]", "{", "}"):
+                    used_cc_ids.add(c["id"])
+                    locked_tokens.append(
+                        {
+                            "kind": "delim",
+                            "text": delim,
+                            "x0": c["x0"],
+                            "y0": c["y0"],
+                            "x1": c["x1"],
+                            "y1": c["y1"],
+                        }
+                    )
+                    continue
+
+        # Oppdater brøksone etter funne omsluttende parenteser
+        zone_min_x = min(t["x0"] for t in locked_tokens)
+        zone_max_x = max(t["x1"] for t in locked_tokens)
+
+        for c in ccs:
+            if c["id"] in used_cc_ids:
+                continue
+            # Komma inni brøklisten eller punktum/komma rett etter avsluttende parentes/brøk
+            if zone_min_x <= c["cx"] <= zone_max_x:
+                if c["h"] <= bh * 0.45 and c["w"] <= bh * 0.35 and c["cy"] >= avg_bar_cy - 2.0:
+                    used_cc_ids.add(c["id"])
+                    locked_tokens.append(
+                        {
+                            "kind": "punct",
+                            "text": "," if (c["h"] >= c["w"] * 1.10 or c["y1"] > avg_bar_cy + ref_h_prep * 0.16) else ".",
+                            "x0": c["x0"],
+                            "y0": c["y0"],
+                            "x1": c["x1"],
+                            "y1": c["y1"],
+                        }
+                    )
+                    continue
+            elif 0.0 <= (c["x0"] - zone_max_x) <= max(10.0 * scale, ref_h_prep * 0.65):
+                if c["h"] <= bh * 0.30 and c["w"] <= bh * 0.28 and c["cy"] >= avg_bar_cy and c["fill"] >= 0.55:
+                    used_cc_ids.add(c["id"])
+                    locked_tokens.append(
+                        {
+                            "kind": "trail_punct",
+                            "text": "," if c["h"] >= c["w"] * 1.25 else ".",
+                            "x0": c["x0"],
+                            "y0": c["y0"],
+                            "x1": c["x1"],
+                            "y1": c["y1"],
+                        }
+                    )
+                    continue
+
+        locked_tokens.sort(key=lambda t: t["x0"])
+
+        # 3. Samle gjenværende prosa-spenn (utenfor låste brøker/parenteser/komma) mellom de låste tokenene
+        rem_ccs = [c for c in ccs if c["id"] not in used_cc_ids]
+        rem_ccs.sort(key=lambda c: c["x0"])
+
+        all_tokens = []
+        r_idx = 0
+        for tok in locked_tokens:
+            span = []
+            while r_idx < len(rem_ccs) and rem_ccs[r_idx]["cx"] < tok["x0"]:
+                span.append(rem_ccs[r_idx])
+                r_idx += 1
+            if span:
+                all_tokens.append(
+                    {
+                        "kind": "text",
+                        "x0": min(c["x0"] for c in span),
+                        "y0": min(c["y0"] for c in span),
+                        "x1": max(c["x1"] for c in span),
+                        "y1": max(c["y1"] for c in span),
+                        "text": "",
+                    }
+                )
+            all_tokens.append(tok)
+        if r_idx < len(rem_ccs):
+            span = rem_ccs[r_idx:]
+            all_tokens.append(
+                {
+                    "kind": "text",
+                    "x0": min(c["x0"] for c in span),
+                    "y0": min(c["y0"] for c in span),
+                    "x1": max(c["x1"] for c in span),
+                    "y1": max(c["y1"] for c in span),
+                    "text": "",
+                }
+            )
+
+        rep_idx = len(replacements)
+        rep_tokens_list.append((bi, bx0, by0, b["score"], all_tokens))
+        replacements.append((bi, []))
+
+        for ti, tok in enumerate(all_tokens):
+            if tok["kind"] == "frac":
+                nx0, ny0, nx1, ny1 = tok["num_rect"]
+                dx0, dy0, dx1, dy1 = tok["den_rect"]
+                ncrop = _prep_crop_for_rapid_recognizer(gray, bx0 + nx0, by0 + ny0, bx0 + nx1, by0 + ny1)
+                dcrop = _prep_crop_for_rapid_recognizer(gray, bx0 + dx0, by0 + dy0, bx0 + dx1, by0 + dy1)
+                pending_rec.append((rep_idx, "num", ti, ncrop, line_mask[ny0:ny1, nx0:nx1], True))
+                pending_rec.append((rep_idx, "den", ti, dcrop, line_mask[dy0:dy1, dx0:dx1], True))
+            elif tok["kind"] == "text":
+                tcrop = _prep_crop_for_rapid_recognizer(
+                    gray, bx0 + tok["x0"], by0 + tok["y0"], bx0 + tok["x1"], by0 + tok["y1"]
+                )
+                pending_rec.append(
+                    (rep_idx, "text", ti, tcrop, line_mask[tok["y0"]:tok["y1"], tok["x0"]:tok["x1"]], False)
+                )
+
+    if not replacements:
+        return 0
+
+    # Én samlet batch til text_recognizer
+    if pending_rec:
+        try:
+            rec_out, _ = engine.text_recognizer([p[3] for p in pending_rec])
+        except Exception:
+            rec_out = [("", 0.0)] * len(pending_rec)
+
+        for (rep_idx, kind, ti, _, m_crop, pref_dig), (raw_txt, raw_sc) in zip(pending_rec, rec_out):
+            try:
+                sc_f = float(raw_sc)
+            except Exception:
+                sc_f = 0.0
+            tok = rep_tokens_list[rep_idx][4][ti]
+            if kind == "num":
+                tok["num_txt"] = _recognize_small_math_crop_fallback(raw_txt, sc_f, m_crop, clf, prefer_digits=True)
+            elif kind == "den":
+                tok["den_txt"] = _recognize_small_math_crop_fallback(raw_txt, sc_f, m_crop, clf, prefer_digits=True)
+            else:
+                txt = unicodedata.normalize("NFKC", str(raw_txt or "")).strip()
+                txt = txt.replace("＋", "+").replace("－", "-").replace("＝", "=").replace("，", ",")
+                tok["text"] = txt
+                tok["score"] = sc_f
+
+    # Bygg rene utgangsbokser: slå sammen sammenhengende brøk-/parentes-uttrykk til `$...$` og behold ren prosa rundt!
+    for rep_idx in range(len(replacements) - 1, -1, -1):
+        bi, bx0, by0, orig_sc, all_tokens = rep_tokens_list[rep_idx]
+        new_boxes = []
+        idx = 0
+        while idx < len(all_tokens):
+            tok = all_tokens[idx]
+            if tok["kind"] == "text":
+                t_str = tok.get("text", "").strip()
+                if t_str:
+                    ox0 = (bx0 + tok["x0"] - border_px) / scale
+                    oy0 = (by0 + tok["y0"] - border_px) / scale
+                    ox1 = (bx0 + tok["x1"] - border_px) / scale
+                    oy1 = (by0 + tok["y1"] - border_px) / scale
+                    new_boxes.append(_make_box(ox0, oy0, ox1, oy1, t_str, max(0.5, tok.get("score", orig_sc))))
+                idx += 1
+                continue
+
+            # Samle en sammenhengende mattegruppe (parenteser + brøker + komma + evt. avsluttende punktum)
+            grp = []
+            trail = ""
+            while idx < len(all_tokens) and all_tokens[idx]["kind"] != "text":
+                cur = all_tokens[idx]
+                if cur["kind"] == "trail_punct":
+                    trail += cur["text"]
+                    grp.append(cur)
+                    idx += 1
+                    break
+                grp.append(cur)
+                idx += 1
+
+            parts = []
+            has_frac_in_grp = False
+            for g in grp:
+                if g["kind"] == "frac":
+                    nt = g.get("num_txt", "").strip() or "?"
+                    dt = g.get("den_txt", "").strip() or "?"
+                    parts.append(f"\\frac{{{nt}}}{{{dt}}}")
+                    has_frac_in_grp = True
+                elif g["kind"] == "delim":
+                    parts.append(g["text"])
+                elif g["kind"] == "punct":
+                    parts.append(g["text"] + " ")
+
+            expr = "".join(parts).strip()
+            expr = re.sub(r"\s+([,\.\)\]])", r"\1", expr)
+            if has_frac_in_grp:
+                expr_out = f"${expr}${trail}"
+            else:
+                expr_out = f"{expr}{trail}"
+
+            if expr_out.strip():
+                ox0 = (bx0 + min(g["x0"] for g in grp) - border_px) / scale
+                oy0 = (by0 + min(g["y0"] for g in grp) - border_px) / scale
+                ox1 = (bx0 + max(g["x1"] for g in grp) - border_px) / scale
+                oy1 = (by0 + max(g["y1"] for g in grp) - border_px) / scale
+                new_boxes.append(_make_box(ox0, oy0, ox1, oy1, expr_out, 0.94))
+
+        if new_boxes:
+            boxes[bi : bi + 1] = new_boxes
+
+    return total_fracs
+
+
+def _detect_matrices_and_tall_delimiters(
+    engine,
+    gray: np.ndarray,
+    mask: np.ndarray,
+    comps: List[dict],
+    labels: np.ndarray,
+    boxes: List[dict],
+    clf: MathSymbolClassifier,
+    scale: float,
+    border_px: float,
+    ref_h_prep: float,
+    consumed: set,
+) -> int:
+    """
+    Oppdager høye matrise-/vektor-avgrensere (`( ... )`, `[ ... ]`, `{ ... }`, `| ... |`),
+    leser ut hver celle i 2D-rutenettet (inkl. senkede indekser som `x_1..x_7` og eventuelt
+    venstreside `X =` + avsluttende punktum), og sender ut ren LaTeX (`$$X = \\begin{pmatrix} ... \\end{pmatrix}.$$`).
+    """
+    if cv2 is None or engine is None or not hasattr(engine, "text_recognizer"):
+        return 0
+
+    H, W = mask.shape[:2]
+    min_delim_h = max(30.0 * scale * 0.72, ref_h_prep * 1.65)
+    max_delim_h = max(240.0 * scale, ref_h_prep * 14.0)
+
+    # 1. Finn høye avgrenser-kandidater blant alle komponenter
+    tall_delims = []
+    for ci, c in enumerate(comps):
+        if ci in consumed:
+            continue
+        w, h = float(c["w"]), float(c["h"])
+        if h < min_delim_h or h > max_delim_h:
+            continue
+        if w > h * 0.45 or w < 2.0:
+            continue
+        sub = (labels[c["y0"]:c["y1"], c["x0"]:c["x1"]] == c["label"]).astype(np.uint8) * 255
+        kind = _classify_delimiter_crop(sub)
+        if kind is not None:
+            tall_delims.append({"ci": ci, "kind": kind, **c})
+
+    if not tall_delims:
+        return 0
+
+    # 2. Match par: () -> pmatrix, [] -> bmatrix, {} -> Bmatrix, || -> vmatrix
+    pair_env = {
+        ("(", ")"): "pmatrix",
+        ("[", "]"): "bmatrix",
+        ("{", "}"): "Bmatrix",
+        ("|", "|"): "vmatrix",
+    }
+    matched_pairs = []
+    used_delim_cis = set()
+
+    open_delims = [d for d in tall_delims if d["kind"] in ("(", "[", "{", "|")]
+    close_delims = [d for d in tall_delims if d["kind"] in (")", "]", "}", "|")]
+
+    cand_pairs = []
+    for ld in open_delims:
+        for rd in close_delims:
+            if ld["ci"] == rd["ci"]:
+                continue
+            env = pair_env.get((ld["kind"], rd["kind"]))
+            if env is None:
+                continue
+            if rd["x0"] <= ld["x1"] + ref_h_prep * 0.45:
+                continue
+            h_avg = 0.5 * (ld["h"] + rd["h"])
+            if abs(ld["h"] - rd["h"]) > h_avg * 0.22:
+                continue
+            if abs(ld["y0"] - rd["y0"]) > max(8.0, h_avg * 0.20):
+                continue
+            if abs(ld["y1"] - rd["y1"]) > max(8.0, h_avg * 0.20):
+                continue
+            cand_pairs.append((rd["x0"] - ld["x1"], ld, rd, env))
+
+    cand_pairs.sort(key=lambda item: item[0])
+    for _, ld, rd, env in cand_pairs:
+        if ld["ci"] in used_delim_cis or rd["ci"] in used_delim_cis:
+            continue
+        matched_pairs.append((ld, rd, env))
+        used_delim_cis.add(ld["ci"])
+        used_delim_cis.add(rd["ci"])
+
+    if not matched_pairs:
+        return 0
+
+    matrices_found = 0
+
+    for ld, rd, env in matched_pairs:
+        mx0 = ld["x1"] + 1
+        mx1 = rd["x0"] - 1
+        my0 = max(0, min(ld["y0"], rd["y0"]) - 3)
+        my1 = min(H, max(ld["y1"], rd["y1"]) + 3)
+        if mx1 - mx0 < 8 or my1 - my0 < 20:
+            continue
+
+        # Finn alle indre CCs
+        in_ccs = []
+        in_comp_indices = []
+        for ci, c in enumerate(comps):
+            if ci in consumed or ci == ld["ci"] or ci == rd["ci"]:
+                continue
+            if mx0 <= c["cx"] <= mx1 and my0 <= c["cy"] <= my1:
+                in_ccs.append(c)
+                in_comp_indices.append(ci)
+
+        if len(in_ccs) < 2:
+            continue
+
+        # 3. Del inn i matriserader via Y-projeksjon (finner rene hvite horisontale skiller mellom rader!)
+        sub_h = my1 - my0
+        proj = np.zeros(sub_h, dtype=np.int32)
+        for c in in_ccs:
+            r0 = max(0, c["y0"] - my0)
+            r1 = min(sub_h, c["y1"] - my0)
+            proj[r0:r1] += c["w"]
+
+        row_bands = []
+        in_band = False
+        b_start = 0
+        for ry in range(sub_h):
+            if proj[ry] > 0 and not in_band:
+                in_band = True
+                b_start = ry
+            elif proj[ry] == 0 and in_band:
+                if (ry - b_start) >= max(6, int(ref_h_prep * 0.25)):
+                    row_bands.append((my0 + b_start, my0 + ry))
+                in_band = False
+        if in_band and (sub_h - b_start) >= max(6, int(ref_h_prep * 0.25)):
+            row_bands.append((my0 + b_start, my0 + sub_h))
+
+        # Hvis projeksjonen bare ga 1 bånd (f.eks. ved tett linjeavstand), prøv Y-sentrum-klynging
+        if len(row_bands) < 2:
+            continue
+
+        # Tilordne hver CC til sin matriserad
+        mat_rows_ccs: List[List[dict]] = [[] for _ in row_bands]
+        for c in in_ccs:
+            best_r = min(
+                range(len(row_bands)),
+                key=lambda ri: abs(c["cy"] - 0.5 * (row_bands[ri][0] + row_bands[ri][1])),
+            )
+            mat_rows_ccs[best_r].append(c)
+        mat_rows_ccs = [r for r in mat_rows_ccs if r]
+        if len(mat_rows_ccs) < 2:
+            continue
+
+        # Estimer referanse-tegn-/sifferhøyde inni matrisen (for sikker skille mellom liten 'x' og stor 'X')
+        all_tall_hs = [float(c["h"]) for c in in_ccs if c["h"] >= ref_h_prep * 0.45]
+        cap_h = float(np.percentile(all_tall_hs, 85)) if all_tall_hs else ref_h_prep
+
+        # 4. Del hver rad i celler (splitt ved tydelige horisontale mellomrom)
+        row_cells = []  # List[List[dict]]
+        rec_tasks = []  # (ri, ci_cell, kind, crop_bgr, mask_crop, prefer_digits)
+
+        for ri, r_ccs in enumerate(mat_rows_ccs):
+            r_ccs.sort(key=lambda c: c["x0"])
+            r_h = max(10.0, _median([float(c["h"]) for c in r_ccs if c["h"] >= 6]))
+            # Beregn naturlige mellomrom i raden
+            cell_gap_thresh = max(6.0 * scale, r_h * 0.50)
+
+            cells = [[r_ccs[0]]]
+            for c in r_ccs[1:]:
+                prev_right = max(p["x1"] for p in cells[-1])
+                if float(c["x0"] - prev_right) > cell_gap_thresh:
+                    cells.append([c])
+                else:
+                    cells[-1].append(c)
+
+            parsed_row = []
+            for cell_i, c_list in enumerate(cells):
+                cx0 = min(c["x0"] for c in c_list)
+                cy0 = min(c["y0"] for c in c_list)
+                cx1 = max(c["x1"] for c in c_list)
+                cy1 = max(c["y1"] for c in c_list)
+                ox0 = (cx0 - border_px) / scale
+                oy0 = (cy0 - border_px) / scale
+                ox1 = (cx1 - border_px) / scale
+                oy1 = (cy1 - border_px) / scale
+
+                # Sjekk om cellen har base + senket indeks (f.eks. x_1 .. x_7):
+                # Krev at base er venstre del og sub er forskjøvet tydelig nedover på både topp og bunn!
+                c_list_sorted = sorted(c_list, key=lambda c: c["x0"])
+                sub_split = None
+                if len(c_list_sorted) >= 2:
+                    # Slå evt. i/j-prikk sammen med stammen først
+                    merged_cell = [list(c_list_sorted[:1])]
+                    for cc in c_list_sorted[1:]:
+                        prev_x0 = min(p["x0"] for p in merged_cell[-1])
+                        prev_x1 = max(p["x1"] for p in merged_cell[-1])
+                        ov = min(cc["x1"], prev_x1) - max(cc["x0"], prev_x0)
+                        if ov >= min(cc["w"], prev_x1 - prev_x0) * 0.40:
+                            merged_cell[-1].append(cc)
+                        else:
+                            merged_cell.append([cc])
+
+                    if len(merged_cell) >= 2:
+                        base_g = merged_cell[0]
+                        sub_g = [x for grp in merged_cell[1:] for x in grp]
+                        by_top = min(p["y0"] for p in base_g)
+                        by_bot = max(p["y1"] for p in base_g)
+                        bh_g = max(1.0, float(by_bot - by_top))
+                        sy_top = min(p["y0"] for p in sub_g)
+                        sy_bot = max(p["y1"] for p in sub_g)
+                        sh_g = max(1.0, float(sy_bot - sy_top))
+                        # Ikke forveksle desimaltall `0.49` (der 2. komponent er et lite punktum nede, etterfulgt av fulle sifre!)
+                        first_sub_is_dot = (
+                            len(merged_cell) >= 3
+                            and (merged_cell[1][0]["h"] <= bh_g * 0.35)
+                            and (merged_cell[1][0]["w"] <= bh_g * 0.35)
+                        )
+                        if (
+                            not first_sub_is_dot
+                            and sy_top >= by_top + bh_g * 0.14
+                            and sy_bot >= by_bot + bh_g * 0.12
+                            and sy_top <= by_bot
+                            and sh_g <= cap_h * 0.88
+                        ):
+                            bx_0 = min(p["x0"] for p in base_g)
+                            bx_1 = max(p["x1"] for p in base_g)
+                            sx_0 = min(p["x0"] for p in sub_g)
+                            sx_1 = max(p["x1"] for p in sub_g)
+                            sub_split = (
+                                (bx_0, by_top, bx_1, by_bot, bh_g),
+                                (sx_0, sy_top, sx_1, sy_bot),
+                            )
+
+                # Sjekk eksisterende høy-tillits boks for vanlig (ikke-indeks) celle som f.eks. `0.49`
+                existing_txt = None
+                if sub_split is None:
+                    cell_rect_orig = _make_box(ox0, oy0, ox1, oy1, "", 0.0)
+                    for eb in boxes:
+                        if eb["score"] >= 0.65 and _overlap_ratio_xy(eb, cell_rect_orig) >= 0.72:
+                            if abs(eb["width"] - (ox1 - ox0)) <= max(8.0, (ox1 - ox0) * 0.40):
+                                existing_txt = eb["text"].strip()
+                                break
+
+                cell_obj = {
+                    "text": existing_txt or "",
+                    "base_txt": "",
+                    "sub_txt": "",
+                    "is_sub": sub_split is not None,
+                    "base_h": sub_split[0][4] if sub_split is not None else float(cy1 - cy0),
+                }
+                parsed_row.append(cell_obj)
+
+                if sub_split is not None:
+                    (bx_0, by_t, bx_1, by_b, _), (sx_0, sy_t, sx_1, sy_b) = sub_split
+                    bcrop = _prep_crop_for_rapid_recognizer(gray, bx_0, by_t, bx_1, by_b)
+                    scrop = _prep_crop_for_rapid_recognizer(gray, sx_0, sy_t, sx_1, sy_b)
+                    rec_tasks.append((ri, cell_i, "base", bcrop, mask[by_t:by_b, bx_0:bx_1], False))
+                    rec_tasks.append((ri, cell_i, "sub", scrop, mask[sy_t:sy_b, sx_0:sx_1], True))
+                elif existing_txt is None:
+                    ccrop = _prep_crop_for_rapid_recognizer(gray, cx0, cy0, cx1, cy1)
+                    rec_tasks.append((ri, cell_i, "full", ccrop, mask[cy0:cy1, cx0:cx1], False))
+
+            row_cells.append(parsed_row)
+
+        # 5. Kjør én samlet batch for alle matriseceller som manglet eller hadde indeks
+        if rec_tasks:
+            try:
+                rec_out, _ = engine.text_recognizer([t[3] for t in rec_tasks])
+            except Exception:
+                rec_out = [("", 0.0)] * len(rec_tasks)
+            for (ri, cell_i, kind, _, m_crop, pref_dig), (raw_t, raw_sc) in zip(rec_tasks, rec_out):
+                try:
+                    sc_f = float(raw_sc)
+                except Exception:
+                    sc_f = 0.0
+                val = _recognize_small_math_crop_fallback(raw_t, sc_f, m_crop, clf, prefer_digits=pref_dig)
+                if kind == "base":
+                    # Fjern evt. løs støy-tegnsetting på variabelbase (f.eks. 'x.' -> 'x')
+                    val = val.strip(".,;:'\"`")
+                    # Bruk liten bokstav hvis høyden tydelig er x-høyde (< 80 % av tall-/versalboks)
+                    if len(val) == 1 and val in ("X", "C", "O", "P", "S", "U", "V", "W", "Z"):
+                        if row_cells[ri][cell_i]["base_h"] <= cap_h * 0.80:
+                            val = val.lower()
+                    row_cells[ri][cell_i]["base_txt"] = val
+                elif kind == "sub":
+                    row_cells[ri][cell_i]["sub_txt"] = val.strip(".,;:'\"`")
+                else:
+                    row_cells[ri][cell_i]["text"] = val
+
+        # Sett sammen celler til LaTeX-rader
+        latex_rows = []
+        for r_list in row_cells:
+            entries = []
+            for cell in r_list:
+                if cell["is_sub"]:
+                    bt = cell["base_txt"].strip() or "x"
+                    st = cell["sub_txt"].strip()
+                    if st:
+                        tok = f"{bt}_{st}" if len(st) == 1 else f"{bt}_{{{st}}}"
+                    else:
+                        tok = bt
+                    entries.append(tok)
+                else:
+                    entries.append(cell["text"].strip() or "?")
+            latex_rows.append(" & ".join(entries))
+
+        # 6. Sjekk venstreside `X =` rett til venstre for venstre matriseparentes, og evt. `.` rett til høyre
+        mat_cy = 0.5 * (my0 + my1)
+        mat_h = float(my1 - my0)
+        full_x0 = ld["x0"]
+        full_x1 = rd["x1"]
+        full_y0 = min(ld["y0"], rd["y0"])
+        full_y1 = max(ld["y1"], rd["y1"])
+
+        lhs_prefix = ""
+        eq_comp_ids = []
+        # Se etter 2 stablede `=`-streker rett til venstre for `ld`
+        left_bars = [
+            (ci, c) for ci, c in enumerate(comps)
+            if ci not in consumed
+            and ci != ld["ci"]
+            and (ld["x0"] - ref_h_prep * 2.2) <= c["cx"] <= ld["x0"]
+            and abs(c["cy"] - mat_cy) <= mat_h * 0.32
+            and c["h"] <= max(7, int(ref_h_prep * 0.25))
+            and (float(c["w"]) / max(1.0, float(c["h"]))) >= 2.2
+        ]
+        eq_x0 = ld["x0"]
+        has_eq = False
+        if len(left_bars) >= 2:
+            left_bars.sort(key=lambda item: item[1]["cy"])
+            for i in range(len(left_bars) - 1):
+                ci_a, ca = left_bars[i]
+                ci_b, cb = left_bars[i + 1]
+                ux0 = min(ca["x0"], cb["x0"])
+                uy0 = min(ca["y0"], cb["y0"])
+                ux1 = max(ca["x1"], cb["x1"])
+                uy1 = max(ca["y1"], cb["y1"])
+                if _is_equals_sign_crop(mask[uy0:uy1, ux0:ux1]):
+                    has_eq = True
+                    eq_x0 = ux0
+                    eq_comp_ids = [ci_a, ci_b]
+                    full_x0 = min(full_x0, ux0)
+                    break
+
+        lhs_box_ids = set()
+        if has_eq:
+            eq_orig_x0 = (eq_x0 - border_px) / scale
+            mat_orig_cy = (mat_cy - border_px) / scale
+            lhs_boxes = []
+            for bi_ex, eb in enumerate(boxes):
+                if abs(eb["center_y"] - mat_orig_cy) <= (mat_h / scale) * 0.40:
+                    if (eq_orig_x0 - (ref_h_prep / scale) * 4.5) <= eb["right"] <= (eq_orig_x0 + 4.0):
+                        lhs_boxes.append((bi_ex, eb))
+            if lhs_boxes:
+                lhs_boxes.sort(key=lambda item: item[1]["left"])
+                lhs_prefix = " ".join(item[1]["text"].strip() for item in lhs_boxes) + " = "
+                for bi_ex, eb in lhs_boxes:
+                    lhs_box_ids.add(bi_ex)
+                    full_x0 = min(full_x0, int(math.floor(eb["left"] * scale + border_px)))
+            else:
+                lhs_prefix = "= "
+
+        # Avsluttende punktum/komma rett til høyre for høyre matriseparentes
+        trail_punct = ""
+        trail_comp_ids = []
+        for ci, c in enumerate(comps):
+            if ci in consumed or ci == rd["ci"]:
+                continue
+            if 0.0 <= (c["x0"] - rd["x1"]) <= ref_h_prep * 1.1:
+                if abs(c["cy"] - mat_cy) <= mat_h * 0.40 and c["h"] <= ref_h_prep * 0.35 and c["w"] <= ref_h_prep * 0.35 and c["fill"] >= 0.55:
+                    trail_punct = "," if c["h"] >= c["w"] * 1.25 else "."
+                    trail_comp_ids.append(ci)
+                    full_x1 = max(full_x1, c["x1"])
+                    break
+
+        mat_latex = f"$${lhs_prefix}\\begin{{{env}}} " + r" \\ ".join(latex_rows) + f" \\end{{{env}}}{trail_punct}$$"
+
+        orig_x0 = (full_x0 - border_px) / scale
+        orig_y0 = (full_y0 - border_px) / scale
+        orig_x1 = (full_x1 - border_px) / scale
+        orig_y1 = (full_y1 - border_px) / scale
+        mat_box = _make_box(orig_x0, orig_y0, orig_x1, orig_y1, mat_latex, 0.95)
+
+        # Fjern alle gamle delbokser inni matrisen + absorberte LHS-bokser
+        drop_box_ids = set(lhs_box_ids)
+        for bi_ex, eb in enumerate(boxes):
+            ecx = 0.5 * (eb["left"] + eb["right"])
+            ecy = eb["center_y"]
+            if (orig_x0 - 3.0) <= ecx <= (orig_x1 + 3.0) and (orig_y0 - 3.0) <= ecy <= (orig_y1 + 3.0):
+                drop_box_ids.add(bi_ex)
+        if drop_box_ids:
+            boxes[:] = [b for bi_ex, b in enumerate(boxes) if bi_ex not in drop_box_ids]
+
+        boxes.append(mat_box)
+        consumed.add(ld["ci"])
+        consumed.add(rd["ci"])
+        for ci in in_comp_indices:
+            consumed.add(ci)
+        for ci in eq_comp_ids:
+            consumed.add(ci)
+        for ci in trail_comp_ids:
+            consumed.add(ci)
+        matrices_found += 1
+
+    return matrices_found
+
+
 def _is_equals_sign_crop(bin_crop: np.ndarray) -> bool:
     """Returnerer True hvis binærutklippet eksakt er et '=' (to flate parallelle horisontale streker)."""
     if cv2 is None or bin_crop is None or bin_crop.size == 0:
@@ -756,6 +1758,9 @@ def _line_needs_inline_math_scan(box: dict, force_math_mode: bool) -> bool:
     """Avgjør om en bred DBNet-linjeboks kan inneholde tapte/forvrengte inline mattesymboler."""
     txt = box["text"].strip()
     if len(txt) < 3:
+        return False
+    # Ikke re-splitt bokser som allerede er rekonstruert som LaTeX-brøk eller matrise
+    if "\\frac{" in txt or "\\begin{" in txt:
         return False
     if force_math_mode:
         return True
@@ -1533,13 +2538,22 @@ def enhance_math_ocr_boxes(
 
     math_hits = 0
 
+    ref_h = _median([b["height"] for b in boxes if b["height"] >= 6.0]) if boxes else 16.0
+    ref_h = max(8.0, min(64.0, ref_h))
+    ref_h_prep = ref_h * scale
+
+    # -1. Inline stablede brøker (f.eks. `(1/3, 1/5, 1/5, 2/15, 2/15)`) INNI brede linjebokser!
+    math_hits += _detect_inline_fractions_in_boxes(
+        engine, gray, mask, boxes, clf, scale, border_px, ref_h_prep
+    )
+
     # 0. Splitt og gjenkjenn mattesymboler INNI brede linjebokser (løser ∀, ∈, ℝ, ∃, ⇒, ≠, ÷, ∂, ∇, ∞, ⊆, ≈, ± i setninger!)
     math_hits += _refine_math_lines_by_glyph_split(
         engine, gray, mask, boxes, clf, scale, border_px, force_math_mode
     )
 
     num_l, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-    if num_l <= 1 or num_l > 950:
+    if num_l <= 1 or num_l > 4500:
         return boxes, math_hits
 
     ref_h = _median([b["height"] for b in boxes if b["height"] >= 6.0]) if boxes else 16.0
@@ -1558,7 +2572,7 @@ def enhance_math_ocr_boxes(
             continue
         if area < max(4, int(4 * scale)):
             continue
-        if h > max(180.0 * scale, ref_h_prep * 6.5) or w > W * 0.72:
+        if h > max(260.0 * scale, ref_h_prep * 14.0) or w > W * 0.72:
             continue
         comps.append(
             {
@@ -1580,6 +2594,11 @@ def enhance_math_ocr_boxes(
         return boxes, math_hits
 
     consumed = set()
+
+    # 0b. Høye matriser og vektorer med parenteser/klammer (`( ... )`, `[ ... ]`, `{ ... }`, `| ... |`)
+    math_hits += _detect_matrices_and_tall_delimiters(
+        engine, gray, mask, comps, labels, boxes, clf, scale, border_px, ref_h_prep, consumed
+    )
 
     # A. Kvadratrøtter med horisontal overstrek (√(...))
     roots = _detect_radical_roots(comps, labels, boxes, scale, border_px, ref_h_prep, consumed)

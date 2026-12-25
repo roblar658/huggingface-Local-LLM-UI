@@ -591,7 +591,7 @@ fn count_code_math_ops(s: &str) -> usize {
         "ℝ", "ℤ", "ℕ", "ℚ", "ℂ", "⊥", "∥", "∠", "∝",
         "α", "β", "γ", "δ", "ε", "θ", "λ", "μ", "π", "ρ", "σ", "τ", "φ", "ψ", "ω",
         "Δ", "Θ", "Λ", "Σ", "Π", "Φ", "Ψ", "Ω",
-        r"\frac", r"\sqrt",
+        r"\frac", r"\sqrt", r"\begin{",
     ];
     let mut total = 0usize;
     for op in OPS {
@@ -603,6 +603,7 @@ fn count_code_math_ops(s: &str) -> usize {
 fn contains_rich_math_symbol(s: &str) -> bool {
     s.contains(r"\frac")
         || s.contains(r"\sqrt")
+        || s.contains(r"\begin{")
         || s.chars().any(|c| {
             matches!(
                 c,

@@ -2492,3 +2492,109 @@ img.save(r'{}')
         );
     }
 }
+
+#[test]
+fn test_ocr_matrices_parentheses_and_inline_fractions_e2e() {
+    use crate::ocr::{OcrEngine, OcrMode};
+
+    let tmp_img = std::env::temp_dir().join("test_ocr_matrix_inline_frac_e2e.png");
+    let py_gen = format!(
+        r#"
+from PIL import Image, ImageDraw, ImageFont
+
+f_text = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 22, index=0)
+f_math = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 22, index=1)
+f_sub  = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 15, index=1)
+f_big  = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 58, index=1)
+f_med  = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 32, index=1)
+f_frac = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 15, index=1)
+
+img = Image.new('RGB', (720, 310), (255, 255, 255))
+d = ImageDraw.Draw(img)
+
+# 1. Matrise med høye firkantparenteser A = [1 2 / 3 4] og rund parentes X = (x_1 x_2 / 0.6 0.4).
+d.text((24, 14), 'Consider the random variable', fill=(15, 15, 15), font=f_text)
+d.text((48, 74), 'X =', fill=(15, 15, 15), font=f_math)
+d.text((88, 52), '(', fill=(15, 15, 15), font=f_big)
+d.text((118, 62), 'x', fill=(15, 15, 15), font=f_math)
+d.text((130, 72), '1', fill=(15, 15, 15), font=f_sub)
+d.text((186, 62), 'x', fill=(15, 15, 15), font=f_math)
+d.text((198, 72), '2', fill=(15, 15, 15), font=f_sub)
+d.text((112, 92), '0.6', fill=(15, 15, 15), font=f_math)
+d.text((180, 92), '0.4', fill=(15, 15, 15), font=f_math)
+d.text((224, 52), ')', fill=(15, 15, 15), font=f_big)
+d.ellipse((248, 92, 252, 96), fill=(15, 15, 15))
+
+# Matrise med høye firkantparenteser B = [1 2 / 3 4]
+d.text((340, 74), 'B =', fill=(15, 15, 15), font=f_math)
+d.text((380, 52), '[', fill=(15, 15, 15), font=f_big)
+d.text((406, 62), '1', fill=(15, 15, 15), font=f_math)
+d.text((446, 62), '2', fill=(15, 15, 15), font=f_math)
+d.text((406, 92), '3', fill=(15, 15, 15), font=f_math)
+d.text((446, 92), '4', fill=(15, 15, 15), font=f_math)
+d.text((470, 52), ']', fill=(15, 15, 15), font=f_big)
+
+# 2. Inline stablede brøker inne i parenteser i vanlig tekstlinje
+d.text((24, 186), 'source with probabilities', fill=(15, 15, 15), font=f_text)
+d.text((274, 178), '(', fill=(15, 15, 15), font=f_med)
+fracs = [('1', '3'), ('1', '5'), ('2', '15')]
+fx = 290
+for idx_f, (num, den) in enumerate(fracs):
+    fw = 16 if len(den) == 1 else 24
+    nx = fx + (fw - (8 if len(num) == 1 else 16)) // 2
+    dx = fx + (fw - (8 if len(den) == 1 else 16)) // 2
+    d.text((nx, 177), num, fill=(15, 15, 15), font=f_frac)
+    d.rectangle((fx, 196, fx + fw, 198), fill=(15, 15, 15))
+    d.text((dx, 200), den, fill=(15, 15, 15), font=f_frac)
+    fx += fw + 3
+    if idx_f + 1 < len(fracs):
+        d.text((fx, 194), ',', fill=(15, 15, 15), font=f_text)
+        fx += 10
+d.text((fx, 178), ')', fill=(15, 15, 15), font=f_med)
+d.text((fx + 14, 186), '. Done.', fill=(15, 15, 15), font=f_text)
+
+img.save(r'{}')
+"#,
+        tmp_img.display()
+    );
+
+    let ok = std::process::Command::new("python")
+        .arg("-c")
+        .arg(&py_gen)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        return;
+    }
+
+    let out =
+        OcrEngine::recognize_file_with_mode(&tmp_img, OcrMode::AutoHybrid).expect("matrix ocr");
+    let _ = std::fs::remove_file(&tmp_img);
+
+    assert!(
+        out.text.contains(r"\begin{pmatrix}")
+            && out.text.contains("0.6")
+            && out.text.contains("0.4"),
+        "Mangler pmatrix for X = (...):\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains(r"\begin{bmatrix}")
+            && out.text.contains(r"1 & 2 \\ 3 & 4"),
+        "Mangler bmatrix for B = [...]:\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains(r"\frac{1}{3}")
+            && out.text.contains(r"\frac{1}{5}")
+            && out.text.contains(r"\frac{2}{15}"),
+        "Mangler inline-brøker (1/3, 1/5, 2/15):\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("source with probabilities") && out.text.contains("Done."),
+        "Omgivende prosa rundt inline-brøkene skal bevares:\n{}",
+        out.text
+    );
+}
