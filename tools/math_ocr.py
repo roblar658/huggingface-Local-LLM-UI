@@ -1636,7 +1636,39 @@ def _detect_matrices_and_tall_delimiters(
                     lhs_box_ids.add(bi_ex)
                     full_x0 = min(full_x0, int(math.floor(eb["left"] * scale + border_px)))
             else:
-                lhs_prefix = "= "
+                # Redde udekket venstreside-variabel (f.eks. enslig `A` som DBNet hoppet over rett til venstre for `=`)
+                lhs_ccs = [
+                    (ci, c) for ci, c in enumerate(comps)
+                    if ci not in consumed
+                    and ci not in eq_comp_ids
+                    and (eq_x0 - ref_h_prep * 2.6) <= c["cx"] < eq_x0
+                    and abs(c["cy"] - mat_cy) <= mat_h * 0.35
+                    and c["h"] >= ref_h_prep * 0.42
+                    and c["h"] <= ref_h_prep * 1.65
+                ]
+                if lhs_ccs:
+                    lx0 = min(c["x0"] for _, c in lhs_ccs)
+                    ly0 = min(c["y0"] for _, c in lhs_ccs)
+                    lx1 = max(c["x1"] for _, c in lhs_ccs)
+                    ly1 = max(c["y1"] for _, c in lhs_ccs)
+                    lcrop = _prep_crop_for_rapid_recognizer(gray, lx0, ly0, lx1, ly1)
+                    try:
+                        lrec, _ = engine.text_recognizer([lcrop])
+                        lt_raw, lsc_raw = lrec[0] if lrec else ("", 0.0)
+                    except Exception:
+                        lt_raw, lsc_raw = "", 0.0
+                    lt = _recognize_small_math_crop_fallback(
+                        lt_raw, float(lsc_raw or 0.0), mask[ly0:ly1, lx0:lx1], clf, prefer_digits=False
+                    ).strip(".,;:'\"`")
+                    if lt:
+                        lhs_prefix = f"{lt} = "
+                        full_x0 = min(full_x0, lx0)
+                        for ci_l, _ in lhs_ccs:
+                            eq_comp_ids.append(ci_l)
+                    else:
+                        lhs_prefix = "= "
+                else:
+                    lhs_prefix = "= "
 
         # Avsluttende punktum/komma rett til høyre for høyre matriseparentes
         trail_punct = ""
@@ -1754,15 +1786,23 @@ def _prep_crop_for_rapid_recognizer(gray: np.ndarray, x0: int, y0: int, x1: int,
     )
 
 
+def _is_cjk_homoglyph(ch: str) -> bool:
+    o = ord(ch)
+    return (0x4E00 <= o <= 0x9FFF) or (0x3400 <= o <= 0x4DBF)
+
+
 def _line_needs_inline_math_scan(box: dict, force_math_mode: bool) -> bool:
     """Avgjør om en bred DBNet-linjeboks kan inneholde tapte/forvrengte inline mattesymboler."""
     txt = box["text"].strip()
     if len(txt) < 3:
         return False
-    # Ikke re-splitt bokser som allerede er rekonstruert som LaTeX-brøk eller matrise
-    if "\\frac{" in txt or "\\begin{" in txt:
+    # Ikke re-splitt bokser som allerede er rekonstruert som LaTeX-brøk, matrise eller script
+    if "\\frac{" in txt or "\\begin{" in txt or "$" in txt:
         return False
     if force_math_mode:
+        return True
+    # CJK-homoglyf fra PP-OCRv4 (f.eks. '入' for gresk 'λ'!) må alltid skannes av MathSymbolClassifier
+    if any(_is_cjk_homoglyph(ch) for ch in txt):
         return True
     # Lav/middels OCR-tillit kombinert med operatorer/matte-tegn eller tomme hull ("a  b", "6  2")
     if _has_math_symbol(txt):
@@ -1774,6 +1814,424 @@ def _line_needs_inline_math_scan(box: dict, force_math_mode: bool) -> bool:
     if any(ch in txt for ch in ("＋", "－", "＝", "～", "△", "←", "→")):
         return True
     return False
+
+
+def _detect_inline_scripts_in_boxes(
+    engine,
+    gray: np.ndarray,
+    mask: np.ndarray,
+    boxes: List[dict],
+    clf: MathSymbolClassifier,
+    scale: float,
+    border_px: float,
+    ref_h_prep: float,
+) -> int:
+    """
+    Oppdager hevet og senket skrift INNI vanlige tekstlinjer (f.eks. `A^{-1}`, `PDP^{-1}`, `A^4`,
+    `λ_1`, `λ_2`, `x^2`) direkte fra pikselkoordinatene til tegnklyngene inni hver linjeboks.
+    Utleder kun ved tydelig geometrisk vertikal forskyvning slik at vanlig norsk/engelsk prosa
+    (inkl. `å`, `ø`, `æ`, `g`, `p`, `q`, `y`, anførselstegn) aldri påvirkes!
+    """
+    if cv2 is None or engine is None or not hasattr(engine, "text_recognizer"):
+        return 0
+
+    H, W = mask.shape[:2]
+    replacements = []
+    # pending_rec: (rep_idx, seg_idx, field, crop_bgr, mask_crop, prefer_digits)
+    pending_rec = []
+    script_hits = 0
+
+    for bi, b in enumerate(boxes):
+        btxt = b["text"].strip()
+        if len(btxt) < 2 or "\\frac{" in btxt or "\\begin{" in btxt or "$" in btxt:
+            continue
+        bx0 = max(0, int(math.floor(b["left"] * scale + border_px)) - 1)
+        by0 = max(0, int(math.floor(b["top"] * scale + border_px)) - 2)
+        bx1 = min(W, int(math.ceil(b["right"] * scale + border_px)) + 1)
+        by1 = min(H, int(math.ceil(b["bottom"] * scale + border_px)) + 2)
+        bw = bx1 - bx0
+        bh = by1 - by0
+        if bw < 14 or bh < max(14, int(round(ref_h_prep * 0.65))) or bh > 180:
+            continue
+
+        line_mask = mask[by0:by1, bx0:bx1]
+        num_l, _, stats, _ = cv2.connectedComponentsWithStats(line_mask, connectivity=8)
+        if num_l <= 2 or num_l > 360:
+            continue
+
+        raw_ccs = []
+        for i in range(1, num_l):
+            lx = int(stats[i, cv2.CC_STAT_LEFT])
+            ly = int(stats[i, cv2.CC_STAT_TOP])
+            lw = int(stats[i, cv2.CC_STAT_WIDTH])
+            lh = int(stats[i, cv2.CC_STAT_HEIGHT])
+            area = int(stats[i, cv2.CC_STAT_AREA])
+            if area < max(3, int(3 * scale)):
+                continue
+            raw_ccs.append([lx, ly, lx + lw, ly + lh, area])
+        if len(raw_ccs) < 2:
+            continue
+
+        # Grupper vertikalt overlappende deler av samme tegn (å, i, j, :, ;, =, ≤, ≥)
+        raw_ccs.sort(key=lambda c: c[0])
+        clusters: List[List[int]] = []
+        for c in raw_ccs:
+            lx0, ly0, lx1, ly1, area = c
+            cw = lx1 - lx0
+            attached = False
+            for cl in reversed(clusters):
+                cl_w = cl[2] - cl[0]
+                ov_x = min(lx1, cl[2]) - max(lx0, cl[0])
+                if ov_x >= max(1, min(cw, cl_w)) * 0.42 and max(lx1, cl[2]) - min(lx0, cl[0]) <= bh * 1.40:
+                    cl[0] = min(cl[0], lx0)
+                    cl[1] = min(cl[1], ly0)
+                    cl[2] = max(cl[2], lx1)
+                    cl[3] = max(cl[3], ly1)
+                    cl[4] += area
+                    attached = True
+                    break
+                if lx0 - cl[2] > bh * 0.5:
+                    break
+            if not attached:
+                clusters.append([lx0, ly0, lx1, ly1, area])
+
+        if len(clusters) < 2:
+            continue
+
+        # Finn estimert hoved-grunnlinje (line_baseline) fra faktisk tegnhøyde (90-persentil av klyngene,
+        # IKKE DBNets ytterboks `bh` som kan ha mye vertikal luft!)
+        all_cl_hs = [float(c[3] - c[1]) for c in clusters if (c[3] - c[1]) >= 6]
+        if not all_cl_hs:
+            continue
+        cap_cl_h = max(10.0, float(np.percentile(all_cl_hs, 90)))
+        norm_bots = [float(c[3]) for c in clusters if (c[3] - c[1]) >= cap_cl_h * 0.50]
+        tall_hs = [float(c[3] - c[1]) for c in clusters if (c[3] - c[1]) >= cap_cl_h * 0.65]
+        if not norm_bots or not tall_hs:
+            continue
+        line_baseline = _median(norm_bots)
+        med_base_h = max(12.0, _median(tall_hs))
+
+        # Skann etter ekte hevet (`A^{-1}`, `PDP^{-1}`, `A^4`) og senket (`λ_1`, `λ_2`) skrift
+        events = []  # list of (kind, start_ci, end_ci, base_start_ci, base_end_ci, script_start_ci, script_end_ci, trail_ci_or_None)
+        ci = 0
+        n_cl = len(clusters)
+        while ci < n_cl - 1:
+            base = clusters[ci]
+            bx_0, by_0, bx_1, by_1, b_area = base
+            b_w = float(bx_1 - bx_0)
+            b_h = float(by_1 - by_0)
+            b_cy = 0.5 * (by_0 + by_1)
+
+            # Base må være en ekte høy bokstav/symbol (ikke komma, bindestrek, punktum)
+            if b_h < max(11.0, med_base_h * 0.65) or b_w < 3.0:
+                ci += 1
+                continue
+
+            # A. Sjekk HEVET SKRIFT (superscript): f.eks. `A^{-1}`, `PDP^{-1}`, `A^4`, `x^2`
+            #    Mål ALLTID høyde over linjens faktiske grunnlinje (`eff_bot = min(by_1, line_baseline)`),
+            #    og ikke la en bokstav med dypt underheng (`g, j, p, q, y`) utløse falsk eksponent på neste bokstav!
+            eff_bot = min(float(by_1), line_baseline)
+            base_is_descender = float(by_1) > line_baseline + med_base_h * 0.14
+            s_idx = ci + 1
+            sup_indices = []
+            has_real_sup_glyph = False
+            prev_r = bx_1
+            while not base_is_descender and s_idx < n_cl and len(sup_indices) < 4:
+                sc = clusters[s_idx]
+                sx0, sy0, sx1, sy1, s_area = sc
+                sw = float(sx1 - sx0)
+                sh = float(sy1 - sy0)
+                scy = 0.5 * (sy0 + sy1)
+                gap = float(sx0 - prev_r)
+                if gap > b_h * 0.48:
+                    break
+
+                # Løftet minustegn (`-`) foran et løftet siffer (f.eks. `-1` i `A^{-1}`)
+                is_raised_minus = (
+                    sh <= b_h * 0.28
+                    and sw >= max(5.0, sh * 2.0)
+                    and scy <= b_cy - b_h * 0.08
+                    and float(sy1) <= eff_bot - med_base_h * 0.34
+                )
+                # Løftet siffer/bokstav (flyter tydelig >= 26 % over linjens faktiske grunnlinje!)
+                is_raised_glyph = (
+                    (b_h * 0.40) <= sh <= (b_h * 0.78)
+                    and sw >= max(4.0, b_h * 0.22)
+                    and float(sy1) <= eff_bot - med_base_h * 0.26
+                    and float(sy0) <= float(by_0) + b_h * 0.22
+                )
+
+                if is_raised_minus and not has_real_sup_glyph and len(sup_indices) == 0:
+                    sup_indices.append(s_idx)
+                    prev_r = sx1
+                    s_idx += 1
+                elif is_raised_glyph:
+                    sup_indices.append(s_idx)
+                    has_real_sup_glyph = True
+                    prev_r = sx1
+                    s_idx += 1
+                else:
+                    break
+
+            if has_real_sup_glyph and sup_indices:
+                # Krev at det som følger etter eksponenten enten er slutt på boks, mellomrom, eller tegnsetting (.,;:)
+                after_ok = True
+                trail_ci = None
+                after_i = sup_indices[-1] + 1
+                if after_i < n_cl:
+                    nxt = clusters[after_i]
+                    nw, nh = float(nxt[2] - nxt[0]), float(nxt[3] - nxt[1])
+                    ngap = float(nxt[0] - clusters[sup_indices[-1]][2])
+                    is_trail_p = (
+                        nh <= b_h * 0.42
+                        and nw <= b_h * 0.38
+                        and float(nxt[3]) >= eff_bot - b_h * 0.15
+                        and ngap <= b_h * 0.45
+                    )
+                    if is_trail_p:
+                        trail_ci = after_i
+                    elif ngap < b_h * 0.22:
+                        after_ok = False
+
+                if after_ok:
+                    # Utvid basen bakover kun for tett sammenskrevet versal-token (f.eks. `PDP` i `PDP^{-1}`, aldri over mellomrom som `ut A`!)
+                    b_start = ci
+                    while b_start > 0:
+                        prev_b = clusters[b_start - 1]
+                        pb_h = float(prev_b[3] - prev_b[1])
+                        pb_gap = float(clusters[b_start][0] - prev_b[2])
+                        prev_event_end = events[-1][2] if events else -1
+                        if (b_start - 1) <= prev_event_end:
+                            break
+                        if pb_gap <= b_h * 0.18 and pb_h >= b_h * 0.85 and abs(prev_b[3] - by_1) <= b_h * 0.14:
+                            b_start -= 1
+                        else:
+                            break
+                    starts_clean = (
+                        b_start == 0
+                        or (events and b_start == events[-1][2] + 1)
+                        or float(clusters[b_start][0] - clusters[b_start - 1][2]) >= b_h * 0.20
+                    )
+                    if starts_clean and (ci - b_start) <= 5:
+                        end_ci = trail_ci if trail_ci is not None else sup_indices[-1]
+                        events.append(("sup", b_start, end_ci, b_start, ci + 1, sup_indices[0], sup_indices[-1] + 1, trail_ci))
+                        ci = end_ci + 1
+                        continue
+
+            # B. Sjekk SENKET SKRIFT (subscript) på frittstående 1-tegns variabel/gresk bokstav (f.eks. `λ_1`, `λ_2`, `x_1`)
+            #    Krev høyde >= 0.48 * b_h slik at komma `,` etter sifre (`3, 4, 5,`) ALDRI feiltolkes som indeks!
+            prev_event_end = events[-1][2] if events else -1
+            left_isolated = (
+                ci == 0
+                or (ci - 1) <= prev_event_end
+                or float(bx_0 - clusters[ci - 1][2]) >= b_h * 0.24
+            )
+            if left_isolated and not base_is_descender and b_w <= b_h * 1.15:
+                sc = clusters[ci + 1]
+                sx0, sy0, sx1, sy1, _ = sc
+                sw = float(sx1 - sx0)
+                sh = float(sy1 - sy0)
+                gap = float(sx0 - bx_1)
+                is_sub = (
+                    gap <= b_h * 0.35
+                    and (b_h * 0.48) <= sh <= (b_h * 0.78)
+                    and sw >= max(5.0, b_h * 0.26)
+                    and sy0 >= by_0 + b_h * 0.34
+                    and sy1 >= by_1 + b_h * 0.12
+                )
+                if is_sub:
+                    sub_end = ci + 2
+                    if sub_end < n_cl:
+                        sc2 = clusters[sub_end]
+                        sw2, sh2 = float(sc2[2] - sc2[0]), float(sc2[3] - sc2[1])
+                        g2 = float(sc2[0] - sx1)
+                        if (
+                            g2 <= b_h * 0.24
+                            and (b_h * 0.48) <= sh2 <= (b_h * 0.78)
+                            and sc2[1] >= by_0 + b_h * 0.34
+                            and sc2[3] >= by_1 + b_h * 0.12
+                        ):
+                            sub_end += 1
+                    after_ok = True
+                    trail_ci = None
+                    if sub_end < n_cl:
+                        nxt = clusters[sub_end]
+                        nw, nh = float(nxt[2] - nxt[0]), float(nxt[3] - nxt[1])
+                        ngap = float(nxt[0] - clusters[sub_end - 1][2])
+                        is_trail_p = (
+                            nh <= b_h * 0.42
+                            and nw <= b_h * 0.38
+                            and float(nxt[3]) >= eff_bot - b_h * 0.15
+                            and ngap <= b_h * 0.45
+                        )
+                        if is_trail_p:
+                            trail_ci = sub_end
+                        elif ngap < b_h * 0.24:
+                            after_ok = False
+                    if after_ok:
+                        end_ci = trail_ci if trail_ci is not None else (sub_end - 1)
+                        events.append(("sub", ci, end_ci, ci, ci + 1, ci + 1, sub_end, trail_ci))
+                        ci = end_ci + 1
+                        continue
+
+            ci += 1
+
+        if not events:
+            continue
+
+        # Bygg segmenter for hele linjen: [tekst-spenn, script-uttrykk, tekst-spenn, ...]
+        segs = []
+        cursor = 0
+        for ev in events:
+            ev_kind, ev_s, ev_e, b_s, b_e, sc_s, sc_e, tr_ci = ev
+            if cursor < ev_s:
+                sp = clusters[cursor:ev_s]
+                segs.append(
+                    {
+                        "kind": "text",
+                        "x0": min(c[0] for c in sp),
+                        "y0": min(c[1] for c in sp),
+                        "x1": max(c[2] for c in sp),
+                        "y1": max(c[3] for c in sp),
+                        "text": "",
+                        "score": b["score"],
+                    }
+                )
+            b_cl = clusters[b_s:b_e]
+            sc_cl = clusters[sc_s:sc_e]
+            ev_cl = clusters[ev_s : ev_e + 1]
+            trail_ch = ""
+            if tr_ci is not None:
+                tc = clusters[tr_ci]
+                tw, th = float(tc[2] - tc[0]), float(tc[3] - tc[1])
+                trail_ch = "," if th >= tw * 1.15 else "."
+
+            # Sjekk om 1-tegns base er et gresk/mattesymbol (f.eks. `λ`, `α`, `β`, `θ`, `σ`)
+            base_sym = ""
+            if len(b_cl) == 1:
+                bc = b_cl[0]
+                b_crop = line_mask[bc[1]:bc[3], bc[0]:bc[2]]
+                m_res = clf.classify(b_crop, min_score=0.72, min_margin=0.04, in_math_context=True)
+                if m_res is not None:
+                    base_sym = m_res[0]
+
+            # Sjekk om første element i eksponent er et løftet minustegn `-` (f.eks. `-1` i `A^{-1}`)
+            script_minus = False
+            sc_rec_cl = sc_cl
+            if ev_kind == "sup" and len(sc_cl) >= 2:
+                f0 = sc_cl[0]
+                fw, fh = float(f0[2] - f0[0]), float(f0[3] - f0[1])
+                if fh <= float(b_cl[-1][3] - b_cl[-1][1]) * 0.28 and fw >= max(5.0, fh * 2.0):
+                    script_minus = True
+                    sc_rec_cl = sc_cl[1:]
+
+            segs.append(
+                {
+                    "kind": ev_kind,
+                    "x0": min(c[0] for c in ev_cl),
+                    "y0": min(c[1] for c in ev_cl),
+                    "x1": max(c[2] for c in ev_cl),
+                    "y1": max(c[3] for c in ev_cl),
+                    "base_rect": (min(c[0] for c in b_cl), min(c[1] for c in b_cl), max(c[2] for c in b_cl), max(c[3] for c in b_cl)),
+                    "script_rect": (min(c[0] for c in sc_rec_cl), min(c[1] for c in sc_rec_cl), max(c[2] for c in sc_rec_cl), max(c[3] for c in sc_rec_cl)),
+                    "base_txt": base_sym,
+                    "script_minus": script_minus,
+                    "script_txt": "",
+                    "trail": trail_ch,
+                }
+            )
+            cursor = ev_e + 1
+
+        if cursor < n_cl:
+            sp = clusters[cursor:]
+            segs.append(
+                {
+                    "kind": "text",
+                    "x0": min(c[0] for c in sp),
+                    "y0": min(c[1] for c in sp),
+                    "x1": max(c[2] for c in sp),
+                    "y1": max(c[3] for c in sp),
+                    "text": "",
+                    "score": b["score"],
+                }
+            )
+
+        rep_idx = len(replacements)
+        replacements.append((bi, bx0, by0, segs))
+        for si, seg in enumerate(segs):
+            if seg["kind"] == "text":
+                crop = _prep_crop_for_rapid_recognizer(
+                    gray, bx0 + seg["x0"], by0 + seg["y0"], bx0 + seg["x1"], by0 + seg["y1"]
+                )
+                pending_rec.append((rep_idx, si, "text", crop, line_mask[seg["y0"]:seg["y1"], seg["x0"]:seg["x1"]], False))
+            else:
+                if not seg["base_txt"]:
+                    x0, y0, x1, y1 = seg["base_rect"]
+                    crop = _prep_crop_for_rapid_recognizer(gray, bx0 + x0, by0 + y0, bx0 + x1, by0 + y1)
+                    pending_rec.append((rep_idx, si, "base", crop, line_mask[y0:y1, x0:x1], False))
+                sx0, sy0, sx1, sy1 = seg["script_rect"]
+                scrop = _prep_crop_for_rapid_recognizer(gray, bx0 + sx0, by0 + sy0, bx0 + sx1, by0 + sy1)
+                pending_rec.append((rep_idx, si, "script", scrop, line_mask[sy0:sy1, sx0:sx1], True))
+
+    if not replacements:
+        return 0
+
+    if pending_rec:
+        try:
+            rec_out, _ = engine.text_recognizer([p[3] for p in pending_rec])
+        except Exception:
+            rec_out = [("", 0.0)] * len(pending_rec)
+        for (rep_idx, si, field, _, m_crop, pref_dig), (raw_t, raw_sc) in zip(pending_rec, rec_out):
+            try:
+                sc_f = float(raw_sc)
+            except Exception:
+                sc_f = 0.0
+            seg = replacements[rep_idx][3][si]
+            if field == "text":
+                t = unicodedata.normalize("NFKC", str(raw_t or "")).strip()
+                t = t.replace("＋", "+").replace("－", "-").replace("＝", "=").replace("，", ",")
+                seg["text"] = t
+                seg["score"] = sc_f
+            elif field == "base":
+                val = _recognize_small_math_crop_fallback(raw_t, sc_f, m_crop, clf, prefer_digits=False)
+                seg["base_txt"] = val.strip(".,;:'\"`")
+            elif field == "script":
+                val = _recognize_small_math_crop_fallback(raw_t, sc_f, m_crop, clf, prefer_digits=True)
+                seg["script_txt"] = val.strip(".,;:'\"`")
+
+    for bi, bx0, by0, segs in reversed(replacements):
+        # Valider at minst ett script ble gjenkjent som ekte alfanumerisk matte
+        valid_any = False
+        new_boxes = []
+        for seg in segs:
+            ox0 = (bx0 + seg["x0"] - border_px) / scale
+            oy0 = (by0 + seg["y0"] - border_px) / scale
+            ox1 = (bx0 + seg["x1"] - border_px) / scale
+            oy1 = (by0 + seg["y1"] - border_px) / scale
+            if seg["kind"] == "text":
+                if seg["text"]:
+                    new_boxes.append(_make_box(ox0, oy0, ox1, oy1, seg["text"], max(0.55, seg["score"])))
+            else:
+                bt = seg["base_txt"].strip()
+                st = ("-" if seg["script_minus"] else "") + seg["script_txt"].strip()
+                # Avvis senket skrift på rene sifre (f.eks. `3, 4, 5,`), og avvis vanlige småbokstav-ord som base for eksponent
+                valid_base = bool(bt) and not (seg["kind"] == "sub" and bt.isdigit()) and not (len(bt) >= 2 and bt.islower())
+                if valid_base and st and re.match(r"^[+\-−]?[A-Za-z0-9\+\-−\*]+$", st):
+                    op = "^" if seg["kind"] == "sup" else "_"
+                    st_fmt = st if len(st) == 1 else f"{{{st}}}"
+                    expr = f"${bt}{op}{st_fmt}${seg['trail']}"
+                    new_boxes.append(_make_box(ox0, oy0, ox1, oy1, expr, 0.94))
+                    valid_any = True
+                    script_hits += 1
+                else:
+                    fallback_t = (bt + st + seg["trail"]).strip()
+                    if fallback_t:
+                        new_boxes.append(_make_box(ox0, oy0, ox1, oy1, fallback_t, 0.70))
+
+        if valid_any and new_boxes:
+            boxes[bi : bi + 1] = new_boxes
+
+    return script_hits
 
 
 def _refine_math_lines_by_glyph_split(
@@ -2435,17 +2893,92 @@ def _attach_big_operator_limits(boxes: List[dict], ref_h: float) -> None:
         boxes[:] = [b for idx, b in enumerate(boxes) if idx not in remove_ids]
 
 
-def _attach_math_scripts(boxes: List[dict], ref_h: float) -> None:
+def _attach_math_scripts(
+    boxes: List[dict],
+    ref_h: float,
+    mask: Optional[np.ndarray] = None,
+    scale: float = 1.0,
+    border_px: float = 0.0,
+) -> None:
     if len(boxes) < 2:
         return
     has_any_math = any(
-        _has_math_symbol(b["text"]) or "\\frac" in b["text"] or "\\sqrt" in b["text"]
+        _has_math_symbol(b["text"])
+        or "\\frac" in b["text"]
+        or "\\sqrt" in b["text"]
+        or "\\begin{" in b["text"]
+        or "$" in b["text"]
         for b in boxes
     )
     if not has_any_math:
         return
 
     boxes.sort(key=lambda b: (b["center_y"], b["left"]))
+
+    # 1. Splitt senket indeks som DBNet limte på starten av neste ord-boks (f.eks. `[λ]` + `['1 og']` -> `[$λ_1$]` + `['og']`!)
+    if cv2 is not None and mask is not None and mask.size > 0:
+        H, W = mask.shape[:2]
+        for i, base in enumerate(boxes):
+            bt = base["text"].strip()
+            if not bt or len(bt) > 2 or bt in BIG_OPERATORS or "$" in bt:
+                continue
+            if not (_has_math_symbol(bt) or (len(bt) == 1 and bt.isalpha())):
+                continue
+            for j, nxt in enumerate(boxes):
+                if j == i:
+                    continue
+                nt = nxt["text"].strip()
+                m = re.match(r"^([0-9]{1,2}|[ijkmn])\s+(.+)$", nt)
+                if not m:
+                    continue
+                gap_x = nxt["left"] - base["right"]
+                if not (-ref_h * 0.20 <= gap_x <= ref_h * 0.48):
+                    continue
+                if abs(nxt["center_y"] - base["center_y"]) > max(base["height"], nxt["height"]) * 0.70:
+                    continue
+                # Verifiser i piksler at første tegn i `nxt` ligger lavere enn basen `base`
+                nx0 = max(0, int(math.floor(nxt["left"] * scale + border_px)) - 1)
+                ny0 = max(0, int(math.floor(nxt["top"] * scale + border_px)) - 2)
+                nx1 = min(W, int(math.ceil((nxt["left"] + max(8.0, ref_h * 1.1)) * scale + border_px)) + 2)
+                ny1 = min(H, int(math.ceil(nxt["bottom"] * scale + border_px)) + 2)
+                if nx1 <= nx0 + 2 or ny1 <= ny0 + 2:
+                    continue
+                sub_m = mask[ny0:ny1, nx0:nx1]
+                nl, _, st_cc, _ = cv2.connectedComponentsWithStats(sub_m, connectivity=8)
+                first_cc = None
+                for k in range(1, nl):
+                    if int(st_cc[k, cv2.CC_STAT_AREA]) < 4:
+                        continue
+                    cx0 = nx0 + int(st_cc[k, cv2.CC_STAT_LEFT])
+                    cy0 = ny0 + int(st_cc[k, cv2.CC_STAT_TOP])
+                    cx1 = cx0 + int(st_cc[k, cv2.CC_STAT_WIDTH])
+                    cy1 = cy0 + int(st_cc[k, cv2.CC_STAT_HEIGHT])
+                    if first_cc is None or cx0 < first_cc[0]:
+                        first_cc = (cx0, cy0, cx1, cy1)
+                if first_cc is None:
+                    continue
+                sub_top_o = (first_cc[1] - border_px) / scale
+                sub_bot_o = (first_cc[3] - border_px) / scale
+                sub_right_o = (first_cc[2] - border_px) / scale
+                sub_h_o = sub_bot_o - sub_top_o
+                if (
+                    sub_h_o <= base["height"] * 0.85
+                    and sub_top_o >= base["top"] + base["height"] * 0.22
+                    and sub_bot_o >= base["bottom"] + base["height"] * 0.05
+                ):
+                    sub_tok = m.group(1)
+                    rest_txt = m.group(2).strip()
+                    st_fmt = sub_tok if len(sub_tok) == 1 else f"{{{sub_tok}}}"
+                    base["text"] = f"${bt}_{st_fmt}$"
+                    base["right"] = max(base["right"], sub_right_o)
+                    base["bottom"] = max(base["bottom"], sub_bot_o)
+                    base["width"] = max(1.0, base["right"] - base["left"])
+                    base["height"] = max(1.0, base["bottom"] - base["top"])
+                    nxt["text"] = rest_txt
+                    nxt["left"] = max(nxt["left"], sub_right_o + 2.0)
+                    nxt["width"] = max(1.0, nxt["right"] - nxt["left"])
+                    break
+
     remove_ids = set()
 
     for j, sc_b in enumerate(boxes):
@@ -2544,6 +3077,11 @@ def enhance_math_ocr_boxes(
 
     # -1. Inline stablede brøker (f.eks. `(1/3, 1/5, 1/5, 2/15, 2/15)`) INNI brede linjebokser!
     math_hits += _detect_inline_fractions_in_boxes(
+        engine, gray, mask, boxes, clf, scale, border_px, ref_h_prep
+    )
+
+    # -0.5. Inline hevet/senket skrift (`A^{-1}`, `PDP^{-1}`, `A^4`, `λ_1`, `λ_2`) INNI brede linjebokser!
+    math_hits += _detect_inline_scripts_in_boxes(
         engine, gray, mask, boxes, clf, scale, border_px, ref_h_prep
     )
 
@@ -2767,7 +3305,7 @@ def enhance_math_ocr_boxes(
 
     # D. Knytt hevet/senket skrift før brøkstrek slik at f.eks. n^2 i nevneren blir `n^2` inni `\frac{1}{n^2}`!
     if math_hits > 0 or force_math_mode:
-        _attach_math_scripts(boxes, ref_h)
+        _attach_math_scripts(boxes, ref_h, mask=mask, scale=scale, border_px=border_px)
 
     # E. Horisontale brøkstreker (\frac{teller}{nevner}) — hopp over streker som allerede er dekket av eksisterende symbolbokser (f.eks. understreken i ≤/≥)!
     frac_hits = _detect_horizontal_fractions(comps, boxes, scale, border_px, ref_h_prep, W, consumed)
@@ -2778,6 +3316,6 @@ def enhance_math_ocr_boxes(
 
     # G. Andre runde scripts (f.eks. eksponent på parentes eller brøk)
     if math_hits > 0 or force_math_mode:
-        _attach_math_scripts(boxes, ref_h)
+        _attach_math_scripts(boxes, ref_h, mask=mask, scale=scale, border_px=border_px)
 
     return boxes, math_hits

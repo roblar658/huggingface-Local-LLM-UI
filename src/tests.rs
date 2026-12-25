@@ -2598,3 +2598,124 @@ img.save(r'{}')
         out.text
     );
 }
+
+#[test]
+fn test_ocr_inline_scripts_greek_lambda_and_norwegian_aa_e2e() {
+    use crate::ocr::{restore_norwegian_diacritics, OcrEngine, OcrMode};
+
+    // 1. Enhetstest: kontekstuell gjenoppretting av det 1-bokstavs norske ordet `å`
+    //    (rører ALDRI variabelen `A` eller engelsk `a`!)
+    let rapid = "2. Finn egenverdiene $λ_1$ og $λ_2$ til A.\n4. Bruk resultatene til a diagonalisere matrisen pa formen A = $PDP^{-1}$, og bruk dette til a regne ut $A^4$.";
+    let win = "2. Finn egenverdiene og til A.\n4. Bruk resultatene til å diagonalisere matrisen på formen A = PDP-1, og bruk dette til å regne ut A4.";
+    let restored = restore_norwegian_diacritics(rapid, win);
+    assert!(
+        restored.contains("til å diagonalisere")
+            && restored.contains("på formen")
+            && restored.contains("til å regne ut")
+            && restored.contains("til A.")
+            && restored.contains("formen A ="),
+        "Norsk `å` skal gjenopprettes kontekstuelt uten å røre variabelen `A`, fikk:\n{}",
+        restored
+    );
+
+    // 2. Live E2E på egenverdi-oppgave (matrise + A^{-1} + λ_1/λ_2 + PDP^{-1} + A^4 + norsk å/ø)
+    let tmp_img = std::env::temp_dir().join("test_ocr_eigenvalue_norwegian_e2e.png");
+    let py_gen = format!(
+        r#"
+from PIL import Image, ImageDraw, ImageFont
+
+f_sans = ImageFont.truetype(r'C:\Windows\Fonts\segoeui.ttf', 20)
+f_math = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 22, index=1)
+f_scr  = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 15, index=1)
+f_big  = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 56, index=1)
+
+img = Image.new('RGB', (780, 340), (252, 252, 252))
+d = ImageDraw.Draw(img)
+d.text((24, 14), 'Gitt matrisen:', fill=(20, 20, 20), font=f_sans)
+d.text((290, 68), 'A =', fill=(20, 20, 20), font=f_math)
+d.text((332, 46), '(', fill=(20, 20, 20), font=f_big)
+d.text((356, 56), '4', fill=(20, 20, 20), font=f_math)
+d.text((394, 56), '1', fill=(20, 20, 20), font=f_math)
+d.text((356, 86), '2', fill=(20, 20, 20), font=f_math)
+d.text((394, 86), '3', fill=(20, 20, 20), font=f_math)
+d.text((414, 46), ')', fill=(20, 20, 20), font=f_big)
+
+d.text((24, 150), 'Oppgaver:', fill=(20, 20, 20), font=f_sans)
+p1 = '1. Finn determinanten det(A) og inversmatrisen '
+d.text((24, 186), p1, fill=(20, 20, 20), font=f_sans)
+x1 = d.textbbox((24, 186), p1, font=f_sans)[2]
+d.text((x1, 184), 'A', fill=(20, 20, 20), font=f_math)
+x1a = d.textbbox((x1, 184), 'A', font=f_math)[2] + 1
+d.text((x1a, 179), '-1', fill=(20, 20, 20), font=f_scr)
+x1b = d.textbbox((x1a, 179), '-1', font=f_scr)[2] + 1
+d.text((x1b, 186), '.', fill=(20, 20, 20), font=f_sans)
+
+p2 = '2. Finn egenverdiene '
+d.text((24, 222), p2, fill=(20, 20, 20), font=f_sans)
+x2 = d.textbbox((24, 222), p2, font=f_sans)[2]
+d.text((x2, 220), 'λ', fill=(20, 20, 20), font=f_math)
+x2a = d.textbbox((x2, 220), 'λ', font=f_math)[2]
+d.text((x2a, 231), '1', fill=(20, 20, 20), font=f_scr)
+x2b = d.textbbox((x2a, 231), '1', font=f_scr)[2] + 6
+d.text((x2b, 222), 'og ', fill=(20, 20, 20), font=f_sans)
+x2c = d.textbbox((x2b, 222), 'og ', font=f_sans)[2]
+d.text((x2c, 220), 'λ', fill=(20, 20, 20), font=f_math)
+x2d = d.textbbox((x2c, 220), 'λ', font=f_math)[2]
+d.text((x2d, 231), '2', fill=(20, 20, 20), font=f_scr)
+x2e = d.textbbox((x2d, 231), '2', font=f_scr)[2] + 6
+d.text((x2e, 222), 'til A.', fill=(20, 20, 20), font=f_sans)
+
+p3 = '3. Bruk resultatene til å diagonalisere på formen A = PDP'
+d.text((24, 258), p3, fill=(20, 20, 20), font=f_sans)
+x3 = d.textbbox((24, 258), p3, font=f_sans)[2] + 1
+d.text((x3, 252), '-1', fill=(20, 20, 20), font=f_scr)
+x3a = d.textbbox((x3, 252), '-1', font=f_scr)[2] + 1
+p3b = ', og regne ut '
+d.text((x3a, 258), p3b, fill=(20, 20, 20), font=f_sans)
+x3b = d.textbbox((x3a, 258), p3b, font=f_sans)[2]
+d.text((x3b, 256), 'A', fill=(20, 20, 20), font=f_math)
+x3c = d.textbbox((x3b, 256), 'A', font=f_math)[2] + 1
+d.text((x3c, 251), '4', fill=(20, 20, 20), font=f_scr)
+x3d = d.textbbox((x3c, 251), '4', font=f_scr)[2] + 1
+d.text((x3d, 258), '.', fill=(20, 20, 20), font=f_sans)
+
+img.save(r'{}')
+"#,
+        tmp_img.display()
+    );
+
+    let ok = std::process::Command::new("python")
+        .arg("-c")
+        .arg(&py_gen)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        return;
+    }
+
+    let out =
+        OcrEngine::recognize_file_with_mode(&tmp_img, OcrMode::AutoHybrid).expect("eigen ocr");
+    let _ = std::fs::remove_file(&tmp_img);
+
+    assert!(
+        out.text.contains(r"\begin{pmatrix}") && out.text.contains(r"4 & 1 \\ 2 & 3"),
+        "Mangler pmatrix A = (4 1 / 2 3):\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("$A^{-1}$") && out.text.contains("$A^4$"),
+        "Mangler hevet skrift A^{{-1}} / A^4:\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("λ_1") && out.text.contains("λ_2") && !out.text.contains('入'),
+        "Mangler gresk λ_1 / λ_2 (eller lekket CJK '入'):\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("til å diagonalisere") && out.text.contains("på formen"),
+        "Norsk 'å' skal bevares i hybrid 2D-fusjon:\n{}",
+        out.text
+    );
+}

@@ -604,6 +604,7 @@ fn contains_rich_math_symbol(s: &str) -> bool {
     s.contains(r"\frac")
         || s.contains(r"\sqrt")
         || s.contains(r"\begin{")
+        || (s.contains('$') && (s.contains('^') || s.contains('_')))
         || s.chars().any(|c| {
             matches!(
                 c,
@@ -757,10 +758,49 @@ fn fold_norwegian_single_char(word: &str) -> String {
 
 /// Gjenoppretter ekte norske ord (`æ, ø, å, Æ, Ø, Å`) fra `win_text` inn i `base`
 /// dersom RapidOCR ble valgt som hovedresultat (f.eks. på tabell/kode/blandet skjermbilde).
+/// Inkluderer også kontekstuell gjenoppretting av det 1-bokstavs norske ordet `å` (`til å`, `for å`, `å regne` ...)
+/// basert på eksakte naboord i `win_text` (rører aldri engelsk `a` eller versal variabel `A`!).
 pub(crate) fn restore_norwegian_diacritics(base: &str, win_text: &str) -> String {
     let mut dict: HashMap<String, String> = HashMap::new();
-    for raw in win_text.split_whitespace() {
-        let clean = raw.trim_matches(|c: char| !c.is_alphabetic());
+    let mut prev_before_aa: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut next_after_aa: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut next_after_aa_cap: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    let win_words: Vec<String> = win_text
+        .split_whitespace()
+        .map(|raw| raw.trim_matches(|c: char| !c.is_alphabetic()).to_string())
+        .filter(|w| !w.is_empty())
+        .collect();
+
+    for (wi, clean) in win_words.iter().enumerate() {
+        if clean == "å" {
+            if wi > 0 {
+                let p = fold_norwegian_single_char(&win_words[wi - 1]).to_lowercase();
+                if p.chars().count() >= 2 {
+                    prev_before_aa.insert(p.clone());
+                    // Også gjenopprett hvis RapidOCR slo sammen f.eks. "til å" -> "tila" eller "for å" -> "fora"
+                    if matches!(p.as_str(), "til" | "for" | "ved" | "med" | "uten") {
+                        dict.insert(format!("{}a", p), format!("{} å", win_words[wi - 1]));
+                    }
+                }
+            }
+            if wi + 1 < win_words.len() {
+                let n = fold_norwegian_single_char(&win_words[wi + 1]).to_lowercase();
+                if n.chars().count() >= 2 {
+                    next_after_aa.insert(n);
+                }
+            }
+            continue;
+        }
+        if clean == "Å" {
+            if wi + 1 < win_words.len() {
+                let n = fold_norwegian_single_char(&win_words[wi + 1]).to_lowercase();
+                if n.chars().count() >= 2 {
+                    next_after_aa_cap.insert(n);
+                }
+            }
+            continue;
+        }
         if clean.chars().count() < 2 || !clean.chars().any(is_norwegian_diacritic) {
             continue;
         }
@@ -773,51 +813,82 @@ pub(crate) fn restore_norwegian_diacritics(base: &str, win_text: &str) -> String
             clean.to_string(),
         );
     }
-    if dict.is_empty() {
+    if dict.is_empty() && prev_before_aa.is_empty() && next_after_aa.is_empty() && next_after_aa_cap.is_empty() {
         return base.to_string();
     }
 
-    let mut out = String::with_capacity(base.len() + 16);
+    // Splitt `base` i ord og skilletegn slik at vi kan sjekke forrige/neste ord for `a` -> `å`
+    let mut tokens: Vec<(bool, &str)> = Vec::new();
     let mut chars = base.char_indices().peekable();
     while let Some((start, ch)) = chars.next() {
-        if ch.is_alphabetic() {
-            let mut end = start + ch.len_utf8();
-            while let Some(&(next_i, next_c)) = chars.peek() {
-                if next_c.is_alphabetic() {
-                    end = next_i + next_c.len_utf8();
-                    chars.next();
-                } else {
-                    break;
-                }
+        let is_alpha = ch.is_alphabetic();
+        let mut end = start + ch.len_utf8();
+        while let Some(&(next_i, next_c)) = chars.peek() {
+            if next_c.is_alphabetic() == is_alpha {
+                end = next_i + next_c.len_utf8();
+                chars.next();
+            } else {
+                break;
             }
-            let word = &base[start..end];
-            if !word.chars().any(is_norwegian_diacritic) {
-                if let Some(restored) = dict.get(&word.to_lowercase()) {
-                    // Bevar stor forbokstav dersom ordet i `base` hadde stor forbokstav
-                    let base_upper = word.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
-                    let rest_upper = restored
-                        .chars()
-                        .next()
-                        .map(|c| c.is_uppercase())
-                        .unwrap_or(false);
-                    if base_upper && !rest_upper {
-                        let mut rc = restored.chars();
-                        if let Some(first) = rc.next() {
-                            for uc in first.to_uppercase() {
-                                out.push(uc);
-                            }
-                            out.push_str(rc.as_str());
-                        }
-                    } else {
-                        out.push_str(restored);
-                    }
-                    continue;
-                }
-            }
-            out.push_str(word);
-        } else {
-            out.push(ch);
         }
+        tokens.push((is_alpha, &base[start..end]));
+    }
+
+    let mut out = String::with_capacity(base.len() + 16);
+    for ti in 0..tokens.len() {
+        let (is_alpha, tok) = tokens[ti];
+        if !is_alpha {
+            out.push_str(tok);
+            continue;
+        }
+        if tok == "a" && (!prev_before_aa.is_empty() || !next_after_aa.is_empty()) {
+            let prev_w = (0..ti)
+                .rev()
+                .find(|&k| tokens[k].0)
+                .map(|k| fold_norwegian_single_char(tokens[k].1).to_lowercase());
+            let next_w = ((ti + 1)..tokens.len())
+                .find(|&k| tokens[k].0)
+                .map(|k| fold_norwegian_single_char(tokens[k].1).to_lowercase());
+            let prev_hit = prev_w.as_ref().map(|p| prev_before_aa.contains(p)).unwrap_or(false);
+            let next_hit = next_w.as_ref().map(|n| next_after_aa.contains(n)).unwrap_or(false);
+            if prev_hit || next_hit {
+                out.push('å');
+                continue;
+            }
+        } else if tok == "A" && !next_after_aa_cap.is_empty() {
+            let next_w = ((ti + 1)..tokens.len())
+                .find(|&k| tokens[k].0)
+                .map(|k| fold_norwegian_single_char(tokens[k].1).to_lowercase());
+            if next_w.as_ref().map(|n| next_after_aa_cap.contains(n)).unwrap_or(false) {
+                out.push('Å');
+                continue;
+            }
+        }
+
+        if !tok.chars().any(is_norwegian_diacritic) {
+            if let Some(restored) = dict.get(&tok.to_lowercase()) {
+                // Bevar stor forbokstav dersom ordet i `base` hadde stor forbokstav
+                let base_upper = tok.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
+                let rest_upper = restored
+                    .chars()
+                    .next()
+                    .map(|c| c.is_uppercase())
+                    .unwrap_or(false);
+                if base_upper && !rest_upper {
+                    let mut rc = restored.chars();
+                    if let Some(first) = rc.next() {
+                        for uc in first.to_uppercase() {
+                            out.push(uc);
+                        }
+                        out.push_str(rc.as_str());
+                    }
+                } else {
+                    out.push_str(restored);
+                }
+                continue;
+            }
+        }
+        out.push_str(tok);
     }
     out
 }

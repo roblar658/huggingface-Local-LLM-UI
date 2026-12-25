@@ -374,6 +374,11 @@ def fix_ocr_numeric_traps(text: str) -> str:
     - 'C:Idev' / 'C:ldev' -> 'C:\\dev' (Windows drive-path backslash)
     - Georgia old-style tall ('ioo', '1oo', 'i00') og intervalluttrykk ('between l and ioo')
     """
+    # 0. Bytt ut isolerte CJK-homoglyfer som PP-OCRv4 av og til leser fra gresk/matte i vestlig tekst
+    #    (f.eks. `入2` -> `λ2`, slik at UI aldri viser en manglende tegn-boks `□`!)
+    if any("A" <= c <= "z" for c in text):
+        text = text.replace("入", "λ").replace("，", ",").replace("：", ":").replace("；", ";")
+
     # 1. Utbedre avkuttet "l be between" -> "will be between"
     text = re.sub(r"(?i)\bl\s+be\s+between\b", "will be between", text)
 
