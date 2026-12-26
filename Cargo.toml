@@ -1,6 +1,6 @@
 [package]
 name = "hf_local_assistant"
-version = "0.2.15"
+version = "0.2.16"
 edition = "2021"
 
 [dependencies]

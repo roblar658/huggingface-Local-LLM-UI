@@ -32,11 +32,11 @@ except Exception:
     cv2 = None
 
 
-# Komplett katalog av vanlige matematiske symboler (78 symboler)
+# Komplett katalog av vanlige matematiske symboler (84 symboler — inkl. flerdimensjonal kalkulus!)
 MATH_SYMBOLS: List[str] = [
-    # Store operatorer (rekker, produkter, integraler, mengder)
-    "∑", "∏", "∫", "∬", "∭", "∮", "⋃", "⋂",
-    # Kalkulus & røtter
+    # Store operatorer (rekker, produkter, integraler inkl. linje-/flate-/volumintegraler, mengder)
+    "∑", "∏", "∫", "∬", "∭", "∮", "∯", "∰", "⋃", "⋂",
+    # Kalkulus, vektoranalyse & røtter
     "√", "∂", "∇", "∞",
     # Relasjoner & ulikheter
     "≤", "≥", "⩽", "⩾", "≠", "≈", "≡", "∼", "≃", "≅", "∝", "≪", "≫",
@@ -48,15 +48,15 @@ MATH_SYMBOLS: List[str] = [
     "∈", "∉", "⊂", "⊃", "⊆", "⊇", "∪", "∩", "∅",
     # Tallmengder (tavlefet / blackboard bold)
     "ℝ", "ℤ", "ℕ", "ℚ", "ℂ",
-    # Geometri
+    # Geometri & vinkler (dobbel norm `‖` detekteres geometrisk fra to sidestilte `|`, så den aldri kolliderer med `i`)
     "⊥", "∥", "∠",
-    # Greske små bokstaver
-    "α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "λ", "μ", "ξ", "π", "ρ", "σ", "τ", "φ", "χ", "ψ", "ω",
+    # Greske små bokstaver (inkl. ϕ = \varphi for kulekoordinater!)
+    "α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "λ", "μ", "ξ", "π", "ρ", "σ", "τ", "φ", "ϕ", "χ", "ψ", "ω",
     # Greske store bokstaver
     "Γ", "Δ", "Θ", "Λ", "Ξ", "Π", "Σ", "Φ", "Ψ", "Ω",
 ]
 
-BIG_OPERATORS = {"∑", "∏", "∫", "∬", "∭", "∮", "⋃", "⋂"}
+BIG_OPERATORS = {"∑", "∏", "∫", "∬", "∭", "∮", "∯", "∰", "⋃", "⋂"}
 
 ASCII_CONFUSABLES: List[str] = (
     list("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
@@ -304,19 +304,32 @@ class MathSymbolClassifier:
                 crop = _render_char_binary(sym, font)
                 if crop is None:
                     continue
-                feat = extract_glyph_features(crop)
-                if feat is None:
-                    continue
-                b_vec, h_vec, lar, _, holes, ncc = feat
-                if any(float(np.dot(b_vec, prev)) > 0.988 for prev in seen_for_sym):
-                    continue
-                seen_for_sym.append(b_vec)
-                m_labels.append(sym)
-                m_blurs.append(b_vec)
-                m_hogs.append(h_vec)
-                m_ars.append(lar)
-                m_holes.append(holes)
-                m_nccs.append(ncc)
+                variants = [crop]
+                # Legg til skråstilt (~16° KaTeX/LaTeX Computer Modern) variant for alle integraltyper!
+                if kind == "math" and sym in ("∫", "∬", "∭", "∮", "∯", "∰"):
+                    ch_h, ch_w = crop.shape[:2]
+                    shear = 0.28
+                    extra_w = int(math.ceil(ch_h * shear)) + 4
+                    M = np.array([[1.0, -shear, float(extra_w - 2)], [0.0, 1.0, 0.0]], dtype=np.float32)
+                    warped = cv2.warpAffine(crop, M, (ch_w + extra_w, ch_h), flags=cv2.INTER_LINEAR, borderValue=0)
+                    wmask = (warped > 96).astype(np.uint8) * 255
+                    ys_w, xs_w = np.where(wmask > 0)
+                    if len(xs_w) >= 8:
+                        variants.append(wmask[int(ys_w.min()):int(ys_w.max()) + 1, int(xs_w.min()):int(xs_w.max()) + 1])
+                for var_crop in variants:
+                    feat = extract_glyph_features(var_crop)
+                    if feat is None:
+                        continue
+                    b_vec, h_vec, lar, _, holes, ncc = feat
+                    if any(float(np.dot(b_vec, prev)) > 0.988 for prev in seen_for_sym):
+                        continue
+                    seen_for_sym.append(b_vec)
+                    m_labels.append(sym)
+                    m_blurs.append(b_vec)
+                    m_hogs.append(h_vec)
+                    m_ars.append(lar)
+                    m_holes.append(holes)
+                    m_nccs.append(ncc)
 
         a_labels, a_blurs, a_hogs, a_ars, a_holes, a_nccs = [], [], [], [], [], []
         for ch in ASCII_CONFUSABLES:
@@ -895,6 +908,538 @@ def _recognize_small_math_crop_fallback(
     return txt
 
 
+_MATH_UNICODE_TO_LATEX: Dict[str, str] = {
+    "∇": r"\nabla",
+    "∂": r"\partial",
+    "×": r"\times",
+    "·": r"\cdot",
+    "Δ": r"\Delta",
+    "∞": r"\infty",
+    "±": r"\pm",
+    "∓": r"\mp",
+    "≤": r"\le",
+    "≥": r"\ge",
+    "≠": r"\ne",
+    "≈": r"\approx",
+    "≡": r"\equiv",
+    "∈": r"\in",
+    "∉": r"\notin",
+    "⊂": r"\subset",
+    "⊆": r"\subseteq",
+    "⊃": r"\supset",
+    "⊇": r"\supseteq",
+    "→": r"\to",
+    "⇒": r"\Rightarrow",
+    "⇔": r"\Leftrightarrow",
+    "∀": r"\forall",
+    "∃": r"\exists",
+    "ℝ": r"\mathbb{R}",
+    "ℤ": r"\mathbb{Z}",
+    "ℕ": r"\mathbb{N}",
+    "ℚ": r"\mathbb{Q}",
+    "ℂ": r"\mathbb{C}",
+    "‖": r"\|",
+    "⊥": r"\perp",
+    "∥": r"\parallel",
+    "∝": r"\propto",
+    "∅": r"\emptyset",
+    "α": r"\alpha",
+    "β": r"\beta",
+    "γ": r"\gamma",
+    "δ": r"\delta",
+    "ε": r"\varepsilon",
+    "ζ": r"\zeta",
+    "η": r"\eta",
+    "θ": r"\theta",
+    "κ": r"\kappa",
+    "λ": r"\lambda",
+    "μ": r"\mu",
+    "ν": r"\nu",
+    "ξ": r"\xi",
+    "π": r"\pi",
+    "ρ": r"\rho",
+    "σ": r"\sigma",
+    "τ": r"\tau",
+    "φ": r"\varphi",
+    "ϕ": r"\phi",
+    "χ": r"\chi",
+    "ψ": r"\psi",
+    "ω": r"\omega",
+    "Γ": r"\Gamma",
+    "Θ": r"\Theta",
+    "Λ": r"\Lambda",
+    "Ξ": r"\Xi",
+    "Π": r"\Pi",
+    "Σ": r"\Sigma",
+    "Φ": r"\Phi",
+    "Ψ": r"\Psi",
+    "Ω": r"\Omega",
+}
+
+
+def _math_sym_to_latex(sym: str) -> str:
+    return _MATH_UNICODE_TO_LATEX.get(sym, sym)
+
+
+def _is_plus_sign_crop(bin_crop: np.ndarray) -> bool:
+    """Returnerer True hvis binærutklippet er et rent '+'-tegn (horisontal + vertikal midtstang)."""
+    if bin_crop is None or bin_crop.size == 0:
+        return False
+    fg = bin_crop > 0
+    h, w = fg.shape[:2]
+    if h < 7 or w < 7:
+        return False
+    ar = float(w) / max(1.0, float(h))
+    if not (0.72 <= ar <= 1.38):
+        return False
+    fill = float(fg.mean())
+    if not (0.14 <= fill <= 0.52):
+        return False
+    holes, ncc = _count_holes_and_ccs((fg.astype(np.uint8) * 255))
+    if holes != 0 or ncc != 1:
+        return False
+    r0, r1 = int(h * 0.35), max(int(h * 0.35) + 1, int(h * 0.65))
+    c0, c1 = int(w * 0.35), max(int(w * 0.35) + 1, int(w * 0.65))
+    mid_row_cov = float(fg[r0:r1, :].any(axis=0).mean())
+    mid_col_cov = float(fg[:, c0:c1].any(axis=1).mean())
+    if mid_row_cov < 0.85 or mid_col_cov < 0.85:
+        return False
+    # Alle 4 hjørner må være nesten tomme (skiller '+' fra '×', 'H', '0', 't')
+    qh, qw = max(1, int(h * 0.30)), max(1, int(w * 0.30))
+    corners = (
+        float(fg[:qh, :qw].mean()),
+        float(fg[:qh, -qw:].mean()),
+        float(fg[-qh:, :qw].mean()),
+        float(fg[-qh:, -qw:].mean()),
+    )
+    return max(corners) <= 0.14
+
+
+def _classify_overhead_accent(
+    accent_crop: np.ndarray,
+    base_w: int,
+    base_h: int,
+) -> Optional[str]:
+    """
+    Klassifiserer vektor-/enhetsvektor-aksent rett over en matematisk variabel:
+      - 'vec': høyrepil (\\vec{F}, \\vec{r}, \\vec{S}, \\vec{n})
+      - 'hat': enhetsvektor-hatt (\\hat{i}, \\hat{j}, \\hat{k}, \\hat{n})
+      - 'bar': flat overstrek (\\bar{x})
+    Avviser alltid vanlig prikk over 'i'/'j' og norske boller ('å').
+    """
+    if accent_crop is None or accent_crop.size == 0:
+        return None
+    fg = accent_crop > 0
+    h, w = fg.shape[:2]
+    if w < 5 or h < 2:
+        return None
+    ar = float(w) / max(1.0, float(h))
+    fill = float(fg.mean())
+    holes, _ = _count_holes_and_ccs((fg.astype(np.uint8) * 255))
+    # Avvis ring (bolle i 'å') og rund prikk over 'i'/'j'
+    if holes >= 1:
+        return None
+    if ar < 1.32 and fill >= 0.42:
+        return None
+    if h > max(8, int(base_h * 0.74)):
+        return None
+    if w < max(5, int(base_w * 0.38)):
+        return None
+
+    # 1. Høyrepil `\vec`: bredere enn høy, venstre side er tynn horisontal strek mens høyre tredjedel har pilhode
+    if ar >= 1.50 and w >= max(7, int(base_w * 0.48)):
+        l_end = max(1, int(round(w * 0.38)))
+        r_start = min(w - 1, int(round(w * 0.62)))
+        left_fg = fg[:, :l_end]
+        right_fg = fg[:, r_start:]
+        lys, _ = np.where(left_fg)
+        rys, _ = np.where(right_fg)
+        if len(lys) > 0 and len(rys) > 0:
+            left_h = int(lys.max() - lys.min() + 1)
+            right_h = int(rys.max() - rys.min() + 1)
+            left_mass = float(left_fg.mean())
+            right_mass = float(right_fg.mean())
+            if (right_h >= left_h + 2 and right_h >= int(h * 0.72)) or (
+                right_h > left_h and right_mass >= left_mass * 1.18
+            ):
+                return "vec"
+
+    # 2. Enhetsvektor-hatt `\hat`: omvendt V (smal topp i midten, bred bunn med tomt midtparti nede)
+    if 1.15 <= ar <= 3.6 and 0.16 <= fill <= 0.68 and h >= 3:
+        t_end = max(1, int(round(h * 0.45)))
+        b_start = min(h - 1, int(round(h * 0.55)))
+        _, txs = np.where(fg[:t_end, :])
+        _, bxs = np.where(fg[b_start:, :])
+        if len(txs) > 0 and len(bxs) > 0:
+            top_cx = float(txs.mean()) / max(1.0, float(w - 1))
+            top_span = float(txs.max() - txs.min() + 1) / max(1.0, float(w))
+            bot_span = float(bxs.max() - bxs.min() + 1) / max(1.0, float(w))
+            bot_mid_fill = float(fg[b_start:, int(w * 0.34):max(int(w * 0.34) + 1, int(w * 0.66))].mean())
+            if 0.32 <= top_cx <= 0.68 and top_span <= 0.62 and bot_span >= 0.72 and bot_mid_fill <= 0.25:
+                return "hat"
+
+    # 3. Overstrek `\bar`: solid flat horisontal strek bred nok over basen
+    if ar >= 2.6 and fill >= 0.72 and w >= max(8, int(base_w * 0.58)) and h <= max(4, int(base_h * 0.24)):
+        return "bar"
+
+    return None
+
+
+def _is_centered_cdot_cc(
+    c: dict,
+    eq_cy: float,
+    eq_bot: float,
+    ref_h_prep: float,
+) -> bool:
+    """
+    Oppdager midtstilt prikkprodukt `·` (`\\cdot`) — tydelig hevet over grunnlinjen
+    slik at vanlig punktum `.` eller komma `,` på grunnlinjen ALDRI mistolkes som `\\cdot`!
+    """
+    w = float(c["w"])
+    h = float(c["h"])
+    if w < 2.0 or h < 2.0:
+        return False
+    if w > ref_h_prep * 0.44 or h > ref_h_prep * 0.44:
+        return False
+    ar = w / max(1.0, h)
+    if not (0.55 <= ar <= 1.85):
+        return False
+    if float(c.get("fill", 0.0)) < 0.36:
+        return False
+    if abs(float(c["cy"]) - eq_cy) > ref_h_prep * 0.50:
+        return False
+    if float(c["y1"]) > eq_bot - ref_h_prep * 0.12:
+        return False
+    return True
+
+
+def _recognize_math_expression_ccs(
+    ccs: List[dict],
+    gray: np.ndarray,
+    mask: np.ndarray,
+    engine,
+    clf: MathSymbolClassifier,
+    ref_h_prep: float,
+    prefer_digits: bool = False,
+    is_domain_only: bool = False,
+) -> str:
+    """
+    Gjenkjenner korte sammensatte matteuttrykk for integral-grenser og brøktellere/-nevnere:
+    f.eks. `\\partial S`, `\\partial E`, `\\partial \\Omega`, `\\partial f`, `\\partial^2 f`,
+    `\\partial x^2`, `1-x-y`, `2\\pi`, `-\\infty`, `\\vec{r}`, `0`, `1`, `y`.
+    """
+    if not ccs or cv2 is None:
+        return ""
+
+    ordered = sorted(ccs, key=lambda c: c["x0"])
+    # Grupper vertikalt overlappende CCs (f.eks. `i`/`j` med prikk, `=` med 2 streker, `\vec{r}` med pil over)
+    clusters: List[List[dict]] = []
+    for c in ordered:
+        attached = False
+        for cl in reversed(clusters):
+            cl_x0 = min(x["x0"] for x in cl)
+            cl_x1 = max(x["x1"] for x in cl)
+            ov_x = min(c["x1"], cl_x1) - max(c["x0"], cl_x0)
+            min_w = max(1, min(c["w"], cl_x1 - cl_x0))
+            if ov_x >= min_w * 0.42 and (max(c["x1"], cl_x1) - min(c["x0"], cl_x0)) <= max(ref_h_prep * 1.6, 22):
+                cl.append(c)
+                attached = True
+                break
+            if c["x0"] - cl_x1 > max(ref_h_prep * 0.5, 10):
+                break
+        if not attached:
+            clusters.append([c])
+
+    if not clusters:
+        return ""
+
+    # Beregn lokal grunnlinje for eksponent-deteksjon (f.eks. `\partial^2 f`, `x^2`)
+    cl_boxes = []
+    for cl in clusters:
+        x0 = min(x["x0"] for x in cl)
+        y0 = min(x["y0"] for x in cl)
+        x1 = max(x["x1"] for x in cl)
+        y1 = max(x["y1"] for x in cl)
+        cl_boxes.append({"ccs": cl, "x0": x0, "y0": y0, "x1": x1, "y1": y1, "w": x1 - x0, "h": y1 - y0, "cy": 0.5 * (y0 + y1)})
+
+    tall_hs = [b["h"] for b in cl_boxes if b["h"] >= max(6, int(ref_h_prep * 0.30))]
+    loc_h = float(_median(tall_hs)) if tall_hs else max(8.0, ref_h_prep * 0.70)
+    # Bruk nedre kvartil av høye tegn til grunnlinje slik at tegn med underheng (`y`, `g`, `p`, `q`) ikke drar grunnlinjen ned!
+    base_bots = [float(b["y1"]) for b in cl_boxes if b["h"] >= loc_h * 0.65]
+    loc_bot = float(np.percentile(base_bots, 35)) if base_bots else float(max(b["y1"] for b in cl_boxes))
+
+    # Kjerne-mattesymboler som er vanlige i grenser og partielle deriverte
+    expr_math_syms = {
+        "∂", "∇", "∞", "π", "θ", "φ", "ϕ", "ρ", "Ω", "Σ", "Δ", "Γ", "Φ", "Ψ", "Λ",
+        "α", "β", "γ", "δ", "ε", "η", "λ", "μ", "ν", "ξ", "σ", "τ", "χ", "ψ", "ω",
+        "×", "±", "∓", "≤", "≥", "≠", "≈", "∈", "ℝ", "ℤ", "ℕ", "ℂ", "→",
+    }
+
+    def _rec_single_cluster(cb: dict, allow_digits_bias: bool) -> str:
+        x0, y0, x1, y1 = cb["x0"], cb["y0"], cb["x1"], cb["y1"]
+        w, h = cb["w"], cb["h"]
+        sub_m = mask[y0:y1, x0:x1]
+        if sub_m.size == 0:
+            return ""
+
+        # 1. Minus, pluss, likhetstegn, parenteser
+        if len(cb["ccs"]) == 1 and h <= max(6, int(loc_h * 0.32)) and (float(w) / max(1.0, float(h))) >= 1.9 and float((sub_m > 0).mean()) >= 0.55:
+            return "-"
+        if _is_plus_sign_crop(sub_m):
+            return "+"
+        if len(cb["ccs"]) == 2 and _is_equals_sign_crop(sub_m):
+            return "="
+        if len(cb["ccs"]) == 1 and h >= max(10, int(loc_h * 0.85)) and w <= h * 0.48:
+            d_ch = _classify_delimiter_crop(sub_m)
+            if d_ch in ("(", ")", "[", "]"):
+                return d_ch
+
+        # 2. Overliggende vektor-aksent (`\vec`, `\hat`, `\bar`)
+        if len(cb["ccs"]) == 2:
+            top_c, bot_c = sorted(cb["ccs"], key=lambda x: x["y0"])
+            if top_c["y1"] <= bot_c["y0"] + 3 and top_c["h"] <= bot_c["h"] * 0.55:
+                acc_crop = mask[top_c["y0"]:top_c["y1"], top_c["x0"]:top_c["x1"]]
+                acc = _classify_overhead_accent(acc_crop, bot_c["w"], bot_c["h"])
+                if acc is not None:
+                    base_cb = {
+                        "ccs": [bot_c],
+                        "x0": bot_c["x0"],
+                        "y0": bot_c["y0"],
+                        "x1": bot_c["x1"],
+                        "y1": bot_c["y1"],
+                        "w": bot_c["w"],
+                        "h": bot_c["h"],
+                        "cy": bot_c["cy"],
+                    }
+                    b_str = _rec_single_cluster(base_cb, allow_digits_bias=False)
+                    if b_str:
+                        if acc == "hat" and b_str in ("l", "1", "|", "I"):
+                            b_str = "i"
+                        return f"\\{acc}{{{b_str}}}"
+
+        # 3. Mattesymbol-klassifisering (`∂`, `∇`, `∞`, greske bokstaver ...)
+        m_res = clf.classify(
+            sub_m,
+            allowed_symbols=expr_math_syms,
+            min_score=0.67,
+            min_margin=0.045,
+            in_math_context=True,
+        )
+        if m_res is not None:
+            return _math_sym_to_latex(m_res[0])
+
+        # 4. RapidOCR + multi-font fallback (kjør RapidOCR FØR kursiv-x-sjekk slik at ekte 'z' aldri overstyres til 'x'!)
+        crop = _prep_crop_for_rapid_recognizer(gray, x0, y0, x1, y1)
+        try:
+            rec, _ = engine.text_recognizer([crop])
+            rt, rs = rec[0] if rec else ("", 0.0)
+        except Exception:
+            rt, rs = "", 0.0
+        rt_s = unicodedata.normalize("NFKC", str(rt or "")).strip()
+        rt_s = rt_s.replace("＋", "+").replace("－", "-").replace("＝", "=").replace("，", ",")
+        rs_f = float(rs or 0.0)
+
+        # 4b. Sjekk berørende `∂x`/`∂y`/`∂z`/`∂f`/`∂P`/`∂Q` (f.eks. når liten `∂` berører `y` og leses som `'ay'`/`'6y'`/`'oy'`)!
+        if (
+            len(cb["ccs"]) == 1
+            and w >= max(14, int(h * 0.90))
+            and (
+                (len(rt_s) == 2 and rt_s[0] in ("a", "o", "0", "6", "d", "a", "8", "e") and rt_s[1].isalpha())
+                or (rs_f < 0.65 and w >= int(h * 1.05))
+            )
+        ):
+            col_sum = (sub_m > 0).sum(axis=0)
+            v_lo = max(3, int(round(w * 0.34)))
+            v_hi = min(w - 4, int(round(w * 0.64)))
+            if v_hi > v_lo:
+                v_min_idx = v_lo + int(np.argmin(col_sum[v_lo:v_hi]))
+                for split_x in (v_min_idx, min(w - 3, v_min_idx + 1)):
+                    if split_x < 4 or split_x >= w - 3:
+                        continue
+                    left_p = sub_m[:, :split_x]
+                    right_p = sub_m[:, split_x:]
+                    lys, lxs = np.where(left_p > 0)
+                    rys, rxs = np.where(right_p > 0)
+                    if len(lxs) >= 10 and len(rxs) >= 8:
+                        l_crop = left_p[int(lys.min()):int(lys.max()) + 1, int(lxs.min()):int(lxs.max()) + 1]
+                        p_res = clf.classify(l_crop, allowed_symbols={"∂"}, min_score=0.65, min_margin=0.035, in_math_context=True)
+                        if p_res is not None:
+                            rx0_loc = x0 + split_x + int(rxs.min())
+                            ry0_loc = y0 + int(rys.min())
+                            rx1_loc = x0 + split_x + int(rxs.max()) + 1
+                            ry1_loc = y0 + int(rys.max()) + 1
+                            rcrop = _prep_crop_for_rapid_recognizer(gray, rx0_loc, ry0_loc, rx1_loc, ry1_loc)
+                            try:
+                                rrec, _ = engine.text_recognizer([rcrop])
+                                rrt, rrs = rrec[0] if rrec else ("", 0.0)
+                            except Exception:
+                                rrt, rrs = "", 0.0
+                            rrt_s = unicodedata.normalize("NFKC", str(rrt or "")).strip(".,;:'\"`")
+                            if not rrt_s or float(rrs or 0.0) < 0.25:
+                                rrt_s = _recognize_small_math_crop_fallback(
+                                    rrt_s, float(rrs or 0.0), right_p[int(rys.min()):int(rys.max()) + 1, int(rxs.min()):int(rxs.max()) + 1], clf, prefer_digits=False
+                                ).strip(".,;:'\"`")
+                            if not rrt_s and len(rt_s) == 2 and rt_s[1].isalpha():
+                                rrt_s = rt_s[1]
+                            if rrt_s:
+                                return f"\\partial {rrt_s}"
+
+        if len(rt_s) == 1 and rt_s in "xyztfghuvwPQREDSCVabnmkij" and rs_f >= 0.20:
+            if not is_domain_only and rt_s in ("c", "C") and _is_italic_math_x_crop(sub_m):
+                return "x"
+            return rt_s
+        if not is_domain_only and len(cb["ccs"]) == 1 and (not rt_s or rt_s in ("c", "C", "x", "X") or rs_f < 0.40) and _is_italic_math_x_crop(sub_m):
+            xz_chk = clf.classify_ascii_char(sub_m, allowed_chars={"x", "z", "Z"}, min_score=0.65)
+            if xz_chk is None or xz_chk[0] == "x":
+                return "x"
+        out = _recognize_small_math_crop_fallback(rt_s, rs_f, sub_m, clf, prefer_digits=allow_digits_bias).strip(".,;:'\"`")
+        if not is_domain_only and out in ("c", "C") and _is_italic_math_x_crop(sub_m):
+            return "x"
+        return out
+
+    tokens: List[str] = []
+    idx = 0
+    while idx < len(cl_boxes):
+        cb = cl_boxes[idx]
+        # Et vanlig horisontalt minustegn (`-`) inni f.eks. `1-x-y` skal ALDRI bli tolket som eksponent!
+        cb_is_minus = (
+            len(cb["ccs"]) == 1
+            and cb["h"] <= max(6, int(loc_h * 0.34))
+            and (float(cb["w"]) / max(1.0, float(cb["h"]))) >= 1.8
+            and float((mask[cb["y0"]:cb["y1"], cb["x0"]:cb["x1"]] > 0).mean()) >= 0.52
+        )
+        # Sjekk hevet eksponent inni uttrykket (f.eks. `\partial^2 f`, `x^2`, `r^2`)
+        is_sup = (
+            not cb_is_minus
+            and bool(tokens)
+            and tokens[-1] not in ("-", "+", "=", "(", ",")
+            and cb["h"] <= loc_h * 0.78
+            and float(cb["y1"]) <= loc_bot - loc_h * 0.24
+            and float(cb["cy"]) <= (loc_bot - loc_h * 0.50)
+        )
+        if is_sup:
+            sup_parts = []
+            while idx < len(cl_boxes):
+                scb = cl_boxes[idx]
+                if scb["h"] <= loc_h * 0.80 and float(scb["y1"]) <= loc_bot - loc_h * 0.22:
+                    st = _rec_single_cluster(scb, allow_digits_bias=True)
+                    if st:
+                        sup_parts.append(st)
+                    idx += 1
+                else:
+                    break
+            sup_str = "".join(sup_parts)
+            if sup_str:
+                sup_fmt = sup_str if len(sup_str) == 1 else f"{{{sup_str}}}"
+                tokens[-1] = f"{tokens[-1]}^{sup_fmt}"
+            continue
+
+        # Sjekk om det er komma inni f.eks. `\partial(x,y)`
+        if len(cb["ccs"]) == 1 and cb["h"] <= loc_h * 0.42 and cb["w"] <= loc_h * 0.35 and float(cb["y1"]) >= loc_bot - loc_h * 0.15:
+            tokens.append("," if cb["h"] >= cb["w"] * 1.05 else ".")
+            idx += 1
+            continue
+
+        tok = _rec_single_cluster(cb, allow_digits_bias=(prefer_digits and len(cl_boxes) == 1))
+        if tok:
+            tokens.append(tok)
+        idx += 1
+
+    # Sett sammen med riktig mellomrom etter LaTeX-kommandoer (f.eks. `\partial x`, `\partial S`, `\partial^2 f`)
+    out = ""
+    for tok in tokens:
+        if not out:
+            out = tok
+        elif out.endswith("\\") or (re.search(r"\\[A-Za-z]+$", out) and re.match(r"^[A-Za-z]", tok)):
+            out += " " + tok
+        elif re.search(r"\\partial\^\S+$", out) and re.match(r"^[A-Za-z\\]", tok):
+            out += " " + tok
+        else:
+            out += tok
+    return out.strip()
+
+
+def _recognize_fraction_part_with_math(
+    raw_txt: str,
+    raw_sc: float,
+    m_crop: np.ndarray,
+    gray: np.ndarray,
+    clf: MathSymbolClassifier,
+    engine,
+    bx0: int,
+    by0: int,
+    rect: Tuple[int, int, int, int],
+) -> str:
+    """
+    Gjenkjenner teller/nevner i en inline eller display brøk — støtter både rene tall (`1/3`, `2/15`)
+    og flerdimensjonale partielle deriverte (`\\partial f`, `\\partial^2 f`, `\\partial x^2`, `\\partial Q`)!
+    """
+    txt = unicodedata.normalize("NFKC", str(raw_txt or "")).strip()
+    txt = txt.replace("＋", "+").replace("－", "-").replace("＝", "=").replace("，", ",")
+    if txt and txt.isdigit() and raw_sc >= 0.40:
+        return txt
+
+    if cv2 is not None and m_crop is not None and m_crop.size > 0 and clf.ready:
+        fg = (m_crop > 0).astype(np.uint8) * 255
+        nl, _, st, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
+        rx0, ry0, rx1, ry1 = rect
+        sub_ccs = []
+        for i in range(1, nl):
+            lx, ly, lw, lh, area = [int(st[i, k]) for k in range(5)]
+            if area < 4:
+                continue
+            sub_ccs.append(
+                {
+                    "x0": bx0 + rx0 + lx,
+                    "y0": by0 + ry0 + ly,
+                    "x1": bx0 + rx0 + lx + lw,
+                    "y1": by0 + ry0 + ly + lh,
+                    "w": lw,
+                    "h": lh,
+                    "cx": bx0 + rx0 + lx + 0.5 * lw,
+                    "cy": by0 + ry0 + ly + 0.5 * lh,
+                    "area": area,
+                    "fill": float(area) / max(1.0, float(lw * lh)),
+                }
+            )
+        if sub_ccs:
+            part_h = float(max(c["y1"] for c in sub_ccs) - min(c["y0"] for c in sub_ccs))
+            has_math_sym = False
+            has_sup = False
+            max_y1 = max(c["y1"] for c in sub_ccs)
+            for c in sub_ccs:
+                cm = fg[c["y0"] - (by0 + ry0):c["y1"] - (by0 + ry0), c["x0"] - (bx0 + rx0):c["x1"] - (bx0 + rx0)]
+                res = clf.classify(
+                    cm,
+                    allowed_symbols={"∂", "∇", "∞", "π", "θ", "φ", "ϕ", "ρ", "Ω", "Δ", "α", "β", "γ", "λ", "μ", "σ", "ω"},
+                    min_score=0.72,
+                    min_margin=0.042,
+                    in_math_context=True,
+                )
+                if res is not None:
+                    has_math_sym = True
+                if len(sub_ccs) >= 2 and c["h"] <= part_h * 0.68 and c["y1"] <= max_y1 - part_h * 0.24:
+                    has_sup = True
+            if has_math_sym or has_sup or len(sub_ccs) >= 2 and (not txt or raw_sc < 0.72):
+                # Lag midlertidig full-bilde maske-referanse via `gray` eller bruk lokal slice
+                full_mask_h, full_mask_w = gray.shape[:2]
+                local_mask = np.zeros((full_mask_h, full_mask_w), dtype=np.uint8)
+                local_mask[by0 + ry0:by0 + ry1, bx0 + rx0:bx0 + rx1] = fg
+                expr = _recognize_math_expression_ccs(
+                    sub_ccs,
+                    gray,
+                    local_mask,
+                    engine,
+                    clf,
+                    max(10.0, part_h),
+                    prefer_digits=(len(sub_ccs) == 1 and not has_math_sym),
+                )
+                if expr:
+                    return expr
+
+    return _recognize_small_math_crop_fallback(raw_txt, raw_sc, m_crop, clf, prefer_digits=True)
+
+
 def _detect_inline_fractions_in_boxes(
     engine,
     gray: np.ndarray,
@@ -1104,8 +1649,41 @@ def _detect_inline_fractions_in_boxes(
         for c in ccs:
             if c["id"] in used_cc_ids:
                 continue
-            # Komma inni brøklisten eller punktum/komma rett etter avsluttende parentes/brøk
+            # Komma, `+` eller `-` inni brøklisten eller punktum/komma rett etter avsluttende parentes/brøk
             if zone_min_x <= c["cx"] <= zone_max_x:
+                sub_op = (labels_l[c["y0"]:c["y1"], c["x0"]:c["x1"]] == c["label"]).astype(np.uint8) * 255
+                if _is_plus_sign_crop(sub_op) and abs(c["cy"] - avg_bar_cy) <= ref_h_prep * 0.45:
+                    used_cc_ids.add(c["id"])
+                    locked_tokens.append(
+                        {
+                            "kind": "op",
+                            "text": " + ",
+                            "x0": c["x0"],
+                            "y0": c["y0"],
+                            "x1": c["x1"],
+                            "y1": c["y1"],
+                        }
+                    )
+                    continue
+                if (
+                    c["h"] <= max(6, int(round(ref_h_prep * 0.24)))
+                    and c["w"] >= max(6, int(round(ref_h_prep * 0.24)))
+                    and (float(c["w"]) / max(1.0, float(c["h"]))) >= 2.0
+                    and c["fill"] >= 0.60
+                    and abs(c["cy"] - avg_bar_cy) <= ref_h_prep * 0.35
+                ):
+                    used_cc_ids.add(c["id"])
+                    locked_tokens.append(
+                        {
+                            "kind": "op",
+                            "text": " - ",
+                            "x0": c["x0"],
+                            "y0": c["y0"],
+                            "x1": c["x1"],
+                            "y1": c["y1"],
+                        }
+                    )
+                    continue
                 if c["h"] <= bh * 0.45 and c["w"] <= bh * 0.35 and c["cy"] >= avg_bar_cy - 2.0:
                     used_cc_ids.add(c["id"])
                     locked_tokens.append(
@@ -1209,9 +1787,9 @@ def _detect_inline_fractions_in_boxes(
                 sc_f = 0.0
             tok = rep_tokens_list[rep_idx][4][ti]
             if kind == "num":
-                tok["num_txt"] = _recognize_small_math_crop_fallback(raw_txt, sc_f, m_crop, clf, prefer_digits=True)
+                tok["num_txt"] = _recognize_fraction_part_with_math(raw_txt, sc_f, m_crop, gray, clf, engine, rep_tokens_list[rep_idx][1], rep_tokens_list[rep_idx][2], tok["num_rect"])
             elif kind == "den":
-                tok["den_txt"] = _recognize_small_math_crop_fallback(raw_txt, sc_f, m_crop, clf, prefer_digits=True)
+                tok["den_txt"] = _recognize_fraction_part_with_math(raw_txt, sc_f, m_crop, gray, clf, engine, rep_tokens_list[rep_idx][1], rep_tokens_list[rep_idx][2], tok["den_rect"])
             else:
                 txt = unicodedata.normalize("NFKC", str(raw_txt or "")).strip()
                 txt = txt.replace("＋", "+").replace("－", "-").replace("＝", "=").replace("，", ",")
@@ -1258,6 +1836,8 @@ def _detect_inline_fractions_in_boxes(
                     parts.append(f"\\frac{{{nt}}}{{{dt}}}")
                     has_frac_in_grp = True
                 elif g["kind"] == "delim":
+                    parts.append(g["text"])
+                elif g["kind"] == "op":
                     parts.append(g["text"])
                 elif g["kind"] == "punct":
                     parts.append(g["text"] + " ")
@@ -1389,6 +1969,100 @@ def _detect_matrices_and_tall_delimiters(
                 in_comp_indices.append(ci)
 
         if len(in_ccs) < 2:
+            continue
+
+        # 2b. Sjekk om innsiden inneholder horisontale brøkstreker (f.eks. `(∂Q/∂x - ∂P/∂y)` eller `∇f = (∂f/∂x, ∂f/∂y, ∂f/∂z)`).
+        #     Det er IKKE en 2-rads matrise, men et parentesuttrykk med brøker!
+        has_interior_frac_bar = False
+        for bc in in_ccs:
+            if (
+                bc["h"] <= max(6, int(round(ref_h_prep * 0.26)))
+                and bc["w"] >= max(10, int(round(ref_h_prep * 0.35)))
+                and (float(bc["w"]) / max(1.0, float(bc["h"]))) >= 2.2
+                and bc["fill"] >= 0.65
+            ):
+                has_abv = any(
+                    o is not bc
+                    and min(o["x1"], bc["x1"] + 4) - max(o["x0"], bc["x0"] - 4) >= o["w"] * 0.45
+                    and o["y1"] <= bc["y0"] + 2
+                    and (bc["y0"] - o["y1"]) <= ref_h_prep * 0.85
+                    for o in in_ccs
+                )
+                has_blw = any(
+                    o is not bc
+                    and min(o["x1"], bc["x1"] + 4) - max(o["x0"], bc["x0"] - 4) >= o["w"] * 0.45
+                    and o["y0"] >= bc["y1"] - 2
+                    and (o["y0"] - bc["y1"]) <= ref_h_prep * 0.85
+                    for o in in_ccs
+                )
+                if has_abv and has_blw:
+                    has_interior_frac_bar = True
+                    break
+
+        if has_interior_frac_bar:
+            mat_cy_f = 0.5 * (my0 + my1)
+            mat_h_f = float(my1 - my0)
+            # Hvis det finnes et høyt integraltegn på samme rad (f.eks. Greens teorem!), la `_detect_display_big_op_equations` ta hele ligningen!
+            has_big_op_on_row = False
+            for ci_chk, c_chk in enumerate(comps):
+                if ci_chk in consumed or ci_chk in in_comp_indices or ci_chk == ld["ci"] or ci_chk == rd["ci"]:
+                    continue
+                if abs(c_chk["cy"] - mat_cy_f) <= max(mat_h_f * 0.70, ref_h_prep * 1.5) and c_chk["h"] >= max(28.0 * scale * 0.72, ref_h_prep * 1.60):
+                    sub_chk = (labels[c_chk["y0"]:c_chk["y1"], c_chk["x0"]:c_chk["x1"]] == c_chk["label"]).astype(np.uint8) * 255
+                    if _classify_tall_integral_crop(sub_chk) is not None:
+                        has_big_op_on_row = True
+                        break
+            if has_big_op_on_row:
+                continue
+
+            # Frittstående parentesuttrykk med brøker (f.eks. `∇f = (\frac{\partial f}{\partial x}, \frac{\partial f}{\partial y}, \frac{\partial f}{\partial z})`)
+            eq_bot_f = mat_cy_f + ref_h_prep * 0.35
+            inner_pairs = list(zip(in_comp_indices, in_ccs))
+            inner_str, inner_used = _parse_math_segment_ccs(
+                inner_pairs, gray, mask, labels, engine, clf, scale, ref_h_prep, mat_cy_f, eq_bot_f
+            )
+            if inner_str and "\\frac{" in inner_str:
+                lhs_pairs = [
+                    (ci_l, c_l) for ci_l, c_l in enumerate(comps)
+                    if ci_l not in consumed
+                    and ci_l not in in_comp_indices
+                    and ci_l != ld["ci"]
+                    and ci_l != rd["ci"]
+                    and (ld["x0"] - ref_h_prep * 8.0) <= c_l["cx"] < ld["x0"]
+                    and abs(c_l["cy"] - mat_cy_f) <= max(mat_h_f * 0.55, ref_h_prep * 1.2)
+                ]
+                lhs_str = ""
+                lhs_used = set()
+                if lhs_pairs:
+                    lhs_bots = [float(c_l["y1"]) for _, c_l in lhs_pairs if c_l["h"] >= ref_h_prep * 0.45]
+                    lhs_bot = float(_median(lhs_bots)) if lhs_bots else eq_bot_f
+                    lhs_str, lhs_used = _parse_math_segment_ccs(
+                        lhs_pairs, gray, mask, labels, engine, clf, scale, ref_h_prep, mat_cy_f, lhs_bot
+                    )
+                fx0_f = min([ld["x0"]] + [c_l["x0"] for ci_l, c_l in lhs_pairs if ci_l in lhs_used])
+                fx1_f = rd["x1"]
+                fy0_f = min(ld["y0"], rd["y0"])
+                fy1_f = max(ld["y1"], rd["y1"])
+                expr_full = f"{lhs_str} {ld['kind']}{inner_str}{rd['kind']}" if lhs_str else f"{ld['kind']}{inner_str}{rd['kind']}"
+                ox0_f = (fx0_f - border_px) / scale
+                oy0_f = (fy0_f - border_px) / scale
+                ox1_f = (fx1_f - border_px) / scale
+                oy1_f = (fy1_f - border_px) / scale
+                boxes[:] = [
+                    eb for eb in boxes
+                    if not (
+                        (ox0_f - 4.0) <= 0.5 * (eb["left"] + eb["right"]) <= (ox1_f + 4.0)
+                        and (oy0_f - 4.0) <= eb["center_y"] <= (oy1_f + 4.0)
+                    )
+                ]
+                boxes.append(_make_box(ox0_f, oy0_f, ox1_f, oy1_f, f"$${expr_full}$$", 0.94))
+                consumed.add(ld["ci"])
+                consumed.add(rd["ci"])
+                for ci_u in inner_used:
+                    consumed.add(ci_u)
+                for ci_u in lhs_used:
+                    consumed.add(ci_u)
+                matrices_found += 1
             continue
 
         # 3. Del inn i matriserader via Y-projeksjon (finner rene hvite horisontale skiller mellom rader!)
@@ -1715,26 +2389,28 @@ def _detect_matrices_and_tall_delimiters(
     return matrices_found
 
 
-def _is_tall_integral_crop(sub_mask: np.ndarray) -> bool:
+def _classify_tall_integral_crop(sub_mask: np.ndarray) -> Optional[str]:
     """
-    Geometrisk detektor for høye display-integraltegn `∫` i BÅDE oppreist Cambria Math
-    og skråstilt KaTeX / MathJax / LaTeX Computer Modern (~22° helning).
-    Skiller 100 % fra vanlig skråstrek `/` ved at `∫` har bratt midtstamme (`mid_dx <= 0.20`)
-    kombinert med tydelige horisontale topp- og bunnkroker (`hook_dx / mid_dx >= 1.45`),
-    mens `/` er en rett linje (`hook_dx / mid_dx <= 0.95`)!
+    Geometrisk klassifikator for ALLE høye display-integraltegn i både oppreist Cambria Math /
+    Segoe UI Symbol og skråstilt KaTeX / MathJax / LaTeX Computer Modern (~22° helning):
+      - `∫`  (enkelt integral, 0 hull, S-kurve med bratt midtstamme og topp-/bunnkroker)
+      - `∬`  (sammenhengende dobbeltintegral, 2 midtstammer)
+      - `∭`  (sammenhengende trippelintegral, 3 midtstammer)
+      - `∮`  (lukket linje-/kurveintegral med ring, 1 stamme + ring = 2 lukkede hull)
+      - `∯`  (lukket flateintegral med ring, 2 stammer + ring = 3 lukkede hull)
+      - `∰`  (lukket volumintegral med ring, 3 stammer + ring = 4 lukkede hull)
+    Skiller 100 % fra vanlig skråstrek `/`, tall `8`/`0` og bokstaver `B`/`Φ`!
     """
     if sub_mask is None or sub_mask.size == 0:
-        return False
+        return None
     fg = sub_mask > 0
     h, w = fg.shape[:2]
-    if h < 28 or w < 6:
-        return False
+    if h < 24 or w < 6:
+        return None
     ar = float(w) / max(1.0, float(h))
-    if not (0.16 <= ar <= 0.56):
-        return False
     fill = float(fg.mean())
-    if not (0.09 <= fill <= 0.36):
-        return False
+    if ar < 0.15 or ar > 1.75 or fill < 0.08 or fill > 0.58:
+        return None
 
     def _band_mx(y_a: float, y_b: float) -> Optional[Tuple[float, float]]:
         r0 = max(0, int(round(h * y_a)))
@@ -1751,24 +2427,83 @@ def _is_tall_integral_crop(sub_mask: np.ndarray) -> bool:
     b4 = _band_mx(0.75, 0.88)
     b5 = _band_mx(0.88, 1.0)
     if not (b0 and b1 and b2 and b3 and b4 and b5):
-        return False
+        return None
 
-    # Toppen må ligge tydelig til høyre for bunnen (skiller fra `(` / `)` / `\`)
-    if (b0[0] - b5[0]) < 0.40:
-        return False
-    # Monoton S-retning fra topp-høyre til bunn-venstre
-    if b0[0] <= b1[0] or b4[0] <= b5[0] or b1[0] < b2[0] - 0.05 or b3[0] < b4[0] - 0.05:
-        return False
+    holes, _ = _count_holes_and_ccs((fg.astype(np.uint8) * 255))
 
-    mid_dx = b2[0] - b3[0]
-    hook_dx = (b0[0] - b1[0]) + (b4[0] - b5[0])
-    if mid_dx < -0.05 or mid_dx > 0.20:
-        return False
-    if hook_dx < 0.24:
-        return False
-    if hook_dx / max(0.01, abs(mid_dx)) < 1.45:
-        return False
-    return True
+    def _count_runs_at(y_fracs: Tuple[float, ...]) -> int:
+        counts = []
+        for yf in y_fracs:
+            row = fg[min(h - 1, max(0, int(round(h * yf)))), :]
+            in_run = False
+            cnt = 0
+            for v in row:
+                if v and not in_run:
+                    cnt += 1
+                    in_run = True
+                elif not v:
+                    in_run = False
+            counts.append(cnt)
+        return int(round(_median(counts))) if counts else 0
+
+    # 1. Ringede integraler (`∮`, `∯`, `∰`) — lukket ring midt på skaper 2, 3 eller 4 lukkede hull!
+    if 1 <= holes <= 5 and 0.22 <= ar <= 1.72 and 0.11 <= fill <= 0.56:
+        bm = _band_mx(0.36, 0.64)
+        if bm is not None:
+            mid_span = bm[1]
+            top_bot_dx = b0[0] - b5[0]
+            # Sjekk at midtpartiet buler ut til en ring og at topp-krokene ligger til høyre for bunn-krokene
+            stem_runs_upper = _count_runs_at((0.20, 0.24, 0.28))
+            stem_runs_lower = _count_runs_at((0.72, 0.76, 0.80))
+            stem_runs = max(stem_runs_upper, stem_runs_lower)
+            if mid_span >= 0.56 and top_bot_dx >= (0.24 if holes <= 2 else 0.08):
+                if (holes >= 4 and 0.62 <= ar <= 1.70) or (holes == 3 and stem_runs >= 3 and ar >= 0.82):
+                    return "∰"
+                if (holes == 3 and 0.42 <= ar <= 1.30) or (holes == 2 and stem_runs == 2 and ar >= 0.56):
+                    return "∯"
+                if holes == 2 and 0.22 <= ar <= 0.78 and top_bot_dx >= 0.24:
+                    return "∮"
+                if holes == 1 and 0.22 <= ar <= 0.68 and mid_span >= 0.62 and top_bot_dx >= 0.30 and b0[1] <= 0.65 and b5[1] <= 0.65:
+                    return "∮"
+
+    # 2. Enkelt integral (`∫`) — streng S-kurve som skiller 100 % fra `/` og fra kursiv `f` (som har bred tverrstrek i midten!)
+    if holes == 0 and 0.16 <= ar <= 0.78 and 0.09 <= fill <= 0.36:
+        if (
+            (b0[0] - b5[0]) >= 0.38
+            and b0[0] > b1[0]
+            and b4[0] > b5[0]
+            and b1[0] >= b2[0] - 0.05
+            and b3[0] >= b4[0] - 0.05
+        ):
+            # Sjekk at midtstammen (26..74 %) er smal overalt — skiller 100 % fra kursiv `f` som har horisontal tverrstrek!
+            mid_r0 = max(0, int(round(h * 0.26)))
+            mid_r1 = min(h, max(mid_r0 + 1, int(round(h * 0.74))))
+            max_mid_span = 0.0
+            for rr in range(mid_r0, mid_r1):
+                rxs = np.where(fg[rr, :])[0]
+                if len(rxs) > 0:
+                    sp = float(rxs.max() - rxs.min() + 1) / max(1.0, float(w))
+                    if sp > max_mid_span:
+                        max_mid_span = sp
+            mid_dx = b2[0] - b3[0]
+            hook_dx = (b0[0] - b1[0]) + (b4[0] - b5[0])
+            if max_mid_span <= 0.44 and -0.05 <= mid_dx <= 0.20 and hook_dx >= 0.24 and hook_dx / max(0.01, abs(mid_dx)) >= 1.45:
+                return "∫"
+
+    # 3. Sammenhengende dobbelt-/trippelintegral (`∬`, `∭`) der skråstilte kroker berører hverandre
+    if holes <= 1 and 0.48 <= ar <= 1.65 and 0.10 <= fill <= 0.44 and (b0[0] - b5[0]) >= 0.10:
+        mid_runs = _count_runs_at((0.42, 0.46, 0.50, 0.54, 0.58))
+        if mid_runs == 3 and 0.70 <= ar <= 1.65:
+            return "∭"
+        if mid_runs == 2 and 0.48 <= ar <= 1.15:
+            return "∬"
+
+    return None
+
+
+def _is_tall_integral_crop(sub_mask: np.ndarray) -> bool:
+    """Bakoverkompatibel wrapper: True kun for enkelt display-integraltegn `∫`."""
+    return _classify_tall_integral_crop(sub_mask) == "∫"
 
 
 def _is_italic_math_x_crop(bin_crop: np.ndarray) -> bool:
@@ -1795,7 +2530,18 @@ def _is_italic_math_x_crop(bin_crop: np.ndarray) -> bool:
     bl = float(fg[h2:, :w2].mean())
     br = float(fg[h2:, w2:].mean())
     mid_r = float(fg[int(h * 0.30):max(int(h * 0.30) + 1, int(h * 0.70)), int(w * 0.65):].mean())
-    return tl >= 0.35 and tr >= 0.48 and bl >= 0.42 and br >= 0.35 and mid_r >= 0.16
+    center = float(fg[int(h * 0.35):max(int(h * 0.35) + 1, int(h * 0.65)), int(w * 0.30):max(int(w * 0.30) + 1, int(w * 0.70))].mean())
+    # Avvis `z`/`Z` (mangler `\`-diagonal: øvre-venstre og nedre-høyre mellomfelt er helt tomme!)
+    ul_mid = float(fg[int(h * 0.24):max(int(h * 0.24) + 1, int(h * 0.48)), :max(1, int(w * 0.36))].mean())
+    lr_mid = float(fg[int(h * 0.52):max(int(h * 0.52) + 1, int(h * 0.76)), int(w * 0.64):].mean())
+    if ul_mid < 0.10 and lr_mid < 0.10:
+        return False
+    # Avvis versaler som `E`/`Z`/`I` som har heldekkende horisontale topp- og bunnstreker
+    top_cov = float(fg[:max(1, int(h * 0.22)), :].any(axis=0).mean())
+    bot_cov = float(fg[min(h - 1, int(h * 0.78)):, :].any(axis=0).mean())
+    if top_cov >= 0.78 and bot_cov >= 0.78 and center < 0.56:
+        return False
+    return tl >= 0.35 and tr >= 0.48 and bl >= 0.42 and br >= 0.35 and mid_r >= 0.16 and center >= 0.46
 
 
 def _try_split_nested_exponent(
@@ -1900,6 +2646,572 @@ def _try_split_nested_exponent(
     return None
 
 
+def _parse_math_segment_ccs(
+    seg_ccs: List[Tuple[int, dict]],
+    gray: np.ndarray,
+    mask: np.ndarray,
+    labels: np.ndarray,
+    engine,
+    clf: MathSymbolClassifier,
+    scale: float,
+    ref_h_prep: float,
+    eq_cy: float,
+    eq_bot: float,
+    is_lhs_before_first_op: bool = False,
+) -> Tuple[str, set]:
+    """
+    Parser ett horisontalt segment av en display-ligning (før, mellom eller etter store operatorer)
+    i streng venstre-til-høyre rekkefølge med full støtte for flerdimensjonal kalkulus:
+      - Stablede partielle brøker (`\\frac{\\partial Q}{\\partial x}`, `\\frac{\\partial P}{\\partial y}`)
+      - Likhetstegn `=`, midtstilt prikkprodukt `\\cdot`, kryssprodukt `\\times`, `+`, `-`, `,`
+      - Parenteser/klammer/normer `( ) [ ] { } | \\|`
+      - Overliggende vektorpiler/enhetsvektorer (`\\vec{F}`, `\\vec{r}`, `\\vec{S}`, `\\hat{n}`, `\\hat{i}`, `\\bar{x}`)
+      - Operatorer & greske symboler (`\\nabla`, `\\partial`, `\\Delta`, `\\infty`, `\\rho`, `\\theta`, `\\varphi`, `\\Omega`, ...)
+      - Eksponenter inkl. nøstede eksponenter (`e^{x^2}`, `\\nabla^2`, `x^2`) og indekser (`F_1`, `D_u`)
+      - Differensialer (`\\, dx`, `\\, dy`, `\\, dz`, `\\, dV`, `\\, dS`, `\\, dA`, `\\, dr`, `\\, d\\vec{r}`, `\\, d\\vec{S}`)
+    """
+    if not seg_ccs:
+        return "", set()
+
+    ordered = sorted(seg_ccs, key=lambda item: item[1]["x0"])
+    used_cis = set()
+    # structural tokens: dict with x0, y0, x1, y1, kind, text
+    struct_tokens: List[dict] = []
+
+    # 1. Finn stablede brøker inni segmentet (f.eks. `\frac{\partial Q}{\partial x}` i Greens teorem!)
+    bar_max_h = max(6, int(round(ref_h_prep * 0.26)))
+    bar_min_w = max(10, int(round(ref_h_prep * 0.35)))
+    bar_cands = [
+        (ci, c) for ci, c in ordered
+        if c["h"] <= bar_max_h
+        and c["w"] >= bar_min_w
+        and (float(c["w"]) / max(1.0, float(c["h"]))) >= 2.2
+        and c["fill"] >= 0.65
+        and abs(c["cy"] - eq_cy) <= ref_h_prep * 1.1
+    ]
+    # Utelukk parallelle `=`-streker fra brøkstrek-kandidater
+    eq_bar_cis = set()
+    for i in range(len(bar_cands)):
+        ci_a, ca = bar_cands[i]
+        if ci_a in eq_bar_cis:
+            continue
+        for j in range(i + 1, len(bar_cands)):
+            ci_b, cb = bar_cands[j]
+            if ci_b in eq_bar_cis:
+                continue
+            if abs(ca["cx"] - cb["cx"]) <= max(4.0, ca["w"] * 0.25) and abs(ca["w"] - cb["w"]) <= max(4.0, ca["w"] * 0.25):
+                ux0, uy0 = min(ca["x0"], cb["x0"]), min(ca["y0"], cb["y0"])
+                ux1, uy1 = max(ca["x1"], cb["x1"]), max(ca["y1"], cb["y1"])
+                if _is_equals_sign_crop(mask[uy0:uy1, ux0:ux1]):
+                    eq_bar_cis.add(ci_a)
+                    eq_bar_cis.add(ci_b)
+                    used_cis.add(ci_a)
+                    used_cis.add(ci_b)
+                    struct_tokens.append({"x0": ux0, "y0": uy0, "x1": ux1, "y1": uy1, "kind": "eq", "text": "="})
+                    break
+
+    frac_bars = [(ci, c) for ci, c in bar_cands if ci not in eq_bar_cis]
+    frac_bars.sort(key=lambda item: -item[1]["w"])
+    for ci_bar, bar in frac_bars:
+        if ci_bar in used_cis:
+            continue
+        x_tol = max(4.0, bar["h"] * 1.0)
+        y_gap_max = max(12.0, ref_h_prep * 0.85)
+        num_items = []
+        den_items = []
+        for ci, c in ordered:
+            if ci == ci_bar or ci in used_cis:
+                continue
+            ov_x = min(c["x1"], bar["x1"] + x_tol) - max(c["x0"], bar["x0"] - x_tol)
+            if ov_x < c["w"] * 0.50:
+                continue
+            if c["x0"] < bar["x0"] - max(6.0, bar["w"] * 0.25) or c["x1"] > bar["x1"] + max(6.0, bar["w"] * 0.25):
+                continue
+            if c["y1"] <= bar["y0"] + 2 and (bar["y0"] - c["y1"]) <= y_gap_max:
+                num_items.append((ci, c))
+            elif c["y0"] >= bar["y1"] - 2 and (c["y0"] - bar["y1"]) <= y_gap_max:
+                den_items.append((ci, c))
+        if not num_items or not den_items:
+            continue
+        ny0 = min(c["y0"] for _, c in num_items)
+        ny1 = max(c["y1"] for _, c in num_items)
+        dy0 = min(c["y0"] for _, c in den_items)
+        dy1 = max(c["y1"] for _, c in den_items)
+        if (ny1 - ny0) < max(7, int(bar["h"] * 1.8)) or (dy1 - dy0) < max(7, int(bar["h"] * 1.8)):
+            continue
+        num_txt = _recognize_math_expression_ccs(
+            [c for _, c in num_items], gray, mask, engine, clf, max(10.0, float(ny1 - ny0)), prefer_digits=False
+        )
+        den_txt = _recognize_math_expression_ccs(
+            [c for _, c in den_items], gray, mask, engine, clf, max(10.0, float(dy1 - dy0)), prefer_digits=False
+        )
+        if not num_txt or not den_txt:
+            continue
+        used_cis.add(ci_bar)
+        for ci, _ in num_items:
+            used_cis.add(ci)
+        for ci, _ in den_items:
+            used_cis.add(ci)
+        fx0 = min(bar["x0"], min(c["x0"] for _, c in num_items), min(c["x0"] for _, c in den_items))
+        fx1 = max(bar["x1"], max(c["x1"] for _, c in num_items), max(c["x1"] for _, c in den_items))
+        struct_tokens.append(
+            {
+                "x0": fx0,
+                "y0": min(bar["y0"], ny0),
+                "x1": fx1,
+                "y1": max(bar["y1"], dy1),
+                "kind": "frac",
+                "text": f"\\frac{{{num_txt}}}{{{den_txt}}}",
+            }
+        )
+
+    # 2. Knytt overliggende vektor-aksenter (`\vec{F}`, `\vec{r}`, `\hat{n}`, `\bar{x}`) til sine base-CCs
+    accent_map: Dict[int, str] = {}
+    rem_after_frac = [(ci, c) for ci, c in ordered if ci not in used_cis]
+    for ci_a, ca in rem_after_frac:
+        if ci_a in used_cis:
+            continue
+        if ca["h"] > ref_h_prep * 0.55 or ca["cy"] >= eq_bot - ref_h_prep * 0.30:
+            continue
+        best_base = None
+        best_score = -1e9
+        for ci_b, cb in rem_after_frac:
+            if ci_b == ci_a or ci_b in used_cis or ci_b in accent_map:
+                continue
+            if cb["h"] < ref_h_prep * 0.35 or cb["y0"] < ca["y1"] - 3:
+                continue
+            gap_y = cb["y0"] - ca["y1"]
+            if gap_y > ref_h_prep * 0.55:
+                continue
+            ov_x = min(ca["x1"], cb["x1"]) - max(ca["x0"], cb["x0"])
+            if ov_x < min(ca["w"], cb["w"]) * 0.25:
+                continue
+            # Fest ALDRI vektorpil på en parentes `(`/`)`/`[`/`]`!
+            if cb["h"] >= ref_h_prep * 0.72 and cb["w"] <= cb["h"] * 0.48:
+                sub_cb = (labels[cb["y0"]:cb["y1"], cb["x0"]:cb["x1"]] == cb["label"]).astype(np.uint8) * 255
+                if _classify_delimiter_crop(sub_cb) in ("(", ")", "[", "]", "{", "}"):
+                    continue
+            sc_b = float(ov_x) / max(1.0, float(min(ca["w"], cb["w"]))) - 0.04 * float(gap_y)
+            if sc_b > best_score:
+                best_score = sc_b
+                best_base = (ci_b, cb)
+        if best_base is not None:
+            ci_b, cb = best_base
+            acc_sub = (labels[ca["y0"]:ca["y1"], ca["x0"]:ca["x1"]] == ca["label"]).astype(np.uint8) * 255
+            acc = _classify_overhead_accent(acc_sub, cb["w"], cb["h"])
+            if acc is not None:
+                accent_map[ci_b] = acc
+                used_cis.add(ci_a)
+
+    # 3. Oppdag parenteser/klammer/normer (`(`, `)`, `[`, `]`, `{`, `}`, `|`, `\|`)
+    delim_cands = []
+    for ci, c in ordered:
+        if ci in used_cis or ci in accent_map:
+            continue
+        if c["h"] >= ref_h_prep * 0.72 and c["w"] <= c["h"] * 0.52:
+            sub_c = (labels[c["y0"]:c["y1"], c["x0"]:c["x1"]] == c["label"]).astype(np.uint8) * 255
+            d_ch = _classify_delimiter_crop(sub_c)
+            if d_ch is not None:
+                # Ikke gjør en enslig `I` før `=` om til `|` på venstresiden av et integral!
+                if d_ch == "|" and is_lhs_before_first_op and any(t["kind"] == "eq" and t["x0"] > c["x1"] for t in struct_tokens):
+                    continue
+                delim_cands.append((ci, c, d_ch))
+
+    d_idx = 0
+    while d_idx < len(delim_cands):
+        ci_d, cd, d_ch = delim_cands[d_idx]
+        if (
+            d_ch == "|"
+            and d_idx + 1 < len(delim_cands)
+            and delim_cands[d_idx + 1][2] == "|"
+            and (delim_cands[d_idx + 1][1]["x0"] - cd["x1"]) <= ref_h_prep * 0.28
+            and abs(delim_cands[d_idx + 1][1]["cy"] - cd["cy"]) <= cd["h"] * 0.20
+        ):
+            ci_d2, cd2, _ = delim_cands[d_idx + 1]
+            used_cis.add(ci_d)
+            used_cis.add(ci_d2)
+            struct_tokens.append(
+                {
+                    "x0": min(cd["x0"], cd2["x0"]),
+                    "y0": min(cd["y0"], cd2["y0"]),
+                    "x1": max(cd["x1"], cd2["x1"]),
+                    "y1": max(cd["y1"], cd2["y1"]),
+                    "kind": "delim",
+                    "text": r"\|",
+                }
+            )
+            d_idx += 2
+            continue
+        used_cis.add(ci_d)
+        struct_tokens.append(
+            {
+                "x0": cd["x0"],
+                "y0": cd["y0"],
+                "x1": cd["x1"],
+                "y1": cd["y1"],
+                "kind": "delim",
+                "text": d_ch,
+            }
+        )
+        d_idx += 1
+
+    # 4. Bygg en samlet venstre-til-høyre strøm av strukturelle tokens og gjenværende CCs
+    stream: List[dict] = []
+    for st in struct_tokens:
+        stream.append({"is_struct": True, **st})
+    for ci, c in ordered:
+        if ci not in used_cis:
+            stream.append({"is_struct": False, "ci": ci, "c": c, "x0": c["x0"], "x1": c["x1"], "y0": c["y0"], "y1": c["y1"]})
+    stream.sort(key=lambda item: item["x0"])
+
+    # Flerdimensjonale symboler som skal gjenkjennes direkte som enkelt-CCs i integrander
+    seg_math_syms = {
+        "∇", "∂", "×", "Δ", "∞", "±", "∓", "≤", "≥", "≠", "≈", "≡", "∈", "∉", "ℝ", "ℤ", "ℕ", "ℂ", "→",
+        "α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "κ", "λ", "μ", "ν", "ξ", "π", "ρ", "σ", "τ", "φ", "ϕ", "χ", "ψ", "ω",
+        "Γ", "Θ", "Λ", "Ξ", "Π", "Σ", "Φ", "Ψ", "Ω",
+    }
+
+    def _classify_cc_as_math(ci_m: int, cm_dict: dict, prev_tok: Optional[str]) -> Optional[str]:
+        if ci_m in accent_map:
+            return None
+        sub_m = (labels[cm_dict["y0"]:cm_dict["y1"], cm_dict["x0"]:cm_dict["x1"]] == cm_dict["label"]).astype(np.uint8) * 255
+        # Etter `d` i f.eks. `dx` eller inni `(x, y, z)` må vi ikke forveksle kursiv `x` med kryssprodukt `×`!
+        in_cross_ctx = prev_tok in (r"\nabla", r"\mathbf{u}", r"\mathbf{v}", r"\vec{u}", r"\vec{v}", r"\vec{F}", r"\vec{r}") or (
+            prev_tok is not None and (prev_tok.startswith("\\vec{") or prev_tok.startswith("\\hat{") or (len(prev_tok) == 1 and prev_tok.isupper()))
+        )
+        allowed = seg_math_syms if in_cross_ctx else (seg_math_syms - {"×"})
+        res = clf.classify(
+            sub_m,
+            allowed_symbols=allowed,
+            min_score=0.68 if in_cross_ctx else 0.74,
+            min_margin=0.025 if in_cross_ctx else 0.048,
+            in_math_context=True,
+        )
+        if res is not None:
+            sym = res[0]
+            if sym == "×" and _is_italic_math_x_crop(sub_m) and not in_cross_ctx:
+                return None
+            return _math_sym_to_latex(sym)
+        return None
+
+    # Estimer lokal tekst-midtlinje for prikkprodukt `·` (mer presis enn sentrum av et 60pt integraltegn!)
+    text_cy = eq_bot - ref_h_prep * 0.45
+
+    def _is_baseline_punct_cc(c_p: dict, sub_p: np.ndarray, prev_tok_p: Optional[str] = None) -> bool:
+        if c_p["h"] > ref_h_prep * 0.48 or c_p["w"] > ref_h_prep * 0.36:
+            return False
+        after_frac = prev_tok_p is not None and prev_tok_p.startswith("\\frac{")
+        if after_frac:
+            # Komma mellom brøker i f.eks. `(\frac{\partial f}{\partial x}, \frac{\partial f}{\partial y}, \frac{\partial f}{\partial z})`
+            if float(c_p["cy"]) < eq_cy - ref_h_prep * 0.20:
+                return False
+        else:
+            if float(c_p["y1"]) < eq_bot - ref_h_prep * 0.16 or float(c_p["y0"]) < eq_bot - ref_h_prep * 0.36:
+                return False
+        p_holes, _ = _count_holes_and_ccs(sub_p)
+        return p_holes == 0
+
+    def _is_special_cc(item: dict, prev_tok: Optional[str]) -> bool:
+        if item["is_struct"]:
+            return True
+        c = item["c"]
+        ci = item["ci"]
+        if ci in accent_map:
+            return True
+        if _is_centered_cdot_cc(c, text_cy, eq_bot, ref_h_prep) or _is_centered_cdot_cc(c, eq_cy, eq_bot, ref_h_prep):
+            return True
+        if c["h"] <= max(6, int(ref_h_prep * 0.25)) and (float(c["w"]) / max(1.0, float(c["h"]))) >= 1.9 and c["fill"] >= 0.56:
+            return True
+        sub_m = (labels[c["y0"]:c["y1"], c["x0"]:c["x1"]] == c["label"]).astype(np.uint8) * 255
+        if _is_plus_sign_crop(sub_m):
+            return True
+        if _is_baseline_punct_cc(c, sub_m, prev_tok):
+            return True
+        if float(c["y1"]) <= eq_bot - ref_h_prep * 0.22:
+            return True
+        if _classify_cc_as_math(ci, c, prev_tok) is not None:
+            return True
+        return False
+
+    out_tokens: List[Tuple[str, float, float, float]] = []  # (latex_tok, x0, x1, h)
+    s_i = 0
+    while s_i < len(stream):
+        it = stream[s_i]
+        prev_t = out_tokens[-1][0] if out_tokens else None
+
+        if it["is_struct"]:
+            out_tokens.append((it["text"], float(it["x0"]), float(it["x1"]), float(it["y1"] - it["y0"])))
+            s_i += 1
+            continue
+
+        ci_c = it["ci"]
+        c = it["c"]
+        used_cis.add(ci_c)
+
+        # A. Midtstilt prikkprodukt (`\cdot`) — SJEKK ALLTID FØR eksponent så `·` aldri blir `^.`!
+        if _is_centered_cdot_cc(c, text_cy, eq_bot, ref_h_prep) or _is_centered_cdot_cc(c, eq_cy, eq_bot, ref_h_prep):
+            out_tokens.append((r"\cdot", float(c["x0"]), float(c["x1"]), float(c["h"])))
+            s_i += 1
+            continue
+
+        # B. Hevet eksponent (`e^{x^2}`, `\nabla^2`, `x^2`, `\|v\|^2`)
+        attachable_prev = (
+            prev_t is not None
+            and prev_t not in ("=", "+", "-", ",", "(", "[", "{", r"\cdot", r"\times", r"\pm", r"\mp")
+        )
+        is_tiny_dot = c["w"] <= ref_h_prep * 0.36 and c["h"] <= ref_h_prep * 0.36 and c["fill"] >= 0.35
+        if attachable_prev and not is_tiny_dot and float(c["y1"]) <= eq_bot - ref_h_prep * 0.22:
+            exp_grp = [(ci_c, c)]
+            while s_i + 1 < len(stream) and not stream[s_i + 1]["is_struct"]:
+                cn = stream[s_i + 1]["c"]
+                ci_n = stream[s_i + 1]["ci"]
+                if (
+                    float(cn["y1"]) <= eq_bot - ref_h_prep * 0.22
+                    and float(cn["x0"] - exp_grp[-1][1]["x1"]) <= ref_h_prep * 0.45
+                    and not _is_centered_cdot_cc(cn, text_cy, eq_bot, ref_h_prep)
+                ):
+                    exp_grp.append((ci_n, cn))
+                    used_cis.add(ci_n)
+                    s_i += 1
+                else:
+                    break
+            ex0 = min(x["x0"] for _, x in exp_grp)
+            ey0 = min(x["y0"] for _, x in exp_grp)
+            ex1 = max(x["x1"] for _, x in exp_grp)
+            ey1 = max(x["y1"] for _, x in exp_grp)
+            nested = _try_split_nested_exponent(gray[ey0:ey1, ex0:ex1], mask[ey0:ey1, ex0:ex1], engine, clf)
+            if nested:
+                pt, px0, _, ph = out_tokens[-1]
+                out_tokens[-1] = (f"{pt}^{{{nested}}}", px0, float(ex1), ph)
+            else:
+                et = _recognize_math_expression_ccs([x for _, x in exp_grp], gray, mask, engine, clf, ref_h_prep, prefer_digits=True)
+                if et:
+                    et_fmt = et if len(et) == 1 else f"{{{et}}}"
+                    pt, px0, _, ph = out_tokens[-1]
+                    out_tokens[-1] = (f"{pt}^{et_fmt}", px0, float(ex1), ph)
+            s_i += 1
+            continue
+
+        # C. Minus / pluss
+        if c["h"] <= max(6, int(ref_h_prep * 0.25)) and (float(c["w"]) / max(1.0, float(c["h"]))) >= 1.9 and c["fill"] >= 0.56:
+            out_tokens.append(("-", float(c["x0"]), float(c["x1"]), float(c["h"])))
+            s_i += 1
+            continue
+        sub_c = (labels[c["y0"]:c["y1"], c["x0"]:c["x1"]] == c["label"]).astype(np.uint8) * 255
+        if _is_plus_sign_crop(sub_c):
+            out_tokens.append(("+", float(c["x0"]), float(c["x1"]), float(c["h"])))
+            s_i += 1
+            continue
+
+        # D. Komma / punktum på grunnlinjen (strengt liten + 0 hull så vanlig `e` aldri fanges!)
+        if _is_baseline_punct_cc(c, sub_c, prev_t):
+            out_tokens.append(("," if c["h"] >= c["w"] * 1.05 else ".", float(c["x0"]), float(c["x1"]), float(c["h"])))
+            s_i += 1
+            continue
+
+        # E. Senket indeks (`F_1`, `D_u`, `x_i`) — aldri rett på en brøk `\frac{...}{...}`!
+        if (
+            attachable_prev
+            and not (prev_t is not None and prev_t.startswith("\\frac{"))
+            and c["h"] <= ref_h_prep * 0.72
+            and float(c["y0"]) >= text_cy + ref_h_prep * 0.08
+            and float(c["y1"]) >= eq_bot + ref_h_prep * 0.08
+            and float(c["x0"]) - out_tokens[-1][2] <= ref_h_prep * 0.45
+        ):
+            sub_grp = [(ci_c, c)]
+            while s_i + 1 < len(stream) and not stream[s_i + 1]["is_struct"]:
+                cn = stream[s_i + 1]["c"]
+                ci_n = stream[s_i + 1]["ci"]
+                if cn["h"] <= ref_h_prep * 0.72 and float(cn["y0"]) >= text_cy + ref_h_prep * 0.08 and float(cn["x0"] - sub_grp[-1][1]["x1"]) <= ref_h_prep * 0.35:
+                    sub_grp.append((ci_n, cn))
+                    used_cis.add(ci_n)
+                    s_i += 1
+                else:
+                    break
+            st_txt = _recognize_math_expression_ccs([x for _, x in sub_grp], gray, mask, engine, clf, ref_h_prep, prefer_digits=True)
+            if st_txt:
+                st_fmt = st_txt if len(st_txt) == 1 else f"{{{st_txt}}}"
+                pt, px0, _, ph = out_tokens[-1]
+                out_tokens[-1] = (f"{pt}_{st_fmt}", px0, float(sub_grp[-1][1]["x1"]), ph)
+            s_i += 1
+            continue
+
+        # F. Vektor-/enhetsvektor-aksent (`\vec{F}`, `\vec{r}`, `\vec{S}`, `\hat{n}`, `\hat{i}`, `\bar{x}`)
+        if ci_c in accent_map:
+            acc = accent_map[ci_c]
+            bcrop = _prep_crop_for_rapid_recognizer(gray, c["x0"], c["y0"], c["x1"], c["y1"])
+            try:
+                brec, _ = engine.text_recognizer([bcrop])
+                bt_raw, bsc_raw = brec[0] if brec else ("", 0.0)
+            except Exception:
+                bt_raw, bsc_raw = "", 0.0
+            bt = _recognize_small_math_crop_fallback(bt_raw, float(bsc_raw or 0.0), sub_c, clf, prefer_digits=False).strip(".,;:'\"`")
+            if acc == "hat" and bt in ("l", "1", "|", "I"):
+                bt = "i"
+            if bt:
+                if len(bt) == 1 and bt in ("v", "s", "a") and out_tokens and out_tokens[-1][0] == "d" and float(c["h"]) >= out_tokens[-1][3] * 0.84:
+                    bt = bt.upper()
+                vec_tok = f"\\{acc}{{{bt}}}"
+                if out_tokens and out_tokens[-1][0] == "d" and (float(c["x0"]) - out_tokens[-1][2]) <= ref_h_prep * 0.48:
+                    _, dx0, _, dh = out_tokens[-1]
+                    prev_before_d = out_tokens[-2][0] if len(out_tokens) >= 2 else None
+                    pref_d = "d" if prev_before_d == r"\cdot" else "\\, d"
+                    out_tokens[-1] = (f"{pref_d}{vec_tok}", dx0, float(c["x1"]), dh)
+                else:
+                    out_tokens.append((vec_tok, float(c["x0"]), float(c["x1"]), float(c["h"])))
+            s_i += 1
+            continue
+
+        # G. Mattesymbol (`\nabla`, `\partial`, `\times`, `\Delta`, greske bokstaver ...)
+        m_latex = _classify_cc_as_math(ci_c, c, prev_t)
+        if m_latex is not None:
+            if out_tokens and out_tokens[-1][0] == "d" and m_latex in (r"\theta", r"\varphi", r"\phi", r"\rho", r"\sigma") and (float(c["x0"]) - out_tokens[-1][2]) <= ref_h_prep * 0.45:
+                _, dx0, _, dh = out_tokens[-1]
+                out_tokens[-1] = (f"\\, d{m_latex}", dx0, float(c["x1"]), dh)
+            else:
+                out_tokens.append((m_latex, float(c["x0"]), float(c["x1"]), float(c["h"])))
+            s_i += 1
+            continue
+
+        # H. Vanlig variabel / funksjon / differensial (`e`, `f`, `x`, `y`, `z`, `F`, `P`, `Q`, `dx`, `dy`, `dz`, `dV`, `dS`, `dA`)
+        tok_grp = [(ci_c, c)]
+        while s_i + 1 < len(stream):
+            nxt = stream[s_i + 1]
+            if _is_special_cc(nxt, prev_t):
+                break
+            cn = nxt["c"]
+            if float(cn["x0"] - tok_grp[-1][1]["x1"]) > max(2.8 * scale, ref_h_prep * 0.16):
+                break
+            tok_grp.append((nxt["ci"], cn))
+            used_cis.add(nxt["ci"])
+            s_i += 1
+
+        tx0 = min(x["x0"] for _, x in tok_grp)
+        ty0 = min(x["y0"] for _, x in tok_grp)
+        tx1 = max(x["x1"] for _, x in tok_grp)
+        ty1 = max(x["y1"] for _, x in tok_grp)
+        tok_label_set = {x["label"] for _, x in tok_grp}
+        lbl_patch = labels[ty0:ty1, tx0:tx1]
+        has_foreign = bool(np.any((lbl_patch > 0) & (~np.isin(lbl_patch, list(tok_label_set)))))
+        if has_foreign:
+            m_tok = (np.isin(lbl_patch, list(tok_label_set))).astype(np.uint8) * 255
+            # Masker ut fremmede nabokomponenter (f.eks. `,` under haler på kursiv `y`) før OCR
+            clean_gray = gray.copy()
+            foreign_dil = cv2.dilate(((lbl_patch > 0) & (~np.isin(lbl_patch, list(tok_label_set)))).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+            bg_fill = int(np.percentile(gray[max(0, ty0 - 4):min(gray.shape[0], ty1 + 4), max(0, tx0 - 4):min(gray.shape[1], tx1 + 4)], 92))
+            clean_gray[ty0:ty1, tx0:tx1][foreign_dil] = bg_fill
+            tcrop = _prep_crop_for_rapid_recognizer(clean_gray, tx0, ty0, tx1, ty1)
+        else:
+            m_tok = mask[ty0:ty1, tx0:tx1]
+            tcrop = _prep_crop_for_rapid_recognizer(gray, tx0, ty0, tx1, ty1)
+        try:
+            trec, _ = engine.text_recognizer([tcrop])
+            tt_raw, tsc_raw = trec[0] if trec else ("", 0.0)
+        except Exception:
+            tt_raw, tsc_raw = "", 0.0
+        tt = unicodedata.normalize("NFKC", str(tt_raw or "")).strip()
+        tsc = float(tsc_raw or 0.0)
+
+        # Sjekk sammenslått KaTeX `dx` der kursiv `x` berørte `d`
+        if (
+            len(tok_grp) == 1
+            and (tx1 - tx0) >= (ty1 - ty0) * 1.15
+            and tt in ("d", "da", "dc", "cl", "a", "")
+        ):
+            tok_w = tx1 - tx0
+            col_sum = (m_tok > 0).sum(axis=0)
+            v_lo = max(1, int(round(tok_w * 0.42)))
+            v_hi = min(tok_w - 4, int(round(tok_w * 0.62)))
+            cand_splits = []
+            if v_hi > v_lo:
+                cand_splits.append(tx0 + v_lo + int(np.argmin(col_sum[v_lo:v_hi])) + 1)
+            for frac in (0.50, 0.55, 0.59):
+                cand_splits.append(tx0 + int(round(tok_w * frac)))
+            for split_x in cand_splits:
+                if split_x >= tx1 - 5:
+                    continue
+                right_half = mask[ty0:ty1, split_x:tx1]
+                ys_r, xs_r = np.where(right_half > 0)
+                if len(xs_r) >= 10:
+                    rh_crop = right_half[int(ys_r.min()):int(ys_r.max()) + 1, int(xs_r.min()):int(xs_r.max()) + 1]
+                    if _is_italic_math_x_crop(rh_crop):
+                        tt = "dx"
+                        tsc = 0.90
+                        break
+
+        if len(tok_grp) == 1 and _is_italic_math_x_crop(m_tok) and tt in ("c", "C", "x", "X", ""):
+            tt = "x"
+            tsc = max(tsc, 0.90)
+
+        if not tt or tsc < 0.25:
+            tt = _recognize_small_math_crop_fallback(tt, tsc, m_tok, clf, prefer_digits=False).strip(".,;:'\"`")
+        if tt in ("c", "C") and len(tok_grp) == 1 and _is_italic_math_x_crop(m_tok):
+            tt = "x"
+
+        # Rydd evt. støy-punktum på slutten av enkeltvariabel eller differensial (`x.` -> `x`, `x.,` -> `x,`, `dy.` -> `dy`)
+        tt = tt.replace(".,", ",")
+        if len(tt) == 2 and tt[0].isalpha() and tt[1] == ".":
+            tt = tt[0]
+        elif len(tt) == 3 and tt.endswith(".") and tt[:2] in ("dx", "dy", "dz", "dV", "dS", "dA", "ds", "dr", "dt"):
+            tt = tt[:2]
+
+        # Korrekt versal for `dV`, `dS`, `dA` når 2. bokstav har samme versalhøyde som `d` (>= 84 % av d-høyden)!
+        if tt in ("dv", "ds", "da") and len(tok_grp) == 2:
+            d_h_loc = float(tok_grp[0][1]["h"])
+            v_h_loc = float(tok_grp[1][1]["h"])
+            if v_h_loc >= d_h_loc * 0.84:
+                tt = "d" + tt[1].upper()
+
+        # På venstreside før `=` på et integral (`I = ∫...`) leses kursiv `I` ofte som `l`/`|`/`1`
+        if is_lhs_before_first_op and not out_tokens and tt in ("l", "|", "1"):
+            tt = "I"
+
+        if tt:
+            tok_h = float(ty1 - ty0)
+            # Kombiner splittet differensial (`d` + `x`/`y`/`z`/`V`/`S`/`A`/`r`/`s`/`t`)
+            if (
+                out_tokens
+                and out_tokens[-1][0] == "d"
+                and tt in ("x", "y", "z", "V", "S", "A", "r", "s", "t", "u", "v", "a")
+                and (float(tx0) - out_tokens[-1][2]) <= ref_h_prep * 0.45
+            ):
+                _, dx0, _, dh = out_tokens[-1]
+                if tt in ("v", "s", "a") and tok_h >= dh * 0.84:
+                    tt = tt.upper()
+                prev_before_d = out_tokens[-2][0] if len(out_tokens) >= 2 else None
+                pref_d = "d" if prev_before_d == r"\cdot" else "\\, d"
+                out_tokens[-1] = (f"{pref_d}{tt}", dx0, float(tx1), dh)
+            elif tt in ("dx", "dy", "dz", "dt", "du", "dv", "dr", "ds", "dV", "dS", "dA", "dθ"):
+                pref_d = "" if (out_tokens and out_tokens[-1][0] == r"\cdot") else "\\, "
+                out_tokens.append((f"{pref_d}{tt}", float(tx0), float(tx1), tok_h))
+            else:
+                out_tokens.append((tt, float(tx0), float(tx1), tok_h))
+        s_i += 1
+
+    # 5. Sett sammen segmentet med ryddige matematiske mellomrom
+    if not out_tokens:
+        return "", used_cis
+    parts: List[str] = []
+    for idx_t, (tok, _, _, _) in enumerate(out_tokens):
+        if idx_t == 0:
+            parts.append(tok)
+            continue
+        prev = out_tokens[idx_t - 1][0]
+        if tok in (",", ".", ")", "]", "}"):
+            parts.append(tok)
+        elif prev in ("(", "[", "{"):
+            parts.append(tok)
+        elif tok == "(" and re.match(r"^[A-Za-z]+$", prev) and prev not in ("d",):
+            # Funksjonskall som `f(x,y,z)`, `sin(x)` uten luft før `(`
+            parts.append(tok)
+        else:
+            parts.append(" " + tok)
+
+    seg_out = "".join(parts).strip()
+    seg_out = re.sub(r"([A-Za-z])\.,", r"\1,", seg_out)
+    return seg_out, used_cis
+
+
 def _detect_display_big_op_equations(
     engine,
     gray: np.ndarray,
@@ -1914,21 +3226,21 @@ def _detect_display_big_op_equations(
     consumed: set,
 ) -> int:
     """
-    Oppdager hele frittstående display-ligninger med store operatorer (`∫`, `∮`, `∑`, `∏` —
-    inkludert dobbelt-/trippelintegraler i både skråstilt KaTeX/LaTeX og oppreist Cambria Math!),
-    selv når DBNet enten hoppet over integraltegnene eller la en ødelagt boks oppå dem.
-    Rekonstruerer hele ligningen komplett med:
-      - Venstreside (f.eks. `I =`)
-      - Hver stor operator med nedre/øvre grenser (`\\int_{0}^{1} \\int_{y}^{1}`)
-      - Integrand inkl. vanlige og nøstede eksponenter (`e^{x^2}`)
-      - Differensialer (`\\, dx \\, dy`)
+    Oppdager hele frittstående display-ligninger med store operatorer i både én- og flerdimensjonal
+    kalkulus (`∫`, `∬`, `∭`, `∮`, `∯`, `∰`, `∑`, `∏` — i både skråstilt KaTeX/LaTeX og oppreist
+    Cambria Math / Segoe UI Symbol!), inkludert:
+      - Itererte dobbelt- og trippelintegraler (`I = \\int_0^1 \\int_0^{1-x} \\int_0^{1-x-y} f(x,y,z) \\, dz \\, dy \\, dx`)
+      - Gauss' divergensteorem (`\\iiint_E (\\nabla \\cdot F) \\, dV = \\oiint_{\\partial E} F \\cdot dS`)
+      - Stokes' teorem (`\\iint_S (\\nabla \\times F) \\cdot dS = \\oint_{\\partial S} F \\cdot dr`)
+      - Greens teorem (`\\oint_C (P \\, dx + Q \\, dy) = \\iint_D (\\frac{\\partial Q}{\\partial x} - \\frac{\\partial P}{\\partial y}) \\, dA`)
+      - Lukkede linjeintegraler med vektorpiler (`\\oint_C \\vec{F} \\cdot d\\vec{r}`)
     """
     if cv2 is None or engine is None or not hasattr(engine, "text_recognizer"):
         return 0
 
     H, W = mask.shape[:2]
     min_op_h = max(32.0 * scale * 0.72, ref_h_prep * 1.65)
-    max_op_h = max(180.0 * scale, ref_h_prep * 7.0)
+    max_op_h = max(180.0 * scale, ref_h_prep * 7.5)
 
     big_ops = []
     for ci, c in enumerate(comps):
@@ -1938,73 +3250,112 @@ def _detect_display_big_op_equations(
         if h < min_op_h or h > max_op_h or w < 5.0:
             continue
         sub = (labels[c["y0"]:c["y1"], c["x0"]:c["x1"]] == c["label"]).astype(np.uint8) * 255
-        if _is_tall_integral_crop(sub):
-            big_ops.append({"ci": ci, "sym": "∫", **c})
+        int_sym = _classify_tall_integral_crop(sub)
+        if int_sym is not None:
+            big_ops.append({"cis": [ci], "sym": int_sym, **c})
             continue
-        # Sjekk også høye `∑`, `∏`, `∮` som er udekket eller i en lavtillitsboks
-        if w >= h * 0.35 and w <= h * 1.40:
+        # Sjekk også høye `∑`, `∏`, `∮`, `∯`, `∰`, `∬`, `∭`
+        if w >= h * 0.32 and w <= h * 1.65:
             res = clf.classify(
                 sub,
-                allowed_symbols={"∑", "∏", "∮"},
-                min_score=0.72,
+                allowed_symbols={"∑", "∏", "∮", "∯", "∰", "∬", "∭"},
+                min_score=0.70,
                 min_margin=0.04,
                 in_math_context=True,
                 is_tall_operator=True,
             )
             if res is not None:
-                big_ops.append({"ci": ci, "sym": res[0], **c})
+                big_ops.append({"cis": [ci], "sym": res[0], **c})
 
     if not big_ops:
         return 0
 
-    # Grupper store operatorer på samme horisontale display-linje (f.eks. dobbeltintegral `∫ ∫`)
-    big_ops.sort(key=lambda o: (o["cy"], o["x0"]))
-    op_groups: List[List[dict]] = []
+    # Grupper FØRST alle store operatorer i horisontale rader etter `cy`, sorter deretter hver rad etter `x0`,
+    # og splitt kun ved brede tomme spaltehull (> 6.5 * ref_h_prep)! Slik havner ALLE stammer i `∬`/`∭`
+    # samt begge sider av `=` (Stokes, Gauss, Green) garantert i samme radgruppe!
+    big_ops.sort(key=lambda o: o["cy"])
+    raw_rows: List[List[dict]] = []
     for op in big_ops:
         placed = False
-        for grp in op_groups:
-            ref_op = grp[-1]
-            if (
-                abs(op["cy"] - ref_op["cy"]) <= max(op["h"], ref_op["h"]) * 0.35
-                and 0.0 <= (op["x0"] - ref_op["x1"]) <= max(ref_h_prep * 8.0, op["h"] * 3.0)
-            ):
-                grp.append(op)
+        for row in raw_rows:
+            row_cy = _median([r["cy"] for r in row])
+            row_h = max(r["h"] for r in row)
+            if abs(op["cy"] - row_cy) <= max(op["h"], row_h) * 0.42:
+                row.append(op)
                 placed = True
                 break
         if not placed:
-            op_groups.append([op])
+            raw_rows.append([op])
+
+    op_groups: List[List[dict]] = []
+    for row in raw_rows:
+        row.sort(key=lambda o: o["x0"])
+        cur_grp = [row[0]]
+        for op in row[1:]:
+            ref_op = cur_grp[-1]
+            gap_x = float(op["x0"] - ref_op["x1"])
+            if gap_x <= max(ref_h_prep * 26.0, op["h"] * 12.0):
+                row_y0 = min(op["y0"], ref_op["y0"]) - ref_h_prep * 0.4
+                row_y1 = max(op["y1"], ref_op["y1"]) + ref_h_prep * 0.4
+                mid_xs = sorted(
+                    [ref_op["x1"]]
+                    + [c_b["x0"] for c_b in comps if row_y0 <= c_b["cy"] <= row_y1 and ref_op["x1"] <= c_b["cx"] <= op["x0"]]
+                    + [op["x0"]]
+                )
+                max_void = 0.0
+                for k_m in range(len(mid_xs) - 1):
+                    max_void = max(max_void, float(mid_xs[k_m + 1] - mid_xs[k_m]))
+                if max_void <= max(ref_h_prep * 6.5, op["h"] * 3.0):
+                    cur_grp.append(op)
+                    continue
+            op_groups.append(cur_grp)
+            cur_grp = [op]
+        op_groups.append(cur_grp)
+
+    ALL_INT_SYMS = {"∫", "∬", "∭", "∮", "∯", "∰"}
+    OP_TO_LATEX = {
+        "∫": r"\int",
+        "∬": r"\iint",
+        "∭": r"\iiint",
+        "∮": r"\oint",
+        "∯": r"\oiint",
+        "∰": r"\oiiint",
+        "∑": r"\sum",
+        "∏": r"\prod",
+    }
 
     eqs_found = 0
     for grp in op_groups:
         grp.sort(key=lambda o: o["x0"])
-        # Sjekk at denne gruppen faktisk har en ekte display-integral/sum-kontekst (grenser eller integrand)
-        # og IKKE tilhører en vanlig enkelt-linje prosa-boks med mange ord!
         grp_y0 = min(o["y0"] for o in grp)
         grp_y1 = max(o["y1"] for o in grp)
         grp_h = float(grp_y1 - grp_y0)
         grp_cy = 0.5 * (grp_y0 + grp_y1)
-        band_y0 = max(0, int(grp_y0 - ref_h_prep * 0.70))
-        band_y1 = min(H, int(grp_y1 + ref_h_prep * 0.75))
+        band_y0 = max(0, int(grp_y0 - ref_h_prep * 0.85))
+        band_y1 = min(H, int(grp_y1 + ref_h_prep * 0.95))
 
-        # Sjekk om det finnes andre store konstruksjoner som allerede har dekket dette (f.eks. brøk/rot i `∑ 1/n^2 = ∫ √(x+1)`!)
-        # For å ikke ødelegge eksisterende 2D-brøk/rot-pipeline, kjør kun display-integralligningsbyggeren
-        # når det er et skråstilt KaTeX-integral eller når eksisterende bokser mangler selve integraltegnene!
-        grp_orig_x0 = (grp[0]["x0"] - border_px) / scale
-        grp_orig_x1 = (grp[-1]["x1"] - border_px) / scale
-        grp_orig_y0 = (grp_y0 - border_px) / scale
-        grp_orig_y1 = (grp_y1 - border_px) / scale
-        has_root_or_frac_on_line = any(
+        # Utsett til gammel 2D-pipeline KUN dersom linjen har kvadratrot `√` (eller `∑` + brøkstrek),
+        # slik at eksisterende `∑_{n=1}^{∞} \frac{1}{n^2} = ∫_{0}^{∞} √(X+1) dx` bevares 100 %,
+        # mens Greens teorem (`\oint_C ... = \iint_D (\frac{\partial Q}{\partial x} - ...)`) håndteres her!
+        has_root_on_line = any(
             abs(b["center_y"] - (grp_cy - border_px) / scale) <= (grp_h / scale) * 0.85
-            and ("\\frac" in b["text"] or "√" in b["text"] or "\\sqrt" in b["text"])
+            and ("√" in b["text"] or "\\sqrt" in b["text"])
             for b in boxes
         )
-        # Sjekk også om det finnes en horisontal brøkstrek eller rottegn i rå-komponentene på samme rad
-        has_raw_frac_or_root = False
+        has_sum_op = any(o["sym"] in ("∑", "∏") for o in grp)
+        has_raw_root = False
+        has_raw_frac = False
         for c_chk in comps:
             if c_chk["cy"] < band_y0 or c_chk["cy"] > band_y1:
                 continue
-            if c_chk["w"] >= ref_h_prep * 1.1 and c_chk["h"] <= max(6, ref_h_prep * 0.25) and c_chk["fill"] >= 0.65:
-                # Utelukk `=` (to parallelle streker med lik bredde)
+            if c_chk["h"] >= ref_h_prep * 0.95 and c_chk["w"] >= c_chk["h"] * 0.85 and c_chk["fill"] <= 0.30:
+                # Verifiser at dette faktisk har en horisontal topp-overstrek som et rottegn `√` (ikke et vidt integral)
+                sub_r = (labels[c_chk["y0"]:c_chk["y1"], c_chk["x0"]:c_chk["x1"]] == c_chk["label"]).astype(np.uint8) * 255
+                top_strip = sub_r[: max(2, int(c_chk["h"] * 0.16)), int(c_chk["w"] * 0.25):]
+                if top_strip.size > 0 and float((top_strip > 0).any(axis=0).mean()) >= 0.72:
+                    has_raw_root = True
+                    break
+            if has_sum_op and c_chk["w"] >= ref_h_prep * 1.1 and c_chk["h"] <= max(6, ref_h_prep * 0.25) and c_chk["fill"] >= 0.65:
                 if not any(
                     o2 is not c_chk
                     and abs(o2["cx"] - c_chk["cx"]) <= 4
@@ -2012,14 +3363,9 @@ def _detect_display_big_op_equations(
                     and 1 <= abs(o2["cy"] - c_chk["cy"]) <= 12
                     for o2 in comps
                 ):
-                    has_raw_frac_or_root = True
-                    break
-            if c_chk["h"] >= ref_h_prep * 0.95 and c_chk["w"] >= c_chk["h"] * 0.85 and c_chk["fill"] <= 0.30:
-                has_raw_frac_or_root = True
-                break
-        if has_root_or_frac_on_line or has_raw_frac_or_root:
-            # La den ordinære brøk+rot+grense-pipelinen håndtere sammensatte formler med brøker/røtter,
-            # men legg likevel inn de gjenkjente `∫`-boksene slik at `_attach_big_operator_limits` finner dem!
+                    has_raw_frac = True
+
+        if has_root_on_line or has_raw_root or (has_sum_op and has_raw_frac):
             for op in grp:
                 ox0 = (op["x0"] - border_px) / scale
                 oy0 = (op["y0"] - border_px) / scale
@@ -2027,19 +3373,60 @@ def _detect_display_big_op_equations(
                 oy1 = (op["y1"] - border_px) / scale
                 if not any(_overlap_ratio_xy(b, _make_box(ox0, oy0, ox1, oy1, op["sym"], 0.94)) > 0.35 for b in boxes):
                     boxes.append(_make_box(ox0, oy0, ox1, oy1, op["sym"], 0.94))
-                consumed.add(op["ci"])
+                for ci_o in op["cis"]:
+                    consumed.add(ci_o)
             eqs_found += len(grp)
             continue
 
-        # Samle alle komponenter i display-båndet (begrenset horisontalt slik at sidemarg/andre kolonner holdes unna)
-        op_cis = {o["ci"] for o in grp}
+        # Samle alle komponenter i display-båndet
+        op_cis = {ci_o for o in grp for ci_o in o["cis"]}
         band_ccs = [
             (ci, c) for ci, c in enumerate(comps)
             if ci not in consumed
             and ci not in op_cis
             and band_y0 <= c["cy"] <= band_y1
-            and (grp[0]["x0"] - ref_h_prep * 5.0) <= c["cx"] <= (grp[-1]["x1"] + ref_h_prep * 14.0)
+            and (grp[0]["x0"] - ref_h_prep * 6.0) <= c["cx"] <= (grp[-1]["x1"] + ref_h_prep * 18.0)
         ]
+
+        # 1. Slå sammen tette nabostilte `∫` UTEN grenser mellom dem til `∬` / `∭` (f.eks. `∭_E`, `∬_S`),
+        #    men BEHOLD separate itererte integraler (`\int_0^1 \int_0^{1-x} \int_0^{1-x-y}`)!
+        merged_grp: List[dict] = []
+        g_i = 0
+        while g_i < len(grp):
+            cur = dict(grp[g_i])
+            cur["cis"] = list(cur["cis"])
+            int_count = {"∫": 1, "∬": 2, "∭": 3}.get(cur["sym"], 0)
+            if int_count in (1, 2):
+                while g_i + 1 < len(grp) and int_count < 3:
+                    nxt = grp[g_i + 1]
+                    nxt_cnt = {"∫": 1, "∬": 2}.get(nxt["sym"], 0)
+                    if nxt_cnt == 0 or int_count + nxt_cnt > 3:
+                        break
+                    gap_x = float(nxt["x0"] - cur["x1"])
+                    # Sjekk at ingen grense-CC ligger horisontalt mellom cur og nxt (over hele topp-/bunngrensebåndet!)
+                    has_between = any(
+                        (cur["x1"] - 2.0) <= c_b["cx"] <= (nxt["x0"] + 2.0)
+                        and (cur["y0"] - ref_h_prep * 0.90) <= c_b["cy"] <= (cur["y1"] + ref_h_prep * 0.90)
+                        for _, c_b in band_ccs
+                    )
+                    if -cur["w"] * 0.55 <= gap_x <= max(cur["w"] * 0.30, ref_h_prep * 0.28) and not has_between:
+                        int_count += nxt_cnt
+                        cur["sym"] = "∬" if int_count == 2 else "∭"
+                        cur["cis"].extend(nxt["cis"])
+                        cur["x0"] = min(cur["x0"], nxt["x0"])
+                        cur["y0"] = min(cur["y0"], nxt["y0"])
+                        cur["x1"] = max(cur["x1"], nxt["x1"])
+                        cur["y1"] = max(cur["y1"], nxt["y1"])
+                        cur["w"] = cur["x1"] - cur["x0"]
+                        cur["h"] = cur["y1"] - cur["y0"]
+                        cur["cx"] = 0.5 * (cur["x0"] + cur["x1"])
+                        cur["cy"] = 0.5 * (cur["y0"] + cur["y1"])
+                        g_i += 1
+                    else:
+                        break
+            merged_grp.append(cur)
+            g_i += 1
+        grp = merged_grp
 
         used_eq_cis = set(op_cis)
         full_x0 = grp[0]["x0"]
@@ -2047,50 +3434,110 @@ def _detect_display_big_op_equations(
         full_y0 = grp_y0
         full_y1 = grp_y1
 
-        # 1. Finn øvre og nedre grenser for hver stor operator i gruppen
-        op_strs = []
+        # Estimer hoved-grunnlinje på integrander/uttrykk i båndet
+        mid_bots = [
+            float(c["y1"]) for _, c in band_ccs
+            if abs(c["cy"] - grp_cy) <= grp_h * 0.24
+            and ref_h_prep * 0.38 <= c["h"] <= grp_h * 0.68
+        ]
+        eq_bot = float(_median(mid_bots)) if mid_bots else (grp_cy + ref_h_prep * 0.25)
+
+        # 2. Finn grenser og integrasjonsområder (`_0^1`, `_0^{1-x-y}`, `_E`, `_S`, `_{\partial S}`, `_{\partial E}`, `_C`, `_D`)
+        op_strs: List[str] = []
+        op_spans: List[Tuple[float, float]] = []  # (x0, x1 inkl. grenser) for ren segmentering
         for oi, op in enumerate(grp):
-            next_op_x0 = grp[oi + 1]["x0"] if (oi + 1 < len(grp)) else 1e9
-            is_int = op["sym"] in ("∫", "∮")
-            # For siste integral i gruppen: finn X-starten til første hoved-integrandtegn på midtlinjen
-            # slik at øvre grense ALDRI stjeler eksponenten til integranden (f.eks. `x^2` i `e^{x^2}`)!
+            next_op_x0 = float(grp[oi + 1]["x0"]) if (oi + 1 < len(grp)) else 1e9
+            is_int = op["sym"] in ALL_INT_SYMS
+
+            # Finn X-starten til første hoved-integrandtegn på midtlinjen etter denne operatoren
+            # (må ligge i vertikal midtsone av operatoren så verken øvre/nedre grense eller `f(x,y,z)` misforstås!)
             integrand_start_x = next_op_x0
-            if is_int and oi + 1 == len(grp):
-                mid_right = [
-                    c["x0"] for ci_m, c in band_ccs
-                    if ci_m not in used_eq_cis
-                    and c["x0"] >= op["x1"] + 2
-                    and abs(c["cy"] - grp_cy) <= grp_h * 0.22
-                    and c["h"] >= ref_h_prep * 0.35
-                ]
-                if mid_right:
-                    integrand_start_x = min(mid_right)
-            sup_ccs = []
-            sub_ccs = []
-            for ci, c in band_ccs:
-                if ci in used_eq_cis:
-                    continue
-                if c["h"] > op["h"] * 0.50:
-                    continue
-                if is_int:
-                    max_lim_x = min(integrand_start_x - 1.0, op["x1"] + ref_h_prep * 0.95)
-                    if not ((op["x0"] + op["w"] * 0.15) <= c["cx"] <= max_lim_x):
+            mid_right = [
+                float(c["x0"]) for ci_m, c in band_ccs
+                if ci_m not in used_eq_cis
+                and c["x0"] >= op["x1"] + 1
+                and c["x0"] < next_op_x0
+                and abs(c["cy"] - grp_cy) <= grp_h * 0.36
+                and (c["y0"] >= op["y0"] + op["h"] * 0.22 or c["h"] >= op["h"] * 0.56)
+                and c["y0"] < op["y1"] - op["h"] * 0.16
+                and c["y1"] > op["y0"] + op["h"] * 0.22
+                and c["h"] >= ref_h_prep * 0.34
+            ]
+            if mid_right:
+                integrand_start_x = min(integrand_start_x, min(mid_right))
+
+            sup_ccs: List[Tuple[int, dict]] = []
+            sub_ccs: List[Tuple[int, dict]] = []
+
+            if is_int:
+                sub_max_cy = op["y1"] + max(ref_h_prep * 1.15, op["h"] * 0.44)
+                # A. Direkte under / direkte over operatoren (`\iiint\limits_E`, `\oiint\limits_{\partial E}`, `\oint_{\partial S}`)
+                for ci, c in band_ccs:
+                    if ci in used_eq_cis or c["h"] > op["h"] * 0.54:
                         continue
-                    if (op["y0"] - ref_h_prep * 0.65) <= c["cy"] <= (op["y0"] + op["h"] * 0.28):
+                    # Direkte under operatoren (kan ligge rett under `x0..x1`, også om integranden starter nær `x1`!)
+                    if (
+                        (op["x0"] - ref_h_prep * 0.55) <= c["cx"] <= min(integrand_start_x - 1.0 if c["y0"] < op["y1"] - 2 else op["x1"] + ref_h_prep * 0.85, next_op_x0 - 1.0)
+                        and c["y0"] >= op["y1"] - op["h"] * 0.28
+                        and c["cy"] <= sub_max_cy
+                    ):
+                        # Krev at hvis den starter til høyre for op["x1"] må den være før integranden eller tydelig under eq_bot
+                        if c["cx"] <= op["x1"] + ref_h_prep * 0.95 or c["cx"] < integrand_start_x:
+                            if c["x0"] < integrand_start_x - 1.0 or c["y0"] >= op["y1"] - 3:
+                                sub_ccs.append((ci, c))
+                    elif (
+                        (op["x0"] + op["w"] * 0.12) <= c["cx"] < min(integrand_start_x - 1.0, op["x1"] + ref_h_prep * 1.15)
+                        and (op["y0"] - max(ref_h_prep * 0.75, op["h"] * 0.30)) <= c["cy"] <= (op["y0"] + op["h"] * 0.28)
+                    ):
                         sup_ccs.append((ci, c))
-                    elif (op["y1"] - op["h"] * 0.28) <= c["cy"] <= (op["y1"] + ref_h_prep * 0.65):
-                        sub_ccs.append((ci, c))
-                else:
-                    if abs(c["cx"] - op["cx"]) > max(op["w"] * 0.95, ref_h_prep * 1.2):
+
+                # B. Utvid fler-tegns grenser horisontalt (f.eks. `1-x`, `1-x-y`, `2\pi`, `-\infty`, `\partial S`, `\partial E`)
+                #    men ALLTID strengt til venstre for `integrand_start_x` og `next_op_x0`!
+                def _grow_limit_ccs(seed_list: List[Tuple[int, dict]], is_upper: bool) -> List[Tuple[int, dict]]:
+                    if not seed_list:
+                        return seed_list
+                    seed_ids = {ci_s for ci_s, _ in seed_list}
+                    changed = True
+                    while changed:
+                        changed = False
+                        cur_x1 = max(c_s["x1"] for _, c_s in seed_list)
+                        cur_x0 = min(c_s["x0"] for _, c_s in seed_list)
+                        for ci_g, cg in band_ccs:
+                            if ci_g in used_eq_cis or ci_g in seed_ids or cg["h"] > op["h"] * 0.54:
+                                continue
+                            if cg["x0"] >= min(integrand_start_x - 1.0, next_op_x0 - 1.0):
+                                continue
+                            if is_upper:
+                                y_ok = (op["y0"] - max(ref_h_prep * 0.75, op["h"] * 0.30)) <= cg["cy"] <= (op["y0"] + op["h"] * 0.38) and cg["y0"] <= (op["y0"] + op["h"] * 0.24)
+                            else:
+                                y_ok = (op["y1"] - op["h"] * 0.30) <= cg["cy"] <= sub_max_cy
+                            if not y_ok:
+                                continue
+                            # Koble tett høyre eller venstre nabo innen rimelig grensebredde (støtter lange grenser som `1-x-y`!)
+                            right_ok = 0.0 <= float(cg["x0"] - cur_x1) <= ref_h_prep * 0.90 and (cg["x1"] - op["x1"]) <= max(ref_h_prep * 6.5, op["h"] * 1.8)
+                            left_ok = 0.0 <= float(cur_x0 - cg["x1"]) <= ref_h_prep * 0.65 and cg["x0"] >= op["x0"] - ref_h_prep * 0.65
+                            if right_ok or left_ok:
+                                seed_list.append((ci_g, cg))
+                                seed_ids.add(ci_g)
+                                changed = True
+                    return seed_list
+
+                sup_ccs = _grow_limit_ccs(sup_ccs, is_upper=True)
+                sub_ccs = _grow_limit_ccs(sub_ccs, is_upper=False)
+            else:
+                for ci, c in band_ccs:
+                    if ci in used_eq_cis or c["h"] > op["h"] * 0.54:
+                        continue
+                    if abs(c["cx"] - op["cx"]) > max(op["w"] * 1.15, ref_h_prep * 1.6):
                         continue
                     if c["y1"] <= op["y0"] + op["h"] * 0.25 and (op["y0"] - c["y1"]) <= ref_h_prep * 1.0:
                         sup_ccs.append((ci, c))
                     elif c["y0"] >= op["y1"] - op["h"] * 0.25 and (c["y0"] - op["y1"]) <= ref_h_prep * 1.0:
                         sub_ccs.append((ci, c))
 
-            def _rec_limit(lim_ccs: List[Tuple[int, dict]]) -> str:
+            def _rec_limit(lim_ccs: List[Tuple[int, dict]], is_domain_only: bool = False) -> Tuple[str, float, float]:
                 if not lim_ccs:
-                    return ""
+                    return "", float(op["x0"]), float(op["x1"])
                 nonlocal full_x0, full_x1, full_y0, full_y1
                 lim_ccs.sort(key=lambda item: item[1]["x0"])
                 lx0 = min(c["x0"] for _, c in lim_ccs)
@@ -2103,229 +3550,74 @@ def _detect_display_big_op_equations(
                 full_y1 = max(full_y1, ly1)
                 for ci_l, _ in lim_ccs:
                     used_eq_cis.add(ci_l)
-                # Sjekk ∞ først hvis enkelt-CC
-                m_lim = mask[ly0:ly1, lx0:lx1]
-                if len(lim_ccs) == 1:
-                    inf_res = clf.classify(m_lim, allowed_symbols={"∞"}, min_score=0.72, min_margin=0.04, in_math_context=True)
-                    if inf_res is not None:
-                        return "\\infty"
-                    if _is_italic_math_x_crop(m_lim):
-                        return "x"
-                lcrop = _prep_crop_for_rapid_recognizer(gray, lx0, ly0, lx1, ly1)
-                try:
-                    lrec, _ = engine.text_recognizer([lcrop])
-                    rt, rs = lrec[0] if lrec else ("", 0.0)
-                except Exception:
-                    rt, rs = "", 0.0
-                rt_s = unicodedata.normalize("NFKC", str(rt or "")).strip()
-                rs_f = float(rs or 0.0)
-                # Bevar tydelig gjenkjent variabelgrense som `y`, `x`, `a`, `b`, `n`, `t` selv ved moderat tillit!
-                if len(rt_s) == 1 and rt_s in "xyztkabnm" and rs_f >= 0.22:
-                    return rt_s
-                return _recognize_small_math_crop_fallback(rt_s, rs_f, m_lim, clf, prefer_digits=True).strip(".,;:'\"`")
+                txt_l = _recognize_math_expression_ccs(
+                    [c for _, c in lim_ccs],
+                    gray,
+                    mask,
+                    engine,
+                    clf,
+                    ref_h_prep,
+                    prefer_digits=(len(lim_ccs) == 1 and not is_domain_only),
+                    is_domain_only=is_domain_only,
+                )
+                # Enkelt-bokstavs områdenavn under område-/kurveintegral (`\oint_C`, `\iint_S`, `\iint_D`, `\iiint_E`)
+                if is_domain_only and len(txt_l) == 1 and txt_l in ("c", "s", "d", "e", "r", "v"):
+                    txt_l = txt_l.upper()
+                return txt_l, float(lx0), float(lx1)
 
-            sub_t = _rec_limit(sub_ccs)
-            sup_t = _rec_limit(sup_ccs)
-            cmd = {"∫": "\\int", "∮": "\\oint", "∑": "\\sum", "∏": "\\prod"}.get(op["sym"], op["sym"])
+            is_domain_sub = is_int and not sup_ccs
+            sub_t, sub_x0, sub_x1 = _rec_limit(sub_ccs, is_domain_only=is_domain_sub)
+            sup_t, sup_x0, sup_x1 = _rec_limit(sup_ccs, is_domain_only=False)
+            cmd = OP_TO_LATEX.get(op["sym"], op["sym"])
             if sub_t:
                 cmd += f"_{{{sub_t}}}"
             if sup_t:
                 cmd += f"^{{{sup_t}}}"
             op_strs.append(cmd)
+            op_spans.append((min(float(op["x0"]), sub_x0, sup_x0), max(float(op["x1"]), sub_x1, sup_x1)))
 
-        # 2. Venstreside (f.eks. `I =`) til venstre for første store operator
-        lhs_prefix = ""
-        first_x0 = grp[0]["x0"]
-        left_bars = [
-            (ci, c) for ci, c in band_ccs
-            if ci not in used_eq_cis
-            and (first_x0 - ref_h_prep * 2.2) <= c["cx"] < first_x0
-            and abs(c["cy"] - grp_cy) <= grp_h * 0.32
-            and c["h"] <= max(7, int(ref_h_prep * 0.25))
-            and (float(c["w"]) / max(1.0, float(c["h"]))) >= 2.2
-        ]
-        eq_x0 = first_x0
-        has_eq = False
-        if len(left_bars) >= 2:
-            left_bars.sort(key=lambda item: item[1]["cy"])
-            for i in range(len(left_bars) - 1):
-                ci_a, ca = left_bars[i]
-                ci_b, cb = left_bars[i + 1]
-                ux0, uy0 = min(ca["x0"], cb["x0"]), min(ca["y0"], cb["y0"])
-                ux1, uy1 = max(ca["x1"], cb["x1"]), max(ca["y1"], cb["y1"])
-                if _is_equals_sign_crop(mask[uy0:uy1, ux0:ux1]):
-                    has_eq = True
-                    eq_x0 = ux0
-                    used_eq_cis.add(ci_a)
-                    used_eq_cis.add(ci_b)
-                    full_x0 = min(full_x0, ux0)
-                    break
-
-        if has_eq:
-            lhs_ccs = [
+        # 3. Del resterende band_ccs inn i segmenter: før op_0, mellom op_i og op_{i+1}, og etter siste op!
+        eq_parts: List[str] = []
+        n_ops = len(grp)
+        for seg_idx in range(n_ops + 1):
+            x_left = -1e9 if seg_idx == 0 else op_spans[seg_idx - 1][1] - 2.0
+            x_right = 1e9 if seg_idx == n_ops else float(grp[seg_idx]["x0"]) + 2.0
+            seg_ccs = [
                 (ci, c) for ci, c in band_ccs
                 if ci not in used_eq_cis
-                and (eq_x0 - ref_h_prep * 3.0) <= c["cx"] < eq_x0
-                and abs(c["cy"] - grp_cy) <= grp_h * 0.35
-                and c["h"] >= ref_h_prep * 0.35
+                and x_left <= c["cx"] <= x_right
+                and abs(c["cy"] - grp_cy) <= max(grp_h * 0.52, ref_h_prep * 1.9)
             ]
-            if lhs_ccs:
-                lx0 = min(c["x0"] for _, c in lhs_ccs)
-                ly0 = min(c["y0"] for _, c in lhs_ccs)
-                lx1 = max(c["x1"] for _, c in lhs_ccs)
-                ly1 = max(c["y1"] for _, c in lhs_ccs)
-                for ci_l, _ in lhs_ccs:
-                    used_eq_cis.add(ci_l)
-                full_x0 = min(full_x0, lx0)
-                lcrop = _prep_crop_for_rapid_recognizer(gray, lx0, ly0, lx1, ly1)
-                try:
-                    lrec, _ = engine.text_recognizer([lcrop])
-                    lt_raw, lsc_raw = lrec[0] if lrec else ("", 0.0)
-                except Exception:
-                    lt_raw, lsc_raw = "", 0.0
-                lt = _recognize_small_math_crop_fallback(
-                    lt_raw, float(lsc_raw or 0.0), mask[ly0:ly1, lx0:lx1], clf, prefer_digits=False
-                ).strip(".,;:'\"`")
-                if lt in ("l", "|", "1") and any(o["sym"] in ("∫", "∮") for o in grp):
-                    lt = "I"
-                lhs_prefix = f"{lt} = " if lt else "= "
-            else:
-                lhs_prefix = "= "
+            if seg_ccs:
+                seg_str, seg_used = _parse_math_segment_ccs(
+                    seg_ccs,
+                    gray,
+                    mask,
+                    labels,
+                    engine,
+                    clf,
+                    scale,
+                    ref_h_prep,
+                    grp_cy,
+                    eq_bot,
+                    is_lhs_before_first_op=(seg_idx == 0),
+                )
+                if seg_str:
+                    eq_parts.append(seg_str)
+                    for ci_s in seg_used:
+                        used_eq_cis.add(ci_s)
+                    for ci_s, c_s in seg_ccs:
+                        if ci_s in seg_used:
+                            full_x0 = min(full_x0, c_s["x0"])
+                            full_x1 = max(full_x1, c_s["x1"])
+                            full_y0 = min(full_y0, c_s["y0"])
+                            full_y1 = max(full_y1, c_s["y1"])
 
-        # 3. Integrand + differensialer til høyre for siste store operator
-        last_op_x1 = grp[-1]["x1"]
-        right_ccs = [
-            (ci, c) for ci, c in band_ccs
-            if ci not in used_eq_cis
-            and c["x0"] >= last_op_x1 - 2
-            and abs(c["cy"] - grp_cy) <= grp_h * 0.45
-        ]
-        right_ccs.sort(key=lambda item: item[1]["x0"])
+            if seg_idx < n_ops:
+                eq_parts.append(op_strs[seg_idx])
 
-        # Estimer hoved-grunnlinje på integranden (fra de nederste normale tegnene som `e`, `d`, `x`, `y`)
-        eq_bot = grp_cy + ref_h_prep * 0.25
-        if right_ccs:
-            low_bots = [float(c["y1"]) for _, c in right_ccs if c["cy"] >= grp_cy - ref_h_prep * 0.15 and c["h"] >= ref_h_prep * 0.38]
-            if low_bots:
-                eq_bot = _median(low_bots)
-
-        rhs_parts = []
-        r_i = 0
-        while r_i < len(right_ccs):
-            ci_c, c = right_ccs[r_i]
-            used_eq_cis.add(ci_c)
-            full_x1 = max(full_x1, c["x1"])
-            full_y0 = min(full_y0, c["y0"])
-            full_y1 = max(full_y1, c["y1"])
-
-            # Sjekk om dette er en hevet eksponent etter forrige token (f.eks. `x^2` etter `e`!)
-            is_raised_exp = bool(rhs_parts) and (float(c["y1"]) <= eq_bot - ref_h_prep * 0.22)
-            if is_raised_exp:
-                # Samle tett sammenhengende hevede eksponent-CCs
-                exp_grp = [(ci_c, c)]
-                while r_i + 1 < len(right_ccs):
-                    ci_n, cn = right_ccs[r_i + 1]
-                    if float(cn["y1"]) <= eq_bot - ref_h_prep * 0.22 and float(cn["x0"] - exp_grp[-1][1]["x1"]) <= ref_h_prep * 0.45:
-                        exp_grp.append((ci_n, cn))
-                        used_eq_cis.add(ci_n)
-                        full_x1 = max(full_x1, cn["x1"])
-                        r_i += 1
-                    else:
-                        break
-                ex0 = min(x["x0"] for _, x in exp_grp)
-                ey0 = min(x["y0"] for _, x in exp_grp)
-                ex1 = max(x["x1"] for _, x in exp_grp)
-                ey1 = max(x["y1"] for _, x in exp_grp)
-                g_sub = gray[ey0:ey1, ex0:ex1]
-                m_sub = mask[ey0:ey1, ex0:ex1]
-                nested = _try_split_nested_exponent(g_sub, m_sub, engine, clf)
-                if nested:
-                    rhs_parts[-1] = f"{rhs_parts[-1]}^{{{nested}}}"
-                else:
-                    ecrop = _prep_crop_for_rapid_recognizer(gray, ex0, ey0, ex1, ey1)
-                    try:
-                        erec, _ = engine.text_recognizer([ecrop])
-                        et_raw, esc_raw = erec[0] if erec else ("", 0.0)
-                    except Exception:
-                        et_raw, esc_raw = "", 0.0
-                    et = _recognize_small_math_crop_fallback(et_raw, float(esc_raw or 0.0), m_sub, clf, prefer_digits=False).strip(".,;:'\"`")
-                    if et:
-                        et_fmt = et if len(et) == 1 else f"{{{et}}}"
-                        rhs_parts[-1] = f"{rhs_parts[-1]}^{et_fmt}"
-                r_i += 1
-                continue
-
-            # Samle vanlig horisontalt ord/differensial-token (f.eks. `e`, `dx`, `dy`, `sin(x)`)
-            tok_grp = [(ci_c, c)]
-            while r_i + 1 < len(right_ccs):
-                ci_n, cn = right_ccs[r_i + 1]
-                # Stopp hvis neste er en hevet eksponent eller det er et tydelig skille (f.eks. mellom `dx` og `dy`)
-                if float(cn["y1"]) <= eq_bot - ref_h_prep * 0.22:
-                    break
-                if float(cn["x0"] - tok_grp[-1][1]["x1"]) > max(2.8 * scale, ref_h_prep * 0.15):
-                    break
-                tok_grp.append((ci_n, cn))
-                used_eq_cis.add(ci_n)
-                full_x1 = max(full_x1, cn["x1"])
-                full_y0 = min(full_y0, cn["y0"])
-                full_y1 = max(full_y1, cn["y1"])
-                r_i += 1
-
-            tx0 = min(x["x0"] for _, x in tok_grp)
-            ty0 = min(x["y0"] for _, x in tok_grp)
-            tx1 = max(x["x1"] for _, x in tok_grp)
-            ty1 = max(x["y1"] for _, x in tok_grp)
-            m_tok = mask[ty0:ty1, tx0:tx1]
-            tcrop = _prep_crop_for_rapid_recognizer(gray, tx0, ty0, tx1, ty1)
-            try:
-                trec, _ = engine.text_recognizer([tcrop])
-                tt_raw, tsc_raw = trec[0] if trec else ("", 0.0)
-            except Exception:
-                tt_raw, tsc_raw = "", 0.0
-            tt = unicodedata.normalize("NFKC", str(tt_raw or "")).strip()
-            tsc = float(tsc_raw or 0.0)
-
-            # Sjekk sammenslått `dx` der KaTeX kursiv `x` berørte `d` (bredde ~1.2–2× høyde, gjenkjent som `'d'`/`'da'`/`'dc'`)!
-            if (
-                len(tok_grp) == 1
-                and (tx1 - tx0) >= (ty1 - ty0) * 1.15
-                and tt in ("d", "da", "dc", "cl", "a", "")
-            ):
-                tok_w = tx1 - tx0
-                # Prøv å finne dalen mellom `d`-stammen og `x` (typisk rundt 48..60 % av bredden)
-                col_sum = (mask[ty0:ty1, tx0:tx1] > 0).sum(axis=0)
-                v_lo = max(1, int(round(tok_w * 0.42)))
-                v_hi = min(tok_w - 4, int(round(tok_w * 0.62)))
-                cand_splits = []
-                if v_hi > v_lo:
-                    cand_splits.append(tx0 + v_lo + int(np.argmin(col_sum[v_lo:v_hi])) + 1)
-                for frac in (0.50, 0.55, 0.59):
-                    cand_splits.append(tx0 + int(round(tok_w * frac)))
-                for split_x in cand_splits:
-                    if split_x >= tx1 - 5:
-                        continue
-                    right_half = mask[ty0:ty1, split_x:tx1]
-                    ys_r, xs_r = np.where(right_half > 0)
-                    if len(xs_r) >= 10:
-                        rh_crop = right_half[int(ys_r.min()):int(ys_r.max()) + 1, int(xs_r.min()):int(xs_r.max()) + 1]
-                        if _is_italic_math_x_crop(rh_crop):
-                            tt = "dx"
-                            tsc = 0.90
-                            break
-
-            if not tt or tsc < 0.25:
-                tt = _recognize_small_math_crop_fallback(tt, tsc, m_tok, clf, prefer_digits=False).strip(".,;:'\"`")
-
-            if tt:
-                if tt in ("dx", "dy", "dz", "dt", "du", "dv", "dr", "dθ"):
-                    rhs_parts.append(f"\\, {tt}")
-                else:
-                    rhs_parts.append(tt)
-            r_i += 1
-
-        eq_body = f"{lhs_prefix}{' '.join(op_strs)}"
-        if rhs_parts:
-            eq_body += " " + " ".join(rhs_parts)
+        eq_body = " ".join(p for p in eq_parts if p).strip()
+        eq_body = re.sub(r"\s{2,}", " ", eq_body)
         eq_latex = f"$${eq_body}$$"
 
         orig_x0 = (full_x0 - border_px) / scale
@@ -2497,15 +3789,15 @@ def _is_cjk_homoglyph(ch: str) -> bool:
     return (0x4E00 <= o <= 0x9FFF) or (0x3400 <= o <= 0x4DBF)
 
 
-def _line_needs_inline_math_scan(box: dict, force_math_mode: bool) -> bool:
+def _line_needs_inline_math_scan(box: dict, force_math_mode: bool, row_has_math: bool = False) -> bool:
     """Avgjør om en bred DBNet-linjeboks kan inneholde tapte/forvrengte inline mattesymboler."""
     txt = box["text"].strip()
-    if len(txt) < 3:
+    if len(txt) < (2 if row_has_math else 3):
         return False
     # Ikke re-splitt bokser som allerede er rekonstruert som LaTeX-brøk, matrise eller script
     if "\\frac{" in txt or "\\begin{" in txt or "$" in txt:
         return False
-    if force_math_mode:
+    if force_math_mode or row_has_math:
         return True
     # CJK-homoglyf fra PP-OCRv4 (f.eks. '入' for gresk 'λ'!) må alltid skannes av MathSymbolClassifier
     if any(_is_cjk_homoglyph(ch) for ch in txt):
@@ -2513,7 +3805,10 @@ def _line_needs_inline_math_scan(box: dict, force_math_mode: bool) -> bool:
     # Lav/middels OCR-tillit kombinert med operatorer/matte-tegn eller tomme hull ("a  b", "6  2")
     if _has_math_symbol(txt):
         return True
-    if box["score"] < 0.87 and any(c in txt for c in "=<>+-/|^_~±≤≥≠≈←→⇒△"):
+    if box["score"] < 0.90 and any(c in txt for c in "=<>+-/|^_~±≤≥≠≈←→⇒△"):
+        return True
+    # Vektor-/gradient-uttrykk der ∇ ofte leses som 'V'/'A' eller · faller ut (`Vf =`, `V x F`, `div F = VF`)
+    if any(c in txt for c in "=<>±≤≥≠≈←→⇒△") and len(re.findall(r"[A-Za-zÆØÅæøå]{4,}", txt)) <= 2:
         return True
     if "  " in txt and any(c in txt for c in "=<>+-/"):
         return True
@@ -2969,7 +4264,13 @@ def _refine_math_lines_by_glyph_split(
     total_math_found = 0
 
     for bi, b in enumerate(boxes):
-        if not _line_needs_inline_math_scan(b, force_math_mode):
+        row_has_math = any(
+            oi != bi
+            and abs(ob["center_y"] - b["center_y"]) <= max(b["height"], ob["height"]) * 0.90
+            and ("\\frac" in ob["text"] or "$" in ob["text"] or _has_math_symbol(ob["text"]))
+            for oi, ob in enumerate(boxes)
+        )
+        if not _line_needs_inline_math_scan(b, force_math_mode, row_has_math=row_has_math):
             continue
         bx0 = max(0, int(math.floor(b["left"] * scale + border_px)) - 2)
         by0 = max(0, int(math.floor(b["top"] * scale + border_px)) - 3)
@@ -2977,7 +4278,7 @@ def _refine_math_lines_by_glyph_split(
         by1 = min(H, int(math.ceil(b["bottom"] * scale + border_px)) + 3)
         bw = bx1 - bx0
         bh = by1 - by0
-        if bw < 24 or bh < 10 or bh > 220:
+        if bw < (16 if row_has_math else 24) or bh < 10 or bh > 220:
             continue
 
         line_mask = mask[by0:by1, bx0:bx1]
@@ -2998,14 +4299,16 @@ def _refine_math_lines_by_glyph_split(
         if len(raw_ccs) < 2:
             continue
 
-        # Grupper vertikalt overlappende CCs til tegn-klynger (÷, ≡, ≈, ±, ≤, ≥, ⊆, ⇒, =, i, j, :, ;)
+        # Grupper vertikalt overlappende CCs til tegn-klynger (÷, ≡, ≈, ±, ≤, ≥, ⊆, ⇒, =, i, j, :, ;, \vec{F}, \hat{n})
         raw_ccs.sort(key=lambda c: c[0])
         clusters: List[List[int]] = []
+        cluster_members: List[List[List[int]]] = []
         for c in raw_ccs:
             lx0, ly0, lx1, ly1, area = c
             cw = lx1 - lx0
             attached = False
-            for cl in reversed(clusters):
+            for idx_cl in range(len(clusters) - 1, -1, -1):
+                cl = clusters[idx_cl]
                 cl_w = cl[2] - cl[0]
                 ov_x = min(lx1, cl[2]) - max(lx0, cl[0])
                 min_w = max(1, min(cw, cl_w))
@@ -3016,19 +4319,20 @@ def _refine_math_lines_by_glyph_split(
                     cl[2] = max(cl[2], lx1)
                     cl[3] = max(cl[3], ly1)
                     cl[4] += area
+                    cluster_members[idx_cl].append(c)
                     attached = True
                     break
                 if lx0 - cl[2] > bh * 0.5:
                     break
             if not attached:
                 clusters.append([lx0, ly0, lx1, ly1, area])
+                cluster_members.append([c])
 
         if len(clusters) < 2:
             continue
 
         # Klassifiser hver klynge som enten sikkert mattesymbol eller vanlig tekst-klynge
         math_hits_in_line: Dict[int, Tuple[str, float]] = {}
-        line_has_strong_math = False
         b_txt_raw = b["text"].strip()
         alpha_words = re.findall(r"[A-Za-zÆØÅæøå]{3,}", b_txt_raw)
         is_clean_prose_line = (
@@ -3038,6 +4342,36 @@ def _refine_math_lines_by_glyph_split(
             and not any(op in b_txt_raw for op in "=<>+-/|^_~")
             and "  " not in b_txt_raw
         )
+        line_has_strong_math = row_has_math and not is_clean_prose_line
+
+        # Sjekk overliggende vektor-aksenter (`\vec{F}`, `\vec{r}`, `\hat{i}`, `\hat{j}`, `\hat{k}`, `\hat{n}`) i vertikale 2-CC-klynger!
+        if not is_clean_prose_line:
+            for ci, mems in enumerate(cluster_members):
+                if len(mems) != 2:
+                    continue
+                top_m, bot_m = sorted(mems, key=lambda m: m[1])
+                tw, th = top_m[2] - top_m[0], top_m[3] - top_m[1]
+                bw_m, bh_m = bot_m[2] - bot_m[0], bot_m[3] - bot_m[1]
+                if top_m[3] <= bot_m[1] + 3 and bh_m >= max(8, int(bh * 0.36)) and th <= bh_m * 0.52:
+                    acc_crop = line_mask[top_m[1]:top_m[3], top_m[0]:top_m[2]]
+                    acc = _classify_overhead_accent(acc_crop, bw_m, bh_m)
+                    if acc in ("vec", "hat"):
+                        base_crop = _prep_crop_for_rapid_recognizer(
+                            gray, bx0 + bot_m[0], by0 + bot_m[1], bx0 + bot_m[2], by0 + bot_m[3]
+                        )
+                        try:
+                            brec, _ = engine.text_recognizer([base_crop])
+                            bt_raw, bsc_raw = brec[0] if brec else ("", 0.0)
+                        except Exception:
+                            bt_raw, bsc_raw = "", 0.0
+                        bt = _recognize_small_math_crop_fallback(
+                            bt_raw, float(bsc_raw or 0.0), line_mask[bot_m[1]:bot_m[3], bot_m[0]:bot_m[2]], clf, prefer_digits=False
+                        ).strip(".,;:'\"`")
+                        if acc == "hat" and bt in ("l", "1", "|", "I"):
+                            bt = "i"
+                        if bt and len(bt) == 1 and bt.isalpha():
+                            math_hits_in_line[ci] = (f"$\\{acc}{{{bt}}}$", 0.94)
+                            line_has_strong_math = True
 
         # Sjekk om venstre-klynge #0 er et ekte listepunkt (`•`, `●`, `▪`, `◦`) helt til venstre på raden!
         is_leftmost_on_row = not any(
@@ -3091,13 +4425,30 @@ def _refine_math_lines_by_glyph_split(
         if not math_hits_in_line or (not force_math_mode and not line_has_strong_math):
             continue
 
-        # Andre runde (nå som linjen er BEKREFTET som mattelinje): fang opp eventuelle greske bokstaver
-        # samt frittstående '=' (hindrer at små isolerte '=' mellom mattesymboler feilleses som 'II' / '"^'!)
+        # Andre runde (nå som linjen er BEKREFTET som mattelinje): fang opp eventuelle greske bokstaver,
+        # midtstilt prikkprodukt (`·` i f.eks. `∇ · F`), samt frittstående '='!
+        line_bots = [float(c[3]) for c in clusters if (c[3] - c[1]) >= bh * 0.45]
+        line_bot_est = float(_median(line_bots)) if line_bots else float(bh * 0.85)
+        line_cy_est = 0.5 * float(bh)
         for ci, (cx0, cy0, cx1, cy1, c_area) in enumerate(clusters):
             if ci in math_hits_in_line:
                 continue
             cw = cx1 - cx0
             ch = cy1 - cy0
+            if cw < 3 or ch < 3:
+                continue
+            # Midtstilt prikkprodukt `·` (tydelig over grunnlinjen og aldri helt til venstre som et listepunkt)
+            if ci > 0 and len(cluster_members[ci]) == 1:
+                c_dict = {
+                    "w": cw,
+                    "h": ch,
+                    "cy": 0.5 * (cy0 + cy1),
+                    "y1": cy1,
+                    "fill": float(c_area) / max(1.0, float(cw * ch)),
+                }
+                if _is_centered_cdot_cc(c_dict, line_cy_est, line_bot_est, float(bh)):
+                    math_hits_in_line[ci] = ("·", 0.94)
+                    continue
             if cw < 4 or ch < max(4, int(bh * 0.16)):
                 continue
             crop = line_mask[cy0:cy1, cx0:cx1]
@@ -3530,7 +4881,7 @@ def _attach_big_operator_limits(boxes: List[dict], ref_h: float) -> None:
         if not is_big_op and not is_lim:
             continue
 
-        is_integral = op_txt in ("∫", "∬", "∭", "∮")
+        is_integral = op_txt in ("∫", "∬", "∭", "∮", "∯", "∰")
         op_cx = 0.5 * (op_b["left"] + op_b["right"])
         op_w = op_b["width"]
         op_h = op_b["height"]
@@ -3965,7 +5316,7 @@ def enhance_math_ocr_boxes(
         "n": {"π", "∏", "∩", "η"}, "TT": {"π", "∏", "Π"}, "II": {"∏", "∥", "Π"}, "H": {"∏", "∥"},
         "A": {"∀", "Δ", "Λ"}, "V": {"∇", "∨", "∀", "√"}, "v": {"∨", "√", "ν"},
         "u": {"∪", "μ"}, "U": {"∪", "⋃"}, "c": {"⊂", "⊆"}, "C": {"⊂", "⊆", "ℂ"},
-        "e": {"∈", "ε"}, "a": {"α", "∂"}, "d": {"∂", "δ"}, "b": {"β"}, "y": {"γ", "ψ"},
+        "e": {"∈", "ε"}, "a": {"α", "∂"}, "d": {"∂", "δ"}, "6": {"∂"}, "o": {"∂", "σ"}, "b": {"β"}, "y": {"γ", "ψ"},
         "g": {"γ"}, "p": {"ρ", "π"}, "w": {"ω"}, "t": {"±", "τ", "⊥"}, "T": {"⊥", "Γ"},
         "R": {"ℝ"}, "Z": {"ℤ"}, "N": {"ℕ"}, "Q": {"ℚ", "Θ", "Ω"}, "P": {"Π", "ρ"},
         "#": {"≠"}, "=": {"≈", "≡", "≠", "⇒", "⇔"}, "~": {"≈", "∼", "≃"},

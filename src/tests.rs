@@ -2807,3 +2807,229 @@ img.save(r'{}')
         out.text
     );
 }
+
+#[test]
+fn test_ocr_multivariable_calculus_triple_contour_stokes_gauss_grad_e2e() {
+    use crate::math_render::parse_latex_math;
+    use crate::ocr::{OcrEngine, OcrMode};
+
+    // 1. Verifiser at 2D-matteparseren støtter alle flerdimensjonale operatorer inkl. \iiint, \oint, \oiint, \oiiint
+    let ast_gauss =
+        parse_latex_math(r"\iiint_{E} (\nabla \cdot \vec{F}) \, dV = \oiint_{\partial E} \vec{F} \cdot d\vec{S}");
+    let dbg_gauss = format!("{:?}", ast_gauss);
+    assert!(
+        dbg_gauss.contains("∭") && dbg_gauss.contains("∯") && dbg_gauss.contains("∇") && dbg_gauss.contains("∂"),
+        "Matte-parser skal støtte \\iiint, \\oiint, \\nabla og \\partial, fikk: {}",
+        dbg_gauss
+    );
+    let ast_vol = parse_latex_math(r"\oiiint_{\Omega} \curl \vec{F} \, dV");
+    let dbg_vol = format!("{:?}", ast_vol);
+    assert!(
+        dbg_vol.contains("∰") && dbg_vol.contains("curl"),
+        "Matte-parser skal støtte \\oiiint og \\curl, fikk: {}",
+        dbg_vol
+    );
+
+    // 2. Live E2E OCR-tester for alle hovedformer i flerdimensjonal kalkulus
+    let tmp = std::env::temp_dir();
+    let p_triple = tmp.join("test_mv_triple_e2e.png");
+    let p_gauss = tmp.join("test_mv_gauss_e2e.png");
+    let p_stokes = tmp.join("test_mv_stokes_e2e.png");
+    let p_green = tmp.join("test_mv_green_e2e.png");
+    let p_grad = tmp.join("test_mv_grad_e2e.png");
+
+    let py_gen = format!(
+        r#"
+from PIL import Image, ImageDraw, ImageFont
+
+f_big = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 60, index=1)
+f_txt = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 30, index=1)
+f_it  = ImageFont.truetype(r'C:\Windows\Fonts\cambriai.ttf', 30)
+f_lim = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 20, index=1)
+f_lim_it = ImageFont.truetype(r'C:\Windows\Fonts\cambriai.ttf', 20)
+f_hd  = ImageFont.truetype(r'C:\Windows\Fonts\segoeui.ttf', 24)
+
+def draw_vec_arrow(draw, x0, x1, y):
+    draw.line([(x0, y), (x1, y)], fill=0, width=2)
+    draw.line([(x1 - 5, y - 3), (x1, y)], fill=0, width=2)
+    draw.line([(x1 - 5, y + 3), (x1, y)], fill=0, width=2)
+
+def draw_frac(draw, cx, mid_y, num_str, den_str, fnt=f_lim):
+    nb = draw.textbbox((0, 0), num_str, font=fnt)
+    db = draw.textbbox((0, 0), den_str, font=fnt)
+    nw, nh = nb[2] - nb[0], nb[3] - nb[1]
+    dw, dh = db[2] - db[0], db[3] - db[1]
+    bw = max(nw, dw) + 10
+    draw.line([(cx - bw // 2, mid_y), (cx + bw // 2, mid_y)], fill=0, width=2)
+    draw.text((cx - nw // 2 - nb[0], mid_y - nh - 5 - nb[1]), num_str, fill=0, font=fnt)
+    draw.text((cx - dw // 2 - db[0], mid_y + 5 - db[1]), den_str, fill=0, font=fnt)
+
+y_op, y_tx = 86, 108
+
+# 1. Iterert trippelintegral
+im1 = Image.new('RGB', (980, 230), 'white')
+d = ImageDraw.Draw(im1)
+d.text((30, 18), 'Regn ut trippelintegralet:', fill=0, font=f_hd)
+d.text((55, y_tx), 'I', fill=0, font=f_it)
+d.text((78, y_tx), '=', fill=0, font=f_txt)
+d.text((112, y_op), '∫', fill=0, font=f_big)
+d.text((146, y_op - 10), '1', fill=0, font=f_lim)
+d.text((140, y_op + 58), '0', fill=0, font=f_lim)
+d.text((178, y_op), '∫', fill=0, font=f_big)
+d.text((212, y_op - 10), '1-x', fill=0, font=f_lim)
+d.text((206, y_op + 58), '0', fill=0, font=f_lim)
+d.text((264, y_op), '∫', fill=0, font=f_big)
+d.text((298, y_op - 10), '1-x-y', fill=0, font=f_lim)
+d.text((292, y_op + 58), '0', fill=0, font=f_lim)
+d.text((375, y_tx), 'f(x, y, z) dz dy dx', fill=0, font=f_it)
+im1.save(r'{}')
+
+# 2. Gauss' divergensteorem (trippelintegral + lukket flateintegral med ring)
+im2 = Image.new('RGB', (980, 230), 'white')
+d = ImageDraw.Draw(im2)
+d.text((30, 18), 'Gauss divergensteorem:', fill=0, font=f_hd)
+d.text((60, y_op), '∭', fill=0, font=f_big)
+d.text((88, y_op + 66), 'E', fill=0, font=f_lim_it)
+d.text((138, y_tx), '(∇ · F) dV  =', fill=0, font=f_txt)
+d.text((342, y_op), '∯', fill=0, font=f_big)
+d.text((356, y_op + 66), '∂E', fill=0, font=f_lim)
+d.text((406, y_tx), 'F · dS', fill=0, font=f_txt)
+im2.save(r'{}')
+
+# 3. Stokes' teorem (dobbeltintegral + ringet linjeintegral + vektorpiler)
+im3 = Image.new('RGB', (980, 230), 'white')
+d = ImageDraw.Draw(im3)
+d.text((30, 18), 'Stokes teorem:', fill=0, font=f_hd)
+d.text((60, y_op), '∬', fill=0, font=f_big)
+d.text((78, y_op + 66), 'S', fill=0, font=f_lim_it)
+d.text((120, y_tx), '(∇ × F) · dS  =', fill=0, font=f_txt)
+draw_vec_arrow(d, 184, 200, y_tx - 3)
+draw_vec_arrow(d, 253, 270, y_tx - 3)
+d.text((352, y_op), '∮', fill=0, font=f_big)
+d.text((360, y_op + 66), '∂S', fill=0, font=f_lim)
+d.text((402, y_tx), 'F · dr', fill=0, font=f_txt)
+draw_vec_arrow(d, 401, 418, y_tx - 3)
+draw_vec_arrow(d, 456, 470, y_tx + 3)
+im3.save(r'{}')
+
+# 4. Greens teorem (ringet linjeintegral + partielle brøker inni dobbeltintegral)
+im4 = Image.new('RGB', (980, 230), 'white')
+d = ImageDraw.Draw(im4)
+d.text((30, 18), 'Greens teorem:', fill=0, font=f_hd)
+d.text((60, y_op), '∮', fill=0, font=f_big)
+d.text((70, y_op + 66), 'C', fill=0, font=f_lim_it)
+d.text((104, y_tx), '(P dx + Q dy)  =', fill=0, font=f_txt)
+d.text((344, y_op), '∬', fill=0, font=f_big)
+d.text((362, y_op + 66), 'D', fill=0, font=f_lim_it)
+d.text((404, y_op + 4), '(', fill=0, font=f_big)
+draw_frac(d, 446, y_tx + 17, '∂Q', '∂x')
+d.text((476, y_tx), '-', fill=0, font=f_txt)
+draw_frac(d, 514, y_tx + 17, '∂P', '∂y')
+d.text((536, y_op + 4), ')', fill=0, font=f_big)
+d.text((564, y_tx), 'dA', fill=0, font=f_txt)
+im4.save(r'{}')
+
+# 5. Gradient, divergens, curl og Laplace-operator
+im5 = Image.new('RGB', (980, 340), 'white')
+d = ImageDraw.Draw(im5)
+d.text((40, 42), '∇f =', fill=0, font=f_txt)
+d.text((116, 20), '(', fill=0, font=f_big)
+draw_frac(d, 156, 58, '∂f', '∂x')
+d.text((178, 45), ',', fill=0, font=f_txt)
+draw_frac(d, 210, 58, '∂f', '∂y')
+d.text((232, 45), ',', fill=0, font=f_txt)
+draw_frac(d, 264, 58, '∂f', '∂z')
+d.text((284, 20), ')', fill=0, font=f_big)
+d.text((40, 128), 'div F = ∇ · F', fill=0, font=f_txt)
+d.text((40, 194), 'curl F = ∇ × F', fill=0, font=f_txt)
+d.text((40, 260), '∇', fill=0, font=f_txt)
+d.text((62, 250), '2', fill=0, font=f_lim)
+d.text((76, 260), 'f = Δf', fill=0, font=f_txt)
+im5.save(r'{}')
+"#,
+        p_triple.display(),
+        p_gauss.display(),
+        p_stokes.display(),
+        p_green.display(),
+        p_grad.display()
+    );
+
+    let ok = std::process::Command::new("python")
+        .arg("-c")
+        .arg(&py_gen)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        return;
+    }
+
+    let o_triple = OcrEngine::recognize_file_with_mode(&p_triple, OcrMode::AutoHybrid)
+        .expect("triple integral ocr");
+    let o_gauss = OcrEngine::recognize_file_with_mode(&p_gauss, OcrMode::AutoHybrid)
+        .expect("gauss divergence ocr");
+    let o_stokes = OcrEngine::recognize_file_with_mode(&p_stokes, OcrMode::AutoHybrid)
+        .expect("stokes theorem ocr");
+    let o_green = OcrEngine::recognize_file_with_mode(&p_green, OcrMode::AutoHybrid)
+        .expect("greens theorem ocr");
+    let o_grad = OcrEngine::recognize_file_with_mode(&p_grad, OcrMode::AutoHybrid)
+        .expect("gradient/div/curl/laplacian ocr");
+
+    for p in [&p_triple, &p_gauss, &p_stokes, &p_green, &p_grad] {
+        let _ = std::fs::remove_file(p);
+    }
+
+    assert!(
+        o_triple.text.contains(r"\int_{0}^{1}")
+            && o_triple.text.contains(r"\int_{0}^{1-x}")
+            && o_triple.text.contains(r"\int_{0}^{1-x-y}")
+            && o_triple.text.contains("f(x, y, z)")
+            && o_triple.text.contains("dz")
+            && o_triple.text.contains("dy")
+            && o_triple.text.contains("dx"),
+        "Iterert trippelintegral feilet:\n{}",
+        o_triple.text
+    );
+
+    assert!(
+        o_gauss.text.contains(r"\iiint_{E}")
+            && o_gauss.text.contains(r"\nabla \cdot F")
+            && o_gauss.text.contains("dV")
+            && o_gauss.text.contains(r"\oiint_{\partial E}")
+            && o_gauss.text.contains(r"F \cdot dS"),
+        "Gauss' divergensteorem (trippelintegral + lukket flateintegral) feilet:\n{}",
+        o_gauss.text
+    );
+
+    assert!(
+        o_stokes.text.contains(r"\iint_{S}")
+            && o_stokes.text.contains(r"\nabla \times \vec{F}")
+            && o_stokes.text.contains(r"d\vec{S}")
+            && o_stokes.text.contains(r"\oint_{\partial S}")
+            && o_stokes.text.contains(r"\vec{F} \cdot d\vec{r}"),
+        "Stokes' teorem (flateintegral + ringet linjeintegral + vektorpiler) feilet:\n{}",
+        o_stokes.text
+    );
+
+    assert!(
+        o_green.text.contains(r"\oint_{C}")
+            && o_green.text.contains(r"\iint_{D}")
+            && o_green.text.contains(r"\frac{\partial Q}{\partial x}")
+            && o_green.text.contains(r"\frac{\partial P}{\partial y}")
+            && o_green.text.contains("dA"),
+        "Greens teorem (ringet linjeintegral + partielle brøker) feilet:\n{}",
+        o_green.text
+    );
+
+    assert!(
+        o_grad.text.contains(r"\nabla f")
+            && o_grad.text.contains(r"\frac{\partial f}{\partial x}")
+            && o_grad.text.contains(r"\frac{\partial f}{\partial y}")
+            && o_grad.text.contains(r"\frac{\partial f}{\partial z}")
+            && o_grad.text.contains("∇ · F")
+            && o_grad.text.contains("∇ × F")
+            && o_grad.text.contains("Δ"),
+        "Gradient / divergens / curl / Laplace feilet:\n{}",
+        o_grad.text
+    );
+}

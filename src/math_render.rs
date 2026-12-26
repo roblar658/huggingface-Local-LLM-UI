@@ -1336,6 +1336,18 @@ impl LatexParser {
                 symbol: "∮".to_string(),
                 prefer_limits: false,
             }),
+            "oiint" | "varoiint" => Some(MathNode::BigOp {
+                symbol: "∯".to_string(),
+                prefer_limits: false,
+            }),
+            "oiiint" => Some(MathNode::BigOp {
+                symbol: "∰".to_string(),
+                prefer_limits: false,
+            }),
+            "idotsint" => Some(MathNode::BigOp {
+                symbol: "∫⋯∫".to_string(),
+                prefer_limits: false,
+            }),
             "sum" => Some(MathNode::BigOp {
                 symbol: "∑".to_string(),
                 prefer_limits: true,
@@ -1469,7 +1481,7 @@ impl LatexParser {
             "ln" | "log" | "exp" | "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "arcsin"
             | "arccos" | "arctan" | "sinh" | "cosh" | "tanh" | "coth" | "lim" | "limsup"
             | "liminf" | "sup" | "inf" | "max" | "min" | "arg" | "deg" | "det" | "dim" | "gcd"
-            | "hom" | "ker" | "lg" | "Pr" | "mod" | "bmod" => {
+            | "hom" | "ker" | "lg" | "Pr" | "mod" | "bmod" | "grad" | "curl" | "rot" => {
                 Some(MathNode::Text(cmd.to_string()))
             }
             "pmod" => {
@@ -2356,7 +2368,7 @@ fn measure_node_depth(
         }
 
         MathNode::BigOp { symbol, .. } => {
-            let is_integral = matches!(symbol.as_str(), "∫" | "∬" | "∭" | "∮");
+            let is_integral = matches!(symbol.as_str(), "∫" | "∬" | "∭" | "∮" | "∯" | "∰" | "∫⋯∫");
             let op_scale = if display_mode {
                 if is_integral { 1.72 } else { 1.58 }
             } else {
