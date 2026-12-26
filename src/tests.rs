@@ -2811,7 +2811,20 @@ img.save(r'{}')
 #[test]
 fn test_ocr_multivariable_calculus_triple_contour_stokes_gauss_grad_e2e() {
     use crate::math_render::parse_latex_math;
-    use crate::ocr::{OcrEngine, OcrMode};
+    use crate::ocr::{restore_norwegian_diacritics, OcrEngine, OcrMode};
+
+    // 0. Enhetstest: 3-ords sammenslåing ("Eidet" -> "E i det"), "0og" -> "0 og" og norske spesialtegn ("forste" -> "første")
+    let restored_3w = restore_norwegian_diacritics(
+        "der legemet Eidet forste oktanten (x ≥ 0, y ≥ 0, z ≥ 0)\nx = 0, y = 0, z = 0og planet:",
+        "der legemet E i det første oktanten (c 2 0, y 2 0, z 2 0)\nc = 0, y = O, z = 0 og planet:",
+    );
+    assert!(
+        restored_3w.contains("E i det første oktanten")
+            && restored_3w.contains("(x ≥ 0, y ≥ 0, z ≥ 0)")
+            && restored_3w.contains("z = 0 og planet:"),
+        "3-ords mellomrom og '0 og' skal gjenopprettes uten å røre matteuttrykk, fikk:\n{}",
+        restored_3w
+    );
 
     // 1. Verifiser at 2D-matteparseren støtter alle flerdimensjonale operatorer inkl. \iiint, \oint, \oiint, \oiiint
     let ast_gauss =

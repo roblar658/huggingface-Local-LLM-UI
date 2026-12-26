@@ -786,7 +786,8 @@ pub(crate) fn restore_norwegian_diacritics(base: &str, win_text: &str) -> String
         .collect();
 
     for (wi, clean) in win_words.iter().enumerate() {
-        // Gjenopprett sammenslåtte ordparene fra RapidOCR (f.eks. "Regnut" -> "Regn ut") når WinOCR har mellomrom!
+        // Gjenopprett sammenslåtte 2- og 3-ordssekvenser fra RapidOCR (f.eks. "Regnut" -> "Regn ut", "Eidet" -> "E i det")
+        // når WinOCR har mellomrom mellom ordene!
         if wi + 1 < win_words.len()
             && clean.chars().count() >= 2
             && win_words[wi + 1].chars().count() >= 2
@@ -800,6 +801,27 @@ pub(crate) fn restore_norwegian_diacritics(base: &str, win_text: &str) -> String
             );
             if joined.chars().count() >= 5 && !dict.contains_key(&joined) {
                 dict.insert(joined, format!("{} {}", clean, win_words[wi + 1]));
+            }
+        }
+        if wi + 2 < win_words.len()
+            && clean.chars().count() >= 1
+            && win_words[wi + 1].chars().count() >= 1
+            && win_words[wi + 2].chars().count() >= 2
+            && clean.chars().all(|c| c.is_alphabetic())
+            && win_words[wi + 1].chars().all(|c| c.is_alphabetic())
+            && win_words[wi + 2].chars().all(|c| c.is_alphabetic())
+        {
+            let joined3 = format!(
+                "{}{}{}",
+                fold_norwegian_single_char(clean).to_lowercase(),
+                fold_norwegian_single_char(&win_words[wi + 1]).to_lowercase(),
+                fold_norwegian_single_char(&win_words[wi + 2]).to_lowercase()
+            );
+            if joined3.chars().count() >= 5 && !dict.contains_key(&joined3) {
+                dict.insert(
+                    joined3,
+                    format!("{} {} {}", clean, win_words[wi + 1], win_words[wi + 2]),
+                );
             }
         }
         if clean == "å" {
@@ -869,6 +891,19 @@ pub(crate) fn restore_norwegian_diacritics(base: &str, win_text: &str) -> String
         if !is_alpha {
             out.push_str(tok);
             continue;
+        }
+        // Hvis et siffer ble limt rett inn i et norsk småord uten mellomrom (f.eks. "0og planet:" -> "0 og planet:")
+        if ti > 0
+            && !tokens[ti - 1].0
+            && tokens[ti - 1]
+                .1
+                .chars()
+                .last()
+                .map(|c| c.is_ascii_digit())
+                .unwrap_or(false)
+            && matches!(tok, "og" | "eller" | "til" | "er" | "av" | "på" | "pa")
+        {
+            out.push(' ');
         }
         if tok == "a" && (!prev_before_aa.is_empty() || !next_after_aa.is_empty()) {
             let prev_w = (0..ti)
