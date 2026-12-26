@@ -848,6 +848,50 @@ def _classify_delimiter_crop(sub_mask: np.ndarray) -> Optional[str]:
     return None
 
 
+def _classify_angle_bracket_crop(bin_crop: np.ndarray) -> Optional[str]:
+    """
+    Skiller høye vektor-/indreprodukt-vinkelparenteser `⟨` / `⟩` (`\\langle` / `\\rangle`)
+    100 % fra runde parenteser `(` / `)` ved skarp lineær V-vinkel i kvartilpunktene
+    (`frac_q >= 0.43` for rettlinjet `⟨`/`⟩` vs `0.15..0.32` for avrundet `(`/`)`)!
+    """
+    if bin_crop is None or bin_crop.size == 0:
+        return None
+    fg = bin_crop > 0
+    h, w = fg.shape[:2]
+    if h < 16 or w < 4:
+        return None
+    ar = float(w) / max(1.0, float(h))
+    fill = float(fg.mean())
+    if not (0.12 <= ar <= 0.46) or not (0.08 <= fill <= 0.55):
+        return None
+    holes, ncc = _count_holes_and_ccs((fg.astype(np.uint8) * 255))
+    if holes != 0 or ncc != 1:
+        return None
+    xs_by_row = []
+    for r in range(h):
+        cxs = np.where(fg[r])[0]
+        if len(cxs) > 0:
+            xs_by_row.append(float(cxs.mean()) / max(1.0, float(w - 1)))
+    if len(xs_by_row) < int(h * 0.85):
+        return None
+    n_r = len(xs_by_row)
+    top_x = xs_by_row[0]
+    bot_x = xs_by_row[-1]
+    mid_x = xs_by_row[n_r // 2]
+    q1 = xs_by_row[n_r // 4]
+    q3 = xs_by_row[(3 * n_r) // 4]
+    if abs(top_x - bot_x) > 0.28:
+        return None
+    ends_x = 0.5 * (top_x + bot_x)
+    span = abs(ends_x - mid_x)
+    if span < 0.40:
+        return None
+    frac_q = 0.5 * (abs(q1 - mid_x) + abs(q3 - mid_x)) / max(0.01, span)
+    if frac_q < 0.43:
+        return None
+    return "⟨" if ends_x > mid_x else "⟩"
+
+
 def _recognize_small_math_crop_fallback(
     raw_txt: str,
     raw_sc: float,
@@ -4005,54 +4049,110 @@ def _detect_inline_scripts_in_boxes(
         line_baseline = _median(norm_bots)
         med_base_h = max(12.0, _median(tall_hs))
 
-        # Skann etter ekte hevet (`A^{-1}`, `PDP^{-1}`, `A^4`) og senket (`λ_1`, `λ_2`) skrift
-        events = []  # list of (kind, start_ci, end_ci, base_start_ci, base_end_ci, script_start_ci, script_end_ci, trail_ci_or_None)
+        # Skann etter ekte hevet (`A^{-1}`, `PDP^{-1}`, `A^4`, `x^2`, `y^2`, `z^2`) og senket (`λ_1`, `λ_2`) skrift
+        events = []  # list of (kind, start_ci, end_ci, base_start_ci, base_end_ci, script_start_ci, script_end_ci, trail_ci_or_None, preset_expr)
         ci = 0
         n_cl = len(clusters)
-        while ci < n_cl - 1:
+        while ci < n_cl:
             base = clusters[ci]
             bx_0, by_0, bx_1, by_1, b_area = base
             b_w = float(bx_1 - bx_0)
             b_h = float(by_1 - by_0)
             b_cy = 0.5 * (by_0 + by_1)
+            eff_bot = min(float(by_1), line_baseline)
+            base_is_descender = float(by_1) > line_baseline + med_base_h * 0.14
+            prev_event_end = events[-1][2] if events else -1
+            left_isolated = (
+                ci == 0
+                or (ci - 1) <= prev_event_end
+                or float(bx_0 - clusters[ci - 1][2]) >= max(3.0, med_base_h * 0.16)
+                or (
+                    clusters[ci - 1][3] - clusters[ci - 1][1] <= med_base_h * 0.26
+                    and (clusters[ci - 1][2] - clusters[ci - 1][0]) >= (clusters[ci - 1][3] - clusters[ci - 1][1]) * 2.0
+                )
+            )
+            right_isolated = (
+                ci == n_cl - 1
+                or float(clusters[ci + 1][0] - bx_1) >= max(3.0, med_base_h * 0.14)
+                or (
+                    float(clusters[ci + 1][3] - clusters[ci + 1][1]) <= med_base_h * 0.55
+                    and float(clusters[ci + 1][2] - clusters[ci + 1][0]) <= med_base_h * 0.45
+                    and float(clusters[ci + 1][3]) >= line_baseline - med_base_h * 0.15
+                )
+            )
 
-            # Base må være en ekte høy bokstav/symbol (ikke komma, bindestrek, punktum)
-            if b_h < max(11.0, med_base_h * 0.65) or b_w < 3.0:
+            # A0. Enkelt-CC berørende diagonal eksponent (f.eks. KaTeX `y^2` i `⟨-y^2, x, z^2⟩` og `x^2 + y^2 = 1`
+            #     der `y` nede til venstre berører løftet `2` oppe til høyre med 1 piksel!)
+            if (
+                left_isolated
+                and right_isolated
+                and b_h >= med_base_h * 1.12
+                and b_w >= med_base_h * 0.78
+                and float(by_0) <= line_baseline - med_base_h * 0.92
+            ):
+                m_diag = line_mask[by_0:by_1, bx_0:bx_1]
+                g_diag = gray[by0 + by_0:by0 + by_1, bx0 + bx_0:bx0 + bx_1]
+                diag_expr = _try_split_nested_exponent(g_diag, m_diag, engine, clf)
+                if diag_expr:
+                    trail_ci_d = None
+                    if ci + 1 < n_cl:
+                        nxt_d = clusters[ci + 1]
+                        nw_d, nh_d = float(nxt_d[2] - nxt_d[0]), float(nxt_d[3] - nxt_d[1])
+                        ng_d = float(nxt_d[0] - bx_1)
+                        if nh_d <= med_base_h * 0.56 and nw_d <= med_base_h * 0.42 and float(nxt_d[3]) >= line_baseline - med_base_h * 0.15 and ng_d <= med_base_h * 0.45:
+                            trail_ci_d = ci + 1
+                    end_d = trail_ci_d if trail_ci_d is not None else ci
+                    events.append(("inline_split", ci, end_d, ci, ci + 1, ci, ci + 1, trail_ci_d, diag_expr))
+                    ci = end_d + 1
+                    continue
+
+            if ci >= n_cl - 1:
+                break
+
+            # Base må være en ekte bokstav/symbol (tillat også isolert x-høyde variabel som `x`, `z`, `r` i `x^2`, `z^2`!)
+            # Bruk `cap_cl_h` (90-persentil = ekte versal-/sifferhøyde) slik at lange småbokstav-setninger ikke drar terskelen ned!
+            ref_cap = max(med_base_h, cap_cl_h)
+            is_lower_math_base = left_isolated and b_h >= max(9.0, ref_cap * 0.46) and b_w >= max(7.0, ref_cap * 0.40)
+            if (b_h < max(11.0, med_base_h * 0.65) and not is_lower_math_base) or b_w < 3.0:
                 ci += 1
                 continue
 
-            # A. Sjekk HEVET SKRIFT (superscript): f.eks. `A^{-1}`, `PDP^{-1}`, `A^4`, `x^2`
-            #    Mål ALLTID høyde over linjens faktiske grunnlinje (`eff_bot = min(by_1, line_baseline)`),
-            #    og ikke la en bokstav med dypt underheng (`g, j, p, q, y`) utløse falsk eksponent på neste bokstav!
-            eff_bot = min(float(by_1), line_baseline)
-            base_is_descender = float(by_1) > line_baseline + med_base_h * 0.14
+            # A. Sjekk HEVET SKRIFT (superscript): f.eks. `A^{-1}`, `PDP^{-1}`, `A^4`, `x^2`, `y^2`, `z^2`
+            #    Mål ALLTID høyde over linjens faktiske grunnlinje (`eff_bot = min(by_1, line_baseline)`).
+            #    Tillat isolert 1-tegns underheng-variabel (`y^2`) når eksponenten svever høyt OVER `line_baseline` og `by_0`!
+            allow_sup_scan = (not base_is_descender) or left_isolated
             s_idx = ci + 1
             sup_indices = []
             has_real_sup_glyph = False
             prev_r = bx_1
-            while not base_is_descender and s_idx < n_cl and len(sup_indices) < 4:
+            while allow_sup_scan and s_idx < n_cl and len(sup_indices) < 4:
                 sc = clusters[s_idx]
                 sx0, sy0, sx1, sy1, s_area = sc
                 sw = float(sx1 - sx0)
                 sh = float(sy1 - sy0)
                 scy = 0.5 * (sy0 + sy1)
                 gap = float(sx0 - prev_r)
-                if gap > b_h * 0.48:
+                if gap > max(b_h * 0.48, ref_cap * 0.45):
                     break
 
                 # Løftet minustegn (`-`) foran et løftet siffer (f.eks. `-1` i `A^{-1}`)
                 is_raised_minus = (
-                    sh <= b_h * 0.28
+                    sh <= max(b_h * 0.28, ref_cap * 0.26)
                     and sw >= max(5.0, sh * 2.0)
                     and scy <= b_cy - b_h * 0.08
-                    and float(sy1) <= eff_bot - med_base_h * 0.34
+                    and float(sy1) <= eff_bot - ref_cap * 0.30
                 )
-                # Løftet siffer/bokstav (flyter tydelig >= 26 % over linjens faktiske grunnlinje!)
+                # Løftet siffer/bokstav (avvis tynn apostrof `'` med `sw < ref_cap * 0.24` som i `Stokes'`!)
+                # For lav x-høyde base (`x^2`, `z^2`) måles `sh` mot `ref_cap` (ekte versalhøyde),
+                # og eksponenten må stikke tydelig over basens topp (`sy0 <= by_0 - ref_cap * 0.14`) og sveve over grunnlinjen!
                 is_raised_glyph = (
-                    (b_h * 0.40) <= sh <= (b_h * 0.78)
-                    and sw >= max(4.0, b_h * 0.22)
-                    and float(sy1) <= eff_bot - med_base_h * 0.26
-                    and float(sy0) <= float(by_0) + b_h * 0.22
+                    max(ref_cap * 0.36, b_h * 0.40) <= sh <= max(b_h * 0.78, ref_cap * 0.76)
+                    and sw >= max(5.0, ref_cap * 0.24)
+                    and float(sy1) <= eff_bot - ref_cap * 0.26
+                    and (
+                        (float(sy0) <= float(by_0) + b_h * 0.22 and b_h >= ref_cap * 0.65 and not base_is_descender)
+                        or (float(sy0) <= float(by_0) - ref_cap * 0.14 and float(sy1) <= line_baseline - ref_cap * 0.28)
+                    )
                 )
 
                 if is_raised_minus and not has_real_sup_glyph and len(sup_indices) == 0:
@@ -4068,7 +4168,8 @@ def _detect_inline_scripts_in_boxes(
                     break
 
             if has_real_sup_glyph and sup_indices:
-                # Krev at det som følger etter eksponenten enten er slutt på boks, mellomrom, eller tegnsetting (.,;:)
+                # Krev at det som følger etter eksponenten enten er slutt på boks, mellomrom, tegnsetting (.,;:)
+                # eller en høy avsluttende parentes/vinkelklamme (`)`, `⟩`, `]`)!
                 after_ok = True
                 trail_ci = None
                 after_i = sup_indices[-1] + 1
@@ -4077,50 +4178,53 @@ def _detect_inline_scripts_in_boxes(
                     nw, nh = float(nxt[2] - nxt[0]), float(nxt[3] - nxt[1])
                     ngap = float(nxt[0] - clusters[sup_indices[-1]][2])
                     is_trail_p = (
-                        nh <= b_h * 0.42
-                        and nw <= b_h * 0.38
-                        and float(nxt[3]) >= eff_bot - b_h * 0.15
-                        and ngap <= b_h * 0.45
+                        nh <= med_base_h * 0.56
+                        and nw <= med_base_h * 0.42
+                        and float(nxt[3]) >= eff_bot - med_base_h * 0.15
+                        and ngap <= med_base_h * 0.45
+                    )
+                    is_close_delim = (
+                        nh >= med_base_h * 0.90
+                        and nw <= nh * 0.46
+                        and (_classify_delimiter_crop(line_mask[nxt[1]:nxt[3], nxt[0]:nxt[2]]) in (")", "]", "}") or _classify_angle_bracket_crop(line_mask[nxt[1]:nxt[3], nxt[0]:nxt[2]]) == "⟩")
                     )
                     if is_trail_p:
                         trail_ci = after_i
-                    elif ngap < b_h * 0.22:
+                    elif not is_close_delim and ngap < max(b_h * 0.22, med_base_h * 0.18):
                         after_ok = False
 
                 if after_ok:
-                    # Utvid basen bakover kun for tett sammenskrevet versal-token (f.eks. `PDP` i `PDP^{-1}`, aldri over mellomrom som `ut A`!)
+                    # Utvid basen bakover kun for tett sammenskrevet versal-token (f.eks. `PDP` i `PDP^{-1}`, aldri for x-høyde variabel eller prosaord!)
                     b_start = ci
-                    while b_start > 0:
-                        prev_b = clusters[b_start - 1]
-                        pb_h = float(prev_b[3] - prev_b[1])
-                        pb_gap = float(clusters[b_start][0] - prev_b[2])
-                        prev_event_end = events[-1][2] if events else -1
-                        if (b_start - 1) <= prev_event_end:
-                            break
-                        if pb_gap <= b_h * 0.18 and pb_h >= b_h * 0.85 and abs(prev_b[3] - by_1) <= b_h * 0.14:
-                            b_start -= 1
-                        else:
-                            break
+                    if b_h >= med_base_h * 0.65 and not base_is_descender:
+                        while b_start > 0:
+                            prev_b = clusters[b_start - 1]
+                            pb_h = float(prev_b[3] - prev_b[1])
+                            pb_gap = float(clusters[b_start][0] - prev_b[2])
+                            if (b_start - 1) <= prev_event_end:
+                                break
+                            if pb_gap <= b_h * 0.18 and pb_h >= b_h * 0.85 and abs(prev_b[3] - by_1) <= b_h * 0.14:
+                                b_start -= 1
+                            else:
+                                break
                     starts_clean = (
                         b_start == 0
                         or (events and b_start == events[-1][2] + 1)
-                        or float(clusters[b_start][0] - clusters[b_start - 1][2]) >= b_h * 0.20
+                        or float(clusters[b_start][0] - clusters[b_start - 1][2]) >= max(3.0, med_base_h * 0.16)
+                        or (
+                            clusters[b_start - 1][3] - clusters[b_start - 1][1] <= med_base_h * 0.26
+                            and (clusters[b_start - 1][2] - clusters[b_start - 1][0]) >= (clusters[b_start - 1][3] - clusters[b_start - 1][1]) * 2.0
+                        )
                     )
                     if starts_clean and (ci - b_start) <= 5:
                         end_ci = trail_ci if trail_ci is not None else sup_indices[-1]
-                        events.append(("sup", b_start, end_ci, b_start, ci + 1, sup_indices[0], sup_indices[-1] + 1, trail_ci))
+                        events.append(("sup", b_start, end_ci, b_start, ci + 1, sup_indices[0], sup_indices[-1] + 1, trail_ci, ""))
                         ci = end_ci + 1
                         continue
 
             # B. Sjekk SENKET SKRIFT (subscript) på frittstående 1-tegns variabel/gresk bokstav (f.eks. `λ_1`, `λ_2`, `x_1`)
             #    Krev høyde >= 0.48 * b_h slik at komma `,` etter sifre (`3, 4, 5,`) ALDRI feiltolkes som indeks!
-            prev_event_end = events[-1][2] if events else -1
-            left_isolated = (
-                ci == 0
-                or (ci - 1) <= prev_event_end
-                or float(bx_0 - clusters[ci - 1][2]) >= b_h * 0.24
-            )
-            if left_isolated and not base_is_descender and b_w <= b_h * 1.15:
+            if left_isolated and not base_is_descender and b_h >= max(11.0, med_base_h * 0.65) and b_w <= b_h * 1.15:
                 sc = clusters[ci + 1]
                 sx0, sy0, sx1, sy1, _ = sc
                 sw = float(sx1 - sx0)
@@ -4164,7 +4268,7 @@ def _detect_inline_scripts_in_boxes(
                             after_ok = False
                     if after_ok:
                         end_ci = trail_ci if trail_ci is not None else (sub_end - 1)
-                        events.append(("sub", ci, end_ci, ci, ci + 1, ci + 1, sub_end, trail_ci))
+                        events.append(("sub", ci, end_ci, ci, ci + 1, ci + 1, sub_end, trail_ci, ""))
                         ci = end_ci + 1
                         continue
 
@@ -4177,18 +4281,44 @@ def _detect_inline_scripts_in_boxes(
         segs = []
         cursor = 0
         for ev in events:
-            ev_kind, ev_s, ev_e, b_s, b_e, sc_s, sc_e, tr_ci = ev
+            ev_kind, ev_s, ev_e, b_s, b_e, sc_s, sc_e, tr_ci, preset_expr = ev
             if cursor < ev_s:
                 sp = clusters[cursor:ev_s]
+                sp_x0 = min(c[0] for c in sp)
+                sp_y0 = min(c[1] for c in sp)
+                sp_x1 = max(c[2] for c in sp)
+                sp_y1 = max(c[3] for c in sp)
+                preset_t = ""
+                if len(sp) == 1:
+                    sp_m = line_mask[sp_y0:sp_y1, sp_x0:sp_x1]
+                    ab_ch = _classify_angle_bracket_crop(sp_m)
+                    if ab_ch is not None:
+                        preset_t = ab_ch
+                    elif _is_plus_sign_crop(sp_m):
+                        preset_t = "+"
+                    elif _is_italic_math_z_crop(sp_m, med_base_h, clf):
+                        preset_t = "z"
+                    elif _is_italic_math_x_crop(sp_m):
+                        preset_t = "x"
+                elif len(sp) == 2:
+                    sp0_m = line_mask[sp[0][1]:sp[0][3], sp[0][0]:sp[0][2]]
+                    sp1_h = float(sp[1][3] - sp[1][1])
+                    sp1_w = float(sp[1][2] - sp[1][0])
+                    if sp1_h <= med_base_h * 0.56 and sp1_w <= med_base_h * 0.42 and float(sp[1][3]) >= line_baseline - med_base_h * 0.15:
+                        p_ch = "," if sp1_h >= sp1_w * 1.15 else "."
+                        if _is_italic_math_z_crop(sp0_m, med_base_h, clf):
+                            preset_t = f"z{p_ch}"
+                        elif _is_italic_math_x_crop(sp0_m):
+                            preset_t = f"x{p_ch}"
                 segs.append(
                     {
                         "kind": "text",
-                        "x0": min(c[0] for c in sp),
-                        "y0": min(c[1] for c in sp),
-                        "x1": max(c[2] for c in sp),
-                        "y1": max(c[3] for c in sp),
-                        "text": "",
-                        "score": b["score"],
+                        "x0": sp_x0,
+                        "y0": sp_y0,
+                        "x1": sp_x1,
+                        "y1": sp_y1,
+                        "text": preset_t,
+                        "score": 0.94 if preset_t else b["score"],
                     }
                 )
             b_cl = clusters[b_s:b_e]
@@ -4200,14 +4330,35 @@ def _detect_inline_scripts_in_boxes(
                 tw, th = float(tc[2] - tc[0]), float(tc[3] - tc[1])
                 trail_ch = "," if th >= tw * 1.15 else "."
 
-            # Sjekk om 1-tegns base er et gresk/mattesymbol (f.eks. `λ`, `α`, `β`, `θ`, `σ`)
+            if ev_kind == "inline_split" and preset_expr:
+                segs.append(
+                    {
+                        "kind": "inline_split",
+                        "x0": min(c[0] for c in ev_cl),
+                        "y0": min(c[1] for c in ev_cl),
+                        "x1": max(c[2] for c in ev_cl),
+                        "y1": max(c[3] for c in ev_cl),
+                        "expr": preset_expr,
+                        "trail": trail_ch,
+                    }
+                )
+                cursor = ev_e + 1
+                continue
+
+            # Sjekk om 1-tegns base er et gresk/mattesymbol eller KaTeX kursiv `x`/`z`!
             base_sym = ""
             if len(b_cl) == 1:
                 bc = b_cl[0]
                 b_crop = line_mask[bc[1]:bc[3], bc[0]:bc[2]]
-                m_res = clf.classify(b_crop, min_score=0.72, min_margin=0.04, in_math_context=True)
-                if m_res is not None:
-                    base_sym = m_res[0]
+                ref_cap_b = max(med_base_h, cap_cl_h)
+                if _is_italic_math_z_crop(b_crop, ref_cap_b, clf):
+                    base_sym = "z"
+                elif float(bc[3] - bc[1]) <= ref_cap_b * 0.80 and _is_italic_math_x_crop(b_crop):
+                    base_sym = "x"
+                else:
+                    m_res = clf.classify(b_crop, min_score=0.72, min_margin=0.04, in_math_context=True)
+                    if m_res is not None:
+                        base_sym = m_res[0]
 
             # Sjekk om første element i eksponent er et løftet minustegn `-` (f.eks. `-1` i `A^{-1}`)
             script_minus = False
@@ -4215,7 +4366,7 @@ def _detect_inline_scripts_in_boxes(
             if ev_kind == "sup" and len(sc_cl) >= 2:
                 f0 = sc_cl[0]
                 fw, fh = float(f0[2] - f0[0]), float(f0[3] - f0[1])
-                if fh <= float(b_cl[-1][3] - b_cl[-1][1]) * 0.28 and fw >= max(5.0, fh * 2.0):
+                if fh <= max(float(b_cl[-1][3] - b_cl[-1][1]) * 0.28, med_base_h * 0.26) and fw >= max(5.0, fh * 2.0):
                     script_minus = True
                     sc_rec_cl = sc_cl[1:]
 
@@ -4238,15 +4389,24 @@ def _detect_inline_scripts_in_boxes(
 
         if cursor < n_cl:
             sp = clusters[cursor:]
+            sp_x0 = min(c[0] for c in sp)
+            sp_y0 = min(c[1] for c in sp)
+            sp_x1 = max(c[2] for c in sp)
+            sp_y1 = max(c[3] for c in sp)
+            preset_t = ""
+            if len(sp) == 1:
+                ab_ch = _classify_angle_bracket_crop(line_mask[sp_y0:sp_y1, sp_x0:sp_x1])
+                if ab_ch is not None:
+                    preset_t = ab_ch
             segs.append(
                 {
                     "kind": "text",
-                    "x0": min(c[0] for c in sp),
-                    "y0": min(c[1] for c in sp),
-                    "x1": max(c[2] for c in sp),
-                    "y1": max(c[3] for c in sp),
-                    "text": "",
-                    "score": b["score"],
+                    "x0": sp_x0,
+                    "y0": sp_y0,
+                    "x1": sp_x1,
+                    "y1": sp_y1,
+                    "text": preset_t,
+                    "score": 0.94 if preset_t else b["score"],
                 }
             )
 
@@ -4254,10 +4414,13 @@ def _detect_inline_scripts_in_boxes(
         replacements.append((bi, bx0, by0, segs))
         for si, seg in enumerate(segs):
             if seg["kind"] == "text":
-                crop = _prep_crop_for_rapid_recognizer(
-                    gray, bx0 + seg["x0"], by0 + seg["y0"], bx0 + seg["x1"], by0 + seg["y1"]
-                )
-                pending_rec.append((rep_idx, si, "text", crop, line_mask[seg["y0"]:seg["y1"], seg["x0"]:seg["x1"]], False))
+                if not seg["text"]:
+                    crop = _prep_crop_for_rapid_recognizer(
+                        gray, bx0 + seg["x0"], by0 + seg["y0"], bx0 + seg["x1"], by0 + seg["y1"]
+                    )
+                    pending_rec.append((rep_idx, si, "text", crop, line_mask[seg["y0"]:seg["y1"], seg["x0"]:seg["x1"]], False))
+            elif seg["kind"] == "inline_split":
+                continue
             else:
                 if not seg["base_txt"]:
                     x0, y0, x1, y1 = seg["base_rect"]
@@ -4305,11 +4468,16 @@ def _detect_inline_scripts_in_boxes(
             if seg["kind"] == "text":
                 if seg["text"]:
                     new_boxes.append(_make_box(ox0, oy0, ox1, oy1, seg["text"], max(0.55, seg["score"])))
+            elif seg["kind"] == "inline_split":
+                expr = f"${seg['expr']}${seg['trail']}"
+                new_boxes.append(_make_box(ox0, oy0, ox1, oy1, expr, 0.94))
+                valid_any = True
+                script_hits += 1
             else:
                 bt = seg["base_txt"].strip()
                 st = ("-" if seg["script_minus"] else "") + seg["script_txt"].strip()
-                # Avvis senket skrift på rene sifre (f.eks. `3, 4, 5,`), og avvis vanlige småbokstav-ord som base for eksponent
-                valid_base = bool(bt) and not (seg["kind"] == "sub" and bt.isdigit()) and not (len(bt) >= 2 and bt.islower())
+                # Avvis senket skrift på rene sifre (`3, 4, 5,`) og avvis navn/prosaord som slutter på liten bokstav (`Stokes'`!)
+                valid_base = bool(bt) and not (seg["kind"] == "sub" and bt.isdigit()) and not (len(bt) >= 2 and bt[-1].islower())
                 if valid_base and st and re.match(r"^[+\-−]?[A-Za-z0-9\+\-−\*]+$", st):
                     op = "^" if seg["kind"] == "sup" else "_"
                     st_fmt = st if len(st) == 1 else f"{{{st}}}"
@@ -4480,18 +4648,30 @@ def _refine_math_lines_by_glyph_split(
                 math_hits_in_line[0] = ("*", 0.96)
 
         # Marker indre klynger av tette flertegns prosaord (>= 4 tett-kjernede klynger på rad, som `koordinatplanene`)
-        # slik at sammenvokste bokstavpar (f.eks. `ne` -> `∞`) ALDRI feilklassifiseres som mattesymbol midt i et vanlig ord!
+        # KUN når linjen faktisk har prosaord (`len(alpha_words) >= 1`), og bryt alltid ved parenteser/komma
+        # slik at `F(x, y, z)` ALDRI feilmerkes som et prosaord!
         in_prose_word_interior = set()
-        run_s = 0
-        tight_word_gap = max(3, int(bh * 0.16))
-        while run_s < len(clusters):
-            run_e = run_s + 1
-            while run_e < len(clusters) and (clusters[run_e][0] - clusters[run_e - 1][2]) <= tight_word_gap:
-                run_e += 1
-            if (run_e - run_s) >= 4:
-                for rk in range(run_s + 1, run_e - 1):
-                    in_prose_word_interior.add(rk)
-            run_s = run_e
+        if len(alpha_words) >= 1:
+            run_s = 0
+            tight_word_gap = max(3, int(bh * 0.16))
+            while run_s < len(clusters):
+                # Ikke ta med små skilletegn/komma eller høye parenteser i prosaord-kjeder
+                cs_h = clusters[run_s][3] - clusters[run_s][1]
+                cs_w = clusters[run_s][2] - clusters[run_s][0]
+                if cs_h <= bh * 0.35 or (cs_h >= bh * 0.72 and cs_w <= cs_h * 0.36):
+                    run_s += 1
+                    continue
+                run_e = run_s + 1
+                while run_e < len(clusters) and (clusters[run_e][0] - clusters[run_e - 1][2]) <= tight_word_gap:
+                    ce_h = clusters[run_e][3] - clusters[run_e][1]
+                    ce_w = clusters[run_e][2] - clusters[run_e][0]
+                    if ce_h <= bh * 0.35 or (ce_h >= bh * 0.72 and ce_w <= ce_h * 0.36):
+                        break
+                    run_e += 1
+                if (run_e - run_s) >= 4:
+                    for rk in range(run_s + 1, run_e - 1):
+                        in_prose_word_interior.add(rk)
+                run_s = run_e
 
         for ci, (cx0, cy0, cx1, cy1, c_area) in enumerate(clusters):
             if ci in math_hits_in_line:
@@ -4562,7 +4742,9 @@ def _refine_math_lines_by_glyph_split(
                     math_hits_in_line[ci_x] = ("x", 0.94)
                 line_has_strong_math = True
 
-        if not math_hits_in_line or (not force_math_mode and not line_has_strong_math):
+        if not force_math_mode and not line_has_strong_math:
+            continue
+        if not math_hits_in_line and not (row_has_math and not is_clean_prose_line):
             continue
 
         # Andre runde (nå som linjen er BEKREFTET som mattelinje): fang opp eventuelle greske bokstaver,
@@ -4595,12 +4777,27 @@ def _refine_math_lines_by_glyph_split(
                 if _is_centered_cdot_cc(c_dict, line_cy_est, line_bot_est, float(bh)):
                     math_hits_in_line[ci] = ("·", 0.94)
                     continue
+            # Tynt horisontalt minustegn `-` (kan være bare 2–3 px høyt!) i matteligninger — sjekk FØR `ch < 4`-filteret!
+            if (
+                len(cluster_members[ci]) == 1
+                and 2 <= ch <= max(5, int(line_cap_h * 0.26))
+                and cw >= max(7, int(ch * 2.4))
+                and (float(c_area) / max(1.0, float(cw * ch))) >= 0.65
+                and (is_algebra_eq_line or (row_has_math and len(alpha_words) <= 1))
+            ):
+                math_hits_in_line[ci] = ("-", 0.95)
+                continue
             if cw < 4 or ch < max(4, int(bh * 0.16)):
                 continue
             crop = line_mask[cy0:cy1, cx0:cx1]
             if _is_equals_sign_crop(crop):
                 math_hits_in_line[ci] = ("=", 0.96)
                 continue
+            if len(cluster_members[ci]) == 1 and ch >= max(16, int(line_cap_h * 0.90)):
+                ab_ch = _classify_angle_bracket_crop(crop)
+                if ab_ch is not None:
+                    math_hits_in_line[ci] = (ab_ch, 0.95)
+                    continue
             if is_algebra_eq_line and len(cluster_members[ci]) == 1 and _is_plus_sign_crop(crop):
                 math_hits_in_line[ci] = ("+", 0.95)
                 continue
@@ -4624,16 +4821,26 @@ def _refine_math_lines_by_glyph_split(
         # Tredje pass på bekreftet mattelinje: redde KaTeX kursiv `z` og `x` i ekte mattekontekst
         # (f.eks. `(x ≥ 0, y ≥ 0, z ≥ 0)`, `x = 0, y = 0, z = 0`, `2x + y + z = 4`)
         # slik at PP-OCRv4 verken dropper `x` eller forveksler kort kursiv `z` med høyt siffer `2`!
-        op_indices = {k for k, (sv, _) in math_hits_in_line.items() if sv in ("=", "≤", "≥", "⩽", "⩾", "+", "-", "·", "×", "≠", "≈", "∈")}
+        op_indices = {k for k, (sv, _) in math_hits_in_line.items() if sv in ("=", "≤", "≥", "⩽", "⩾", "+", "-", "·", "×", "≠", "≈", "∈", "⟨", "⟩")}
         for ci, (cx0, cy0, cx1, cy1, _) in enumerate(clusters):
             if ci in math_hits_in_line or ci in in_prose_word_interior or len(cluster_members[ci]) != 1:
                 continue
             prev_touch = ci > 0 and (cx0 - clusters[ci - 1][2]) <= max(2, int(bh * 0.14))
             next_touch = (ci + 1 < len(clusters)) and (clusters[ci + 1][0] - cx1) <= max(2, int(bh * 0.14))
+            # Ikke la `(` / `)` / `,` telle som prosa-naboer som sperrer for `(x, y, z)` i rene matteuttrykk!
+            if prev_touch and ci > 0:
+                p_h, p_w = clusters[ci - 1][3] - clusters[ci - 1][1], clusters[ci - 1][2] - clusters[ci - 1][0]
+                if p_h <= bh * 0.35 or (p_h >= bh * 0.72 and p_w <= p_h * 0.36):
+                    prev_touch = False
+            if next_touch and (ci + 1 < len(clusters)):
+                n_h, n_w = clusters[ci + 1][3] - clusters[ci + 1][1], clusters[ci + 1][2] - clusters[ci + 1][0]
+                if n_h <= bh * 0.35 or (n_h >= bh * 0.72 and n_w <= n_h * 0.36):
+                    next_touch = False
             if prev_touch and next_touch:
                 continue
             near_op = (
                 is_algebra_eq_line
+                or (row_has_math and len(alpha_words) <= 1)
                 or (ci - 1) in op_indices
                 or (ci + 1) in op_indices
                 or ((ci + 2) in op_indices and (clusters[ci + 1][2] - clusters[ci + 1][0]) <= bh * 0.35)
@@ -4647,6 +4854,9 @@ def _refine_math_lines_by_glyph_split(
                 math_hits_in_line[ci] = ("z", 0.94)
             elif float(cy1 - cy0) <= line_cap_h * 0.80 and _is_italic_math_x_crop(crop):
                 math_hits_in_line[ci] = ("x", 0.94)
+
+        if not math_hits_in_line:
+            continue
 
         # Bygg segmenter i eksakt venstre-til-høyre rekkefølge: [tekst-spenn, mattesymbol, tekst-spenn, ...]
         line_new_boxes: List[Optional[dict]] = []
@@ -4719,8 +4929,10 @@ def _refine_math_lines_by_glyph_split(
 
         for (rep_idx, slot_idx, _, coords, span_mask, first_mask, is_single_cl, prev_is_op, next_is_op, adj_op, span_geom), (raw_txt, raw_sc) in zip(pending_rec_tasks, rec_out):
             txt = unicodedata.normalize("NFKC", str(raw_txt or "")).strip()
-            # Rydd evt. fullwidth-tegn
+            # Rydd evt. fullwidth-tegn samt CJK-strek `一` (U+4E00) som PP-OCRv4 av og til leser på frittstående `-`
             txt = txt.replace("＋", "+").replace("－", "-").replace("＝", "=").replace("＜", "<").replace("＞", ">")
+            if txt == "一":
+                txt = "-"
             try:
                 sc_f = float(raw_sc)
             except Exception:
@@ -4798,6 +5010,18 @@ def _refine_math_lines_by_glyph_split(
                     nb["text"] in ("x", "y", "z")
                     and gap_orig <= max(3.0, prev_b["height"] * 0.25)
                     and (re.match(r"^\d+$", prev_b["text"]) or prev_b["text"].endswith("("))
+                ):
+                    prev_b["text"] = prev_b["text"] + nb["text"]
+                    prev_b["right"] = max(prev_b["right"], nb["right"])
+                    prev_b["width"] = max(1.0, prev_b["right"] - prev_b["left"])
+                    continue
+                if (
+                    gap_orig <= max(4.0, prev_b["height"] * 0.30)
+                    and (
+                        (prev_b["text"] == "⟨" and nb["text"] == "-")
+                        or (nb["text"] in (")", ",", ".") and prev_b["text"] in ("x", "y", "z"))
+                        or (nb["text"].startswith(",") and prev_b["text"].endswith(("x", "y", "z")))
+                    )
                 ):
                     prev_b["text"] = prev_b["text"] + nb["text"]
                     prev_b["right"] = max(prev_b["right"], nb["right"])

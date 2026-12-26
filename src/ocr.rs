@@ -588,7 +588,7 @@ fn count_code_math_ops(s: &str) -> usize {
         "≤", "≥", "≠", "≈", "≡", "±", "∓", "×", "÷", "→", "←", "↔", "⇒", "⇐", "⇔",
         "∑", "∏", "∫", "∬", "∭", "∮", "∯", "∰", "⋃", "⋂", "√", "∞", "∂", "∇", "∆",
         "∀", "∃", "¬", "∧", "∨", "∈", "∉", "⊂", "⊃", "⊆", "⊇", "∪", "∩", "∅",
-        "ℝ", "ℤ", "ℕ", "ℚ", "ℂ", "⊥", "∥", "‖", "∠", "∝", "·",
+        "ℝ", "ℤ", "ℕ", "ℚ", "ℂ", "⊥", "∥", "‖", "∠", "∝", "·", "⟨", "⟩",
         "α", "β", "γ", "δ", "ε", "θ", "λ", "μ", "π", "ρ", "σ", "τ", "φ", "ϕ", "ψ", "ω",
         "Δ", "Θ", "Λ", "Σ", "Π", "Φ", "Ψ", "Ω",
         r"\frac", r"\sqrt", r"\begin{", r"\int", r"\iint", r"\iiint", r"\oint", r"\oiint", r"\oiiint",
@@ -625,7 +625,7 @@ fn contains_rich_math_symbol(s: &str) -> bool {
                     | '≤' | '≥' | '≠' | '≈' | '≡' | '±' | '∓' | '×' | '÷' | '∝'
                     | '∀' | '∃' | '∄' | '¬' | '∧' | '∨' | '⇒' | '⇐' | '⇔' | '→' | '←' | '↔' | '↦'
                     | '∈' | '∉' | '⊂' | '⊃' | '⊆' | '⊇' | '∪' | '∩' | '∅'
-                    | 'ℝ' | 'ℤ' | 'ℕ' | 'ℚ' | 'ℂ' | '⊥' | '∥' | '‖' | '∠'
+                    | 'ℝ' | 'ℤ' | 'ℕ' | 'ℚ' | 'ℂ' | '⊥' | '∥' | '‖' | '∠' | '⟨' | '⟩'
                     | 'α' | 'β' | 'γ' | 'δ' | 'ε' | 'ζ' | 'η' | 'θ' | 'λ' | 'μ' | 'ξ' | 'π' | 'ρ' | 'σ' | 'τ' | 'φ' | 'ϕ' | 'χ' | 'ψ' | 'ω'
                     | 'Γ' | 'Δ' | 'Θ' | 'Λ' | 'Ξ' | 'Π' | 'Σ' | 'Φ' | 'Ψ' | 'Ω'
             )
@@ -789,17 +789,20 @@ pub(crate) fn restore_norwegian_diacritics(base: &str, win_text: &str) -> String
         // Gjenopprett sammenslåtte 2- og 3-ordssekvenser fra RapidOCR (f.eks. "Regnut" -> "Regn ut", "Eidet" -> "E i det")
         // når WinOCR har mellomrom mellom ordene!
         if wi + 1 < win_words.len()
-            && clean.chars().count() >= 2
-            && win_words[wi + 1].chars().count() >= 2
             && clean.chars().all(|c| c.is_alphabetic())
             && win_words[wi + 1].chars().all(|c| c.is_alphabetic())
+            && ((clean.chars().count() >= 2 && win_words[wi + 1].chars().count() >= 2)
+                || (clean.chars().count() == 1
+                    && clean.chars().next().map(|c| c.is_uppercase()).unwrap_or(false)
+                    && matches!(win_words[wi + 1].as_str(), "er" | "og" | "av" | "til")))
         {
             let joined = format!(
                 "{}{}",
                 fold_norwegian_single_char(clean).to_lowercase(),
                 fold_norwegian_single_char(&win_words[wi + 1]).to_lowercase()
             );
-            if joined.chars().count() >= 5 && !dict.contains_key(&joined) {
+            let min_len = if clean.chars().count() == 1 { 3 } else { 5 };
+            if joined.chars().count() >= min_len && !dict.contains_key(&joined) {
                 dict.insert(joined, format!("{} {}", clean, win_words[wi + 1]));
             }
         }
@@ -904,6 +907,19 @@ pub(crate) fn restore_norwegian_diacritics(base: &str, win_text: &str) -> String
             && matches!(tok, "og" | "eller" | "til" | "er" | "av" | "på" | "pa")
         {
             out.push(' ');
+        }
+        // Hvis et genitiv-apostrof-ord mistet mellomrom etter `'` (f.eks. "Stokes'teorem" når WinOCR har "Stokes' teorem")
+        if ti >= 2
+            && !tokens[ti - 1].0
+            && tokens[ti - 1].1 == "'"
+            && tokens[ti - 2].0
+            && tokens[ti - 2].1.ends_with('s')
+            && tok.chars().count() >= 3
+        {
+            let prev_apos = format!("{}'", tokens[ti - 2].1);
+            if win_text.contains(&format!("{} {}", prev_apos, tok)) {
+                out.push(' ');
+            }
         }
         if tok == "a" && (!prev_before_aa.is_empty() || !next_after_aa.is_empty()) {
             let prev_w = (0..ti)
