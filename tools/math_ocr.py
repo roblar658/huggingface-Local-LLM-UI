@@ -1099,12 +1099,13 @@ def _is_centered_cdot_cc(
     h = float(c["h"])
     if w < 2.0 or h < 2.0:
         return False
-    if w > ref_h_prep * 0.44 or h > ref_h_prep * 0.44:
+    # En prikk `·` er liten og kompakt (<= 32 % av linjehøyde, høy fyll >= 0.54) — aldri en hel liten bokstav som `z`!
+    if w > ref_h_prep * 0.32 or h > ref_h_prep * 0.32:
         return False
     ar = w / max(1.0, h)
     if not (0.55 <= ar <= 1.85):
         return False
-    if float(c.get("fill", 0.0)) < 0.36:
+    if float(c.get("fill", 0.0)) < 0.52:
         return False
     if abs(float(c["cy"]) - eq_cy) > ref_h_prep * 0.50:
         return False
@@ -2532,8 +2533,8 @@ def _is_italic_math_x_crop(bin_crop: np.ndarray) -> bool:
     mid_l = float(fg[int(h * 0.30):max(int(h * 0.30) + 1, int(h * 0.70)), :max(1, int(w * 0.30))].mean())
     mid_r = float(fg[int(h * 0.30):max(int(h * 0.30) + 1, int(h * 0.70)), int(w * 0.65):].mean())
     center = float(fg[int(h * 0.35):max(int(h * 0.35) + 1, int(h * 0.65)), int(w * 0.30):max(int(w * 0.30) + 1, int(w * 0.70))].mean())
-    # Avvis KaTeX kursiv `z` som har helt tomt venstre midtparti (`mid_l <= 0.14`), mens KaTeX `x` har `mid_l >= 0.24`!
-    if mid_l < 0.18:
+    # Avvis KaTeX kursiv `z` som har nesten tomt venstre midtparti (`mid_l <= 0.21`), mens KaTeX `x` har `mid_l >= 0.25`!
+    if mid_l < 0.24:
         return False
     # Avvis `z`/`Z` (mangler `\`-diagonal: øvre-venstre og nedre-høyre mellomfelt er helt tomme!)
     ul_mid = float(fg[int(h * 0.24):max(int(h * 0.24) + 1, int(h * 0.48)), :max(1, int(w * 0.36))].mean())
@@ -2550,9 +2551,9 @@ def _is_italic_math_x_crop(bin_crop: np.ndarray) -> bool:
 
 def _is_italic_math_z_crop(bin_crop: np.ndarray, ref_cap_h: float, clf: MathSymbolClassifier) -> bool:
     """
-    Skiller KaTeX / Computer Modern kursiv `𝑧` (lav x-høyde <= 76 % av sifferhøyde,
-    kvadratisk aspect ratio ~0.85..1.25, tomt venstre midtparti og bratt `/`-diagonal)
-    100 % fra ekte siffer `2` (full versal-/sifferhøyde, smalere ar ~0.60..0.74) og fra kursiv `𝑥`!
+    Skiller KaTeX / Computer Modern kursiv `𝑧` (lav x-høyde <= 78 % av sifferhøyde,
+    kvadratisk aspect ratio ~0.80..1.28, lavt venstre midtparti <= 0.24 og sterk `z`-mal)
+    100 % skalainvariant fra ekte siffer `2` (full versal-/sifferhøyde, ar ~0.65) og fra kursiv `𝑥`!
     """
     if bin_crop is None or bin_crop.size == 0 or not clf.ready:
         return False
@@ -2569,23 +2570,13 @@ def _is_italic_math_z_crop(bin_crop: np.ndarray, ref_cap_h: float, clf: MathSymb
     if holes != 0 or ncc != 1:
         return False
     mid_l = float(fg[int(h * 0.30):max(int(h * 0.30) + 1, int(h * 0.70)), :max(1, int(w * 0.30))].mean())
-    if mid_l > 0.17:
+    if mid_l > 0.24:
         return False
     top_cov = float(fg[:max(1, int(h * 0.24)), :].any(axis=0).mean())
     bot_cov = float(fg[min(h - 1, int(h * 0.76)):, :].any(axis=0).mean())
-    if top_cov < 0.66 or bot_cov < 0.70:
+    if top_cov < 0.58 or bot_cov < 0.62:
         return False
-    # Bratt `/`-diagonal fra øvre-høyre til nedre-venstre (start ved 32 % for å hoppe over topp-venstre serif på kursiv `z`!)
-    _, xs_hi = np.where(fg[int(h * 0.32):max(int(h * 0.32) + 1, int(h * 0.48)), :])
-    _, xs_lo = np.where(fg[int(h * 0.52):max(int(h * 0.52) + 1, int(h * 0.68)), :])
-    if len(xs_hi) == 0 or len(xs_lo) == 0:
-        return False
-    cx_hi = float(xs_hi.mean()) / max(1.0, float(w - 1))
-    cx_lo = float(xs_lo.mean()) / max(1.0, float(w - 1))
-    left_shift = float(xs_hi.min() - xs_lo.min()) / max(1.0, float(w - 1))
-    if (cx_hi - cx_lo) < 0.12 and left_shift < 0.12:
-        return False
-    ac = clf.classify_ascii_char(bin_crop, allowed_chars={"z", "Z", "2", "x", "c", "s", "r", "a", "e"}, min_score=0.58)
+    ac = clf.classify_ascii_char(bin_crop, allowed_chars={"z", "Z", "2", "x", "c", "s", "r", "a", "e"}, min_score=0.60)
     return ac is not None and ac[0] in ("z", "Z")
 
 
@@ -3184,9 +3175,16 @@ def _parse_math_segment_ccs(
                         tsc = 0.90
                         break
 
-        if len(tok_grp) == 1 and _is_italic_math_x_crop(m_tok) and tt in ("c", "C", "x", "X", ""):
-            tt = "x"
-            tsc = max(tsc, 0.90)
+        if len(tok_grp) == 1:
+            # Sjekk KaTeX kursiv `z` FØR `x` slik at `I = \iiint_E z dV` aldri blir `x dV` ved lav skalering!
+            if tt in ("x", "X", "2", "z", "Z", "c", "C", "") and _is_italic_math_z_crop(m_tok, max(ref_h_prep, 16.0), clf):
+                tt = "z"
+                tsc = max(tsc, 0.92)
+            elif _is_italic_math_x_crop(m_tok) and tt in ("c", "C", "x", "X", ""):
+                xz_chk = clf.classify_ascii_char(m_tok, allowed_chars={"x", "z", "Z"}, min_score=0.61)
+                if xz_chk is None or xz_chk[0] == "x":
+                    tt = "x"
+                    tsc = max(tsc, 0.90)
 
         if not tt or tsc < 0.25:
             tt = _recognize_small_math_crop_fallback(tt, tsc, m_tok, clf, prefer_digits=False).strip(".,;:'\"`")
@@ -3199,6 +3197,21 @@ def _parse_math_segment_ccs(
             tt = tt[0]
         elif len(tt) == 3 and tt.endswith(".") and tt[:2] in ("dx", "dy", "dz", "dV", "dS", "dA", "ds", "dr", "dt"):
             tt = tt[:2]
+
+        # Splitt sammenslått enkeltvariabel + differensial ved lav skalering (`zdV` / `zdv` -> `z \, dV`)
+        m_var_diff = re.match(r"^([xyzf])(d[xyzVSArstuv])$", tt, flags=re.IGNORECASE)
+        if m_var_diff and m_var_diff.group(1).islower() and m_var_diff.group(2).startswith("d"):
+            v_ch = m_var_diff.group(1)
+            d_part = m_var_diff.group(2)
+            if d_part in ("dv", "ds", "da") and m_tok.shape[1] >= 16 and m_tok.shape[0] >= 10:
+                right_sub_v = m_tok[:, int(m_tok.shape[1] * 0.65):]
+                rys_v, _ = np.where(right_sub_v > 0)
+                if len(rys_v) >= 6 and float(rys_v.max() - rys_v.min() + 1) >= float(m_tok.shape[0]) * 0.80:
+                    d_part = "d" + d_part[1].upper()
+            out_tokens.append((v_ch, float(tx0), float(tx0 + (tx1 - tx0) * 0.35), float(ty1 - ty0)))
+            out_tokens.append((f"\\, {d_part}", float(tx0 + (tx1 - tx0) * 0.35), float(tx1), float(ty1 - ty0)))
+            s_i += 1
+            continue
 
         # Korrekt versal for `dV`, `dS`, `dA` når 2. bokstav har samme versalhøyde som `d` (>= 82 % av d-høyden),
         # både når `d` og `V` er 2 separate CCs OG når skråstilt KaTeX `dV` berører i toppen (1 CC)!
@@ -3716,7 +3729,7 @@ def _fix_italic_x_misread_as_c(
         return
 
     H, W = mask.shape[:2]
-    pat = re.compile(r"\b(c)(y-(?:planet|aksen|koordinat)|(?=[.,;:\s\)]|$))")
+    pat = re.compile(r"(?:\b(c)(y-(?:planet|aksen|koordinat)|(?=[.,;:\s\)]|$))|(?<=[0-9\+\-\=\(\s])(c)(?=[\+\-\=\)\s]|$))")
 
     for b in boxes:
         txt = b["text"]
@@ -3748,18 +3761,44 @@ def _fix_italic_x_misread_as_c(
         chars = list(txt)
         changed = False
         for m in matches:
-            pos = m.start(1)
-            # Kun i meningsfull mattekontekst (enten `cy-planet`/`cy-aksen` eller frittstående `c` etter ord som `deretter`, `langs`, `på`, `for`, `av`, `i`)
-            is_cy = bool(m.group(2))
-            if not is_cy:
-                prefix = txt[:pos].rstrip().lower()
-                if not any(prefix.endswith(w) for w in ("deretter", "langs", "på", "pa", "for", "av", "i", "mot", "til", "er", "=")):
+            if m.group(1) is not None:
+                pos = m.start(1)
+                is_cy = bool(m.group(2))
+                if not is_cy:
+                    prefix = txt[:pos].rstrip().lower()
+                    if not any(prefix.endswith(w) for w in ("deretter", "langs", "på", "pa", "for", "av", "i", "mot", "til", "er", "=")):
+                        continue
+            else:
+                pos = m.start(3)
+                # Krever tydelig algebrakontekst (`2c+y+z= 4`, `3c-y`, `c+y`, `= c`) — aldri vanlig ord!
+                if not any(op in txt for op in ("=", "+", "-", "≤", "≥")):
                     continue
 
             est_x = bw * ((pos + 0.5) / n_chars)
-            tol_x = max(18.0 * scale, bw * 0.08)
-            cand_ccs = [cc for cc in line_ccs if abs(0.5 * (cc[0] + cc[2]) - est_x) <= tol_x]
-            if any(_is_italic_math_x_crop(sub_line[cc[1]:cc[3], cc[0]:cc[2]]) for cc in cand_ccs):
+            tol_x = max(18.0 * scale, bw * 0.12)
+            cand_ccs = [cc for cc in line_ccs if abs(0.5 * (cc[0] + cc[2]) - est_x) <= tol_x or (cc[0] <= est_x <= cc[2])]
+            hit_x = False
+            for cc in cand_ccs:
+                crop_cc = sub_line[cc[1]:cc[3], cc[0]:cc[2]]
+                if _is_italic_math_x_crop(crop_cc):
+                    hit_x = True
+                    break
+                # Hvis koeffisient + `x` berørte hverandre (f.eks. `2x` i `2c+y+z=4`), splitt høyre halvdel!
+                cw_cc, ch_cc = cc[2] - cc[0], cc[3] - cc[1]
+                if cw_cc >= ch_cc * 1.15 and pos > 0 and txt[pos - 1].isdigit():
+                    col_s = (crop_cc > 0).sum(axis=0)
+                    v_lo = max(2, int(round(cw_cc * 0.36)))
+                    v_hi = min(cw_cc - 5, int(round(cw_cc * 0.62)))
+                    if v_hi > v_lo:
+                        sx = v_lo + int(np.argmin(col_s[v_lo:v_hi])) + 1
+                        rp = crop_cc[:, sx:]
+                        rys, rxs = np.where(rp > 0)
+                        if len(rxs) >= 10:
+                            r_crop = rp[int(rys.min()):int(rys.max()) + 1, int(rxs.min()):int(rxs.max()) + 1]
+                            if _is_italic_math_x_crop(r_crop):
+                                hit_x = True
+                                break
+            if hit_x:
                 chars[pos] = "x"
                 changed = True
 
@@ -4440,6 +4479,20 @@ def _refine_math_lines_by_glyph_split(
             if is_leading_bullet_cc(c0_t, rest_t, line_mask, scale):
                 math_hits_in_line[0] = ("*", 0.96)
 
+        # Marker indre klynger av tette flertegns prosaord (>= 4 tett-kjernede klynger på rad, som `koordinatplanene`)
+        # slik at sammenvokste bokstavpar (f.eks. `ne` -> `∞`) ALDRI feilklassifiseres som mattesymbol midt i et vanlig ord!
+        in_prose_word_interior = set()
+        run_s = 0
+        tight_word_gap = max(3, int(bh * 0.16))
+        while run_s < len(clusters):
+            run_e = run_s + 1
+            while run_e < len(clusters) and (clusters[run_e][0] - clusters[run_e - 1][2]) <= tight_word_gap:
+                run_e += 1
+            if (run_e - run_s) >= 4:
+                for rk in range(run_s + 1, run_e - 1):
+                    in_prose_word_interior.add(rk)
+            run_s = run_e
+
         for ci, (cx0, cy0, cx1, cy1, c_area) in enumerate(clusters):
             if ci in math_hits_in_line:
                 continue
@@ -4449,9 +4502,9 @@ def _refine_math_lines_by_glyph_split(
                 continue
             prev_touch = ci > 0 and (cx0 - clusters[ci - 1][2]) <= max(2, int(bh * 0.14))
             next_touch = (ci + 1 < len(clusters)) and (clusters[ci + 1][0] - cx1) <= max(2, int(bh * 0.14))
-            # I en ren prosasetning med høy OCR-tillit skal vi ALDRI bryte opp bokstaver som sitter
-            # helt inntil nabobokstaver inni et vanlig ord (f.eks. 'Ou' i 'Output', 'll' i 'toll', 'er' i 'kilometer')!
-            if is_clean_prose_line and (prev_touch or next_touch):
+            # I en ren prosasetning med høy OCR-tillit eller midt inni et 4+-bokstavers prosaord (`koordinatplanene`)
+            # skal vi ALDRI bryte opp bokstaver som sitter helt inntil nabobokstaver!
+            if (is_clean_prose_line and (prev_touch or next_touch)) or (ci in in_prose_word_interior and prev_touch and next_touch):
                 continue
             crop = line_mask[cy0:cy1, cx0:cx1]
             # Ikke la sammenhengende flersiffer-klumper (f.eks. '000' med høy bredde + høy fyll) matche mattesymboler!
@@ -4472,16 +4525,19 @@ def _refine_math_lines_by_glyph_split(
                 # Hvis midt inni et tett ord (begge sider berører tett), krev svært tydelig margin (hindrer falske treff i norske ord!)
                 if prev_touch and next_touch and margin < 0.12 and sym in STRICT_MARGIN_MATH:
                     continue
+                if ci in in_prose_word_interior and sym in ("∞", "∝", "ω", "α", "β", "γ", "δ", "ε", "η", "μ", "ν", "ρ", "σ", "τ"):
+                    continue
                 math_hits_in_line[ci] = (sym, sc)
                 if margin >= 0.07 or sym in ("∀", "∃", "∈", "∉", "ℝ", "ℤ", "ℕ", "ℚ", "ℂ", "⇒", "⇔", "→", "≠", "≈", "≡", "±", "÷", "∂", "∇", "∞", "∑", "∏", "∫", "√", "≤", "≥", "⊆", "⊇", "∅"):
                     line_has_strong_math = True
 
         # Sjekk rene algebra-/KaTeX-ligninger med `=` (f.eks. `x = 0, y = 0, z = 0` eller `2x + y + z = 4`)
-        # der RapidOCR ellers dropper kursiv KaTeX `x` eller feilleser kursiv `z` som `2`!
+        # der RapidOCR ellers dropper kursiv KaTeX `x`, feilleser `2x` som `2c`, eller feilleser kursiv `z` som `2`!
         tall_cl_hs = [float(c[3] - c[1]) for c in clusters if (c[3] - c[1]) >= bh * 0.42]
         line_cap_h = float(np.percentile(tall_cl_hs, 85)) if tall_cl_hs else float(bh * 0.78)
         if not line_has_strong_math and not is_clean_prose_line and ("=" in b_txt_raw or any(op in b_txt_raw for op in ("≤", "≥", "<", ">"))):
             eq_hits_pre = []
+            plus_hits_pre = []
             katex_x_pre = []
             for ci, (cx0, cy0, cx1, cy1, _) in enumerate(clusters):
                 if ci in math_hits_in_line:
@@ -4489,14 +4545,19 @@ def _refine_math_lines_by_glyph_split(
                 crop_p = line_mask[cy0:cy1, cx0:cx1]
                 if _is_equals_sign_crop(crop_p):
                     eq_hits_pre.append(ci)
+                elif len(cluster_members[ci]) == 1 and _is_plus_sign_crop(crop_p):
+                    plus_hits_pre.append(ci)
                 elif len(cluster_members[ci]) == 1 and float(cy1 - cy0) <= line_cap_h * 0.80 and _is_italic_math_x_crop(crop_p):
                     pt = ci > 0 and (cx0 - clusters[ci - 1][2]) <= max(2, int(bh * 0.14))
                     nt = (ci + 1 < len(clusters)) and (clusters[ci + 1][0] - cx1) <= max(2, int(bh * 0.14))
                     if not (pt and nt):
                         katex_x_pre.append(ci)
-            if eq_hits_pre and katex_x_pre:
+            if eq_hits_pre and (katex_x_pre or (len(alpha_words) == 0 and plus_hits_pre)):
                 for ci_e in eq_hits_pre:
                     math_hits_in_line[ci_e] = ("=", 0.96)
+                for ci_p in plus_hits_pre:
+                    if len(alpha_words) <= 1:
+                        math_hits_in_line[ci_p] = ("+", 0.95)
                 for ci_x in katex_x_pre:
                     math_hits_in_line[ci_x] = ("x", 0.94)
                 line_has_strong_math = True
@@ -4518,6 +4579,9 @@ def _refine_math_lines_by_glyph_split(
             cw = cx1 - cx0
             ch = cy1 - cy0
             if cw < 3 or ch < 3:
+                continue
+            # Ikke kjør symbolgjenkjenning inni et tett flertegns prosaord (f.eks. `ne` inni `koordinatplanene` -> `∞`!)
+            if ci in in_prose_word_interior:
                 continue
             # Midtstilt prikkprodukt `·` (tydelig over grunnlinjen og aldri helt til venstre som et listepunkt)
             if ci > 0 and len(cluster_members[ci]) == 1:
@@ -4557,12 +4621,12 @@ def _refine_math_lines_by_glyph_split(
                 sym, sc, _ = res
                 math_hits_in_line[ci] = (sym, sc)
 
-        # Tredje pass på bekreftet mattelinje: redde KaTeX kursiv `x` og `z` i ekte mattekontekst
+        # Tredje pass på bekreftet mattelinje: redde KaTeX kursiv `z` og `x` i ekte mattekontekst
         # (f.eks. `(x ≥ 0, y ≥ 0, z ≥ 0)`, `x = 0, y = 0, z = 0`, `2x + y + z = 4`)
         # slik at PP-OCRv4 verken dropper `x` eller forveksler kort kursiv `z` med høyt siffer `2`!
         op_indices = {k for k, (sv, _) in math_hits_in_line.items() if sv in ("=", "≤", "≥", "⩽", "⩾", "+", "-", "·", "×", "≠", "≈", "∈")}
         for ci, (cx0, cy0, cx1, cy1, _) in enumerate(clusters):
-            if ci in math_hits_in_line or len(cluster_members[ci]) != 1:
+            if ci in math_hits_in_line or ci in in_prose_word_interior or len(cluster_members[ci]) != 1:
                 continue
             prev_touch = ci > 0 and (cx0 - clusters[ci - 1][2]) <= max(2, int(bh * 0.14))
             next_touch = (ci + 1 < len(clusters)) and (clusters[ci + 1][0] - cx1) <= max(2, int(bh * 0.14))
@@ -4578,11 +4642,11 @@ def _refine_math_lines_by_glyph_split(
             if not near_op:
                 continue
             crop = line_mask[cy0:cy1, cx0:cx1]
-            # Streng x-høyde-sjekk (<= 80 % av versalhøyde) hindrer at versal kursiv `N` (`0 ≤ N ≤ ...`) noensinne forveksles med liten `x`!
-            if float(cy1 - cy0) <= line_cap_h * 0.80 and _is_italic_math_x_crop(crop):
-                math_hits_in_line[ci] = ("x", 0.94)
-            elif _is_italic_math_z_crop(crop, line_cap_h, clf):
+            # Sjekk kursiv `z` FØR `x` + streng x-høyde-sjekk (<= 80 % av versalhøyde hindrer forveksling med versal `N` og siffer `2`!)
+            if _is_italic_math_z_crop(crop, line_cap_h, clf):
                 math_hits_in_line[ci] = ("z", 0.94)
+            elif float(cy1 - cy0) <= line_cap_h * 0.80 and _is_italic_math_x_crop(crop):
+                math_hits_in_line[ci] = ("x", 0.94)
 
         # Bygg segmenter i eksakt venstre-til-høyre rekkefølge: [tekst-spenn, mattesymbol, tekst-spenn, ...]
         line_new_boxes: List[Optional[dict]] = []
@@ -4609,8 +4673,18 @@ def _refine_math_lines_by_glyph_split(
             first_mask = line_mask[first_c[1]:first_c[3], first_c[0]:first_c[2]]
             is_single_cl = len(sub_cl) == 1
             prev_is_op = (s_idx - 1) in op_indices
-            adj_op = prev_is_op or e_idx in op_indices
-            pending_rec_tasks.append((rep_idx, slot_idx, crop_bgr, (ox0, oy0, ox1, oy1), span_mask, first_mask, is_single_cl, prev_is_op, adj_op))
+            next_is_op = e_idx in op_indices
+            adj_op = prev_is_op or next_is_op
+            # Send også (span_h, span_w, span_y1_rel, line_cap_h, line_bot_est, bh) for sikker `2` -> `z` og berørende `2x`-redning
+            span_geom = (
+                float(sub_cl[0][3] - sub_cl[0][1]),
+                float(sub_cl[0][2] - sub_cl[0][0]),
+                float(sub_cl[0][3]),
+                float(line_cap_h),
+                float(line_bot_est),
+                float(bh),
+            )
+            pending_rec_tasks.append((rep_idx, slot_idx, crop_bgr, (ox0, oy0, ox1, oy1), span_mask, first_mask, is_single_cl, prev_is_op, next_is_op, adj_op, span_geom))
 
         for ci, (cx0, cy0, cx1, cy1, _) in enumerate(clusters):
             if ci in math_hits_in_line:
@@ -4643,7 +4717,7 @@ def _refine_math_lines_by_glyph_split(
         except Exception:
             rec_out = [("", 0.0)] * len(pending_rec_tasks)
 
-        for (rep_idx, slot_idx, _, coords, span_mask, first_mask, is_single_cl, prev_is_op, adj_op), (raw_txt, raw_sc) in zip(pending_rec_tasks, rec_out):
+        for (rep_idx, slot_idx, _, coords, span_mask, first_mask, is_single_cl, prev_is_op, next_is_op, adj_op, span_geom), (raw_txt, raw_sc) in zip(pending_rec_tasks, rec_out):
             txt = unicodedata.normalize("NFKC", str(raw_txt or "")).strip()
             # Rydd evt. fullwidth-tegn
             txt = txt.replace("＋", "+").replace("－", "-").replace("＝", "=").replace("＜", "<").replace("＞", ">")
@@ -4651,20 +4725,62 @@ def _refine_math_lines_by_glyph_split(
                 sc_f = float(raw_sc)
             except Exception:
                 sc_f = 0.0
+            sh_g, sw_g, sy1_g, cap_h_g, bot_g, bh_g = span_geom
             # Rett innledende `O` -> `0` rett etter matteoperator (f.eks. `= O og planet:` -> `= 0 og planet:`, `≥ O)` -> `≥ 0)`)
             if prev_is_op and first_mask is not None and first_mask.size > 0 and re.match(r"^[Oo](?:$|[\s,\)\]\.;:])", txt):
                 z_chk = clf.classify_ascii_char(first_mask, allowed_chars={"0", "O"}, min_score=0.72)
                 if z_chk is not None and z_chk[0] == "0":
                     txt = "0" + txt[1:]
                     sc_f = max(sc_f, 0.90)
+            # En kort, kvadratisk grunnlinje-glyf (x-høyde <= 78 % av tallhøyde, ar >= 0.80) foran `≥`/`≤`/`=`
+            # som PP-OCRv4 leste som `'2'` (f.eks. `z ≥ 0` eller `z = 0` ved lav/høy zoom) er ALLTID liten kursiv `z`,
+            # aldri et ekte fullhøyde-siffer `2`!
+            if (
+                is_single_cl
+                and adj_op
+                and txt in ("2", "Z")
+                and sh_g <= cap_h_g * 0.78
+                and (sw_g / max(1.0, sh_g)) >= 0.80
+                and sy1_g >= bot_g - bh_g * 0.16
+            ):
+                txt = "z"
+                sc_f = max(sc_f, 0.90)
+            # Sjekk berørende koeffisient + KaTeX `x` (f.eks. `2x` i `2x + y + z = 4` lest som `'2'`, `'2c'` eller CJK `'2起'` ved lav skalering!)
+            if (
+                is_single_cl
+                and next_is_op
+                and span_mask is not None
+                and span_mask.size > 0
+                and (sw_g / max(1.0, sh_g)) >= 1.15
+                and (re.match(r"^[0-9][caer]?$", txt) or any(_is_cjk_homoglyph(ch) for ch in txt))
+            ):
+                col_s2 = (span_mask > 0).sum(axis=0)
+                w_sm = span_mask.shape[1]
+                v_lo2 = max(2, int(round(w_sm * 0.36)))
+                v_hi2 = min(w_sm - 5, int(round(w_sm * 0.62)))
+                if v_hi2 > v_lo2:
+                    sx2 = v_lo2 + int(np.argmin(col_s2[v_lo2:v_hi2])) + 1
+                    lp2 = span_mask[:, :sx2]
+                    rp2 = span_mask[:, sx2:]
+                    lys2, lxs2 = np.where(lp2 > 0)
+                    rys2, rxs2 = np.where(rp2 > 0)
+                    if len(lxs2) >= 8 and len(rxs2) >= 10:
+                        l_c2 = lp2[int(lys2.min()):int(lys2.max()) + 1, int(lxs2.min()):int(lxs2.max()) + 1]
+                        r_c2 = rp2[int(rys2.min()):int(rys2.max()) + 1, int(rxs2.min()):int(rxs2.max()) + 1]
+                        d_c2 = clf.classify_ascii_char(l_c2, allowed_chars=set("0123456789"), min_score=0.58)
+                        r_ar2 = float(r_c2.shape[1]) / max(1.0, float(r_c2.shape[0]))
+                        if d_c2 is not None and (_is_italic_math_x_crop(r_c2) or ((txt.endswith("c") or any(_is_cjk_homoglyph(ch) for ch in txt)) and 0.80 <= r_ar2 <= 1.35)):
+                            txt = f"{d_c2[0]}x"
+                            sc_f = max(sc_f, 0.90)
             # Redde enslige sifre/variabler rett ved matteoperator (f.eks. `2` i `2x`, `4` i `= 4`)
             if is_single_cl and adj_op and (not txt or sc_f < 0.25) and span_mask is not None and span_mask.size > 0:
                 fb_t = _recognize_small_math_crop_fallback(txt, sc_f, span_mask, clf, prefer_digits=True).strip(".,;:'\"`")
                 if fb_t:
                     txt = fb_t
                     sc_f = max(sc_f, 0.80)
-            # Legg inn manglende mellomrom etter komma i matte-spenn (`0,y` -> `0, y`)
+            # Legg inn manglende mellomrom etter komma i matte-spenn (`0,y` -> `0, y`) og fjern støy-punktum `0.,` -> `0,`
             if adj_op:
+                txt = txt.replace(".,", ",")
                 txt = re.sub(r"([0-9]),([A-Za-z])", r"\1, \2", txt)
             if txt and sc_f >= 0.15:
                 ox0, oy0, ox1, oy1 = coords
