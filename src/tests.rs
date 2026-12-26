@@ -2813,19 +2813,55 @@ fn test_ocr_multivariable_calculus_triple_contour_stokes_gauss_grad_e2e() {
     use crate::math_render::parse_latex_math;
     use crate::ocr::{restore_norwegian_diacritics, OcrEngine, OcrMode};
 
-    // 0. Enhetstest: 3-ords sammenslåing ("Eidet" -> "E i det"), "0og" -> "0 og", "Stokes'teorem" -> "Stokes' teorem" og "Cer" -> "C er"
+    // 0. Enhetstest: 3-ords sammenslåing ("Eidet" -> "E i det"), "0og" -> "0 og", "Stokes'teorem" -> "Stokes' teorem",
+    //    "Cer" -> "C er" og "npekende" -> "n pekende"
     let restored_3w = restore_norwegian_diacritics(
-        "Bruk Stokes'teorem\nder legemet Eidet forste oktanten (x ≥ 0, y ≥ 0, z ≥ 0)\nog Cer kurven, z = 0og planet:",
-        "Bruk Stokes' teorem\nder legemet E i det første oktanten (c 2 0, y 2 0, z 2 0)\nog C er kurven, z = 0 og planet:",
+        "Bruk Stokes'teorem\nder legemet Eidet forste oktanten (x ≥ 0, y ≥ 0, z ≥ 0)\nog Cer kurven, z = 0og planet:\norientert med normalvektoren npekende utover.",
+        "Bruk Stokes' teorem\nder legemet E i det første oktanten (c 2 0, y 2 0, z 2 0)\nog C er kurven, z = 0 og planet:\norientert med normalvektoren n pekende utover.",
     );
     assert!(
         restored_3w.contains("Stokes' teorem")
             && restored_3w.contains("E i det første oktanten")
             && restored_3w.contains("(x ≥ 0, y ≥ 0, z ≥ 0)")
             && restored_3w.contains("og C er kurven")
-            && restored_3w.contains("z = 0 og planet:"),
-        "3-ords mellomrom, genitiv-apostrof og '0 og' skal gjenopprettes uten å røre matteuttrykk, fikk:\n{}",
+            && restored_3w.contains("z = 0 og planet:")
+            && restored_3w.contains("normalvektoren n pekende utover."),
+        "3-ords mellomrom, genitiv-apostrof, 'n pekende' og '0 og' skal gjenopprettes uten å røre matteuttrykk, fikk:\n{}",
         restored_3w
+    );
+
+    // 0b. Verifiser komplett støtte for ALLE matematiske greske symboler i LaTeX-parser og symboltabell
+    let all_greek_cmds = [
+        ("alpha", "α"), ("beta", "β"), ("gamma", "γ"), ("delta", "δ"), ("epsilon", "ϵ"),
+        ("varepsilon", "ε"), ("zeta", "ζ"), ("eta", "η"), ("theta", "θ"), ("vartheta", "ϑ"),
+        ("iota", "ι"), ("kappa", "κ"), ("varkappa", "ϰ"), ("lambda", "λ"), ("mu", "μ"),
+        ("nu", "ν"), ("xi", "ξ"), ("omicron", "ο"), ("pi", "π"), ("varpi", "ϖ"),
+        ("rho", "ρ"), ("varrho", "ϱ"), ("sigma", "σ"), ("varsigma", "ς"), ("tau", "τ"),
+        ("upsilon", "υ"), ("phi", "ϕ"), ("varphi", "φ"), ("chi", "χ"), ("psi", "ψ"),
+        ("omega", "ω"), ("digamma", "ϝ"),
+        ("Alpha", "Α"), ("Beta", "Β"), ("Gamma", "Γ"), ("Delta", "Δ"), ("Epsilon", "Ε"),
+        ("Zeta", "Ζ"), ("Eta", "Η"), ("Theta", "Θ"), ("Iota", "Ι"), ("Kappa", "Κ"),
+        ("Lambda", "Λ"), ("Mu", "Μ"), ("Nu", "Ν"), ("Xi", "Ξ"), ("Omicron", "Ο"),
+        ("Pi", "Π"), ("Rho", "Ρ"), ("Sigma", "Σ"), ("Tau", "Τ"), ("Upsilon", "Υ"),
+        ("Phi", "Φ"), ("Chi", "Χ"), ("Psi", "Ψ"), ("Omega", "Ω"),
+        ("varGamma", "Γ"), ("varDelta", "Δ"), ("varTheta", "Θ"), ("varLambda", "Λ"),
+        ("varXi", "Ξ"), ("varPi", "Π"), ("varSigma", "Σ"), ("varUpsilon", "Υ"),
+        ("varPhi", "Φ"), ("varPsi", "Ψ"), ("varOmega", "Ω"),
+    ];
+    for (cmd, expected) in all_greek_cmds {
+        assert_eq!(
+            crate::math_render::lookup_latex_symbol(cmd),
+            Some(expected),
+            "Mangler gresk LaTeX-symbol \\{}",
+            cmd
+        );
+    }
+    let ast_flux = parse_latex_math(r"\Phi = \oiint_{S} \vec{F} \cdot d\vec{S}");
+    let dbg_flux = format!("{:?}", ast_flux);
+    assert!(
+        dbg_flux.contains("Φ") && dbg_flux.contains("∯"),
+        "Fluks-ligning skal parse Φ og ∯, fikk: {}",
+        dbg_flux
     );
 
     // 1. Verifiser at 2D-matteparseren støtter alle flerdimensjonale operatorer inkl. \iiint, \oint, \oiint, \oiiint
@@ -2852,6 +2888,7 @@ fn test_ocr_multivariable_calculus_triple_contour_stokes_gauss_grad_e2e() {
     let p_stokes = tmp.join("test_mv_stokes_e2e.png");
     let p_green = tmp.join("test_mv_green_e2e.png");
     let p_grad = tmp.join("test_mv_grad_e2e.png");
+    let p_greek = tmp.join("test_mv_greek_e2e.png");
 
     let py_gen = format!(
         r#"
@@ -2961,12 +2998,24 @@ d.text((40, 260), '∇', fill=0, font=f_txt)
 d.text((62, 250), '2', fill=0, font=f_lim)
 d.text((76, 260), 'f = Δf', fill=0, font=f_txt)
 im5.save(r'{}')
+
+# 6. Alle vanlige greske mattesymboler (små + store) samt Φ = ∯_S F · dS
+im6 = Image.new('RGB', (1080, 260), 'white')
+d = ImageDraw.Draw(im6)
+d.text((30, 24), 'α + β + γ + δ + ε + ζ + η + θ + λ + μ = π', fill=0, font=f_txt)
+d.text((30, 96), 'Γ + Δ + Θ + Λ + Ξ + Π + Σ + Φ + Ψ = Ω', fill=0, font=f_txt)
+d.text((30, 168), 'Φ =', fill=0, font=f_txt)
+d.text((92, 148), '∯', fill=0, font=f_big)
+d.text((112, 212), 'S', fill=0, font=f_lim_it)
+d.text((156, 168), 'F · dS', fill=0, font=f_txt)
+im6.save(r'{}')
 "#,
         p_triple.display(),
         p_gauss.display(),
         p_stokes.display(),
         p_green.display(),
-        p_grad.display()
+        p_grad.display(),
+        p_greek.display()
     );
 
     let ok = std::process::Command::new("python")
@@ -2989,8 +3038,10 @@ im5.save(r'{}')
         .expect("greens theorem ocr");
     let o_grad = OcrEngine::recognize_file_with_mode(&p_grad, OcrMode::AutoHybrid)
         .expect("gradient/div/curl/laplacian ocr");
+    let o_greek = OcrEngine::recognize_file_with_mode(&p_greek, OcrMode::AutoHybrid)
+        .expect("greek symbols ocr");
 
-    for p in [&p_triple, &p_gauss, &p_stokes, &p_green, &p_grad] {
+    for p in [&p_triple, &p_gauss, &p_stokes, &p_green, &p_grad, &p_greek] {
         let _ = std::fs::remove_file(p);
     }
 
@@ -3046,5 +3097,28 @@ im5.save(r'{}')
             && o_grad.text.contains("Δ"),
         "Gradient / divergens / curl / Laplace feilet:\n{}",
         o_grad.text
+    );
+
+    assert!(
+        o_greek.text.contains("α")
+            && o_greek.text.contains("β")
+            && o_greek.text.contains("γ")
+            && o_greek.text.contains("δ")
+            && o_greek.text.contains("θ")
+            && o_greek.text.contains("λ")
+            && o_greek.text.contains("μ")
+            && o_greek.text.contains("π")
+            && o_greek.text.contains("Γ")
+            && o_greek.text.contains("Δ")
+            && o_greek.text.contains("Θ")
+            && o_greek.text.contains("Λ")
+            && o_greek.text.contains("Ξ")
+            && o_greek.text.contains("Φ")
+            && o_greek.text.contains("Ψ")
+            && o_greek.text.contains("Ω")
+            && o_greek.text.contains(r"\Phi")
+            && o_greek.text.contains(r"\oiint_{S}"),
+        "Greske mattesymboler + Φ = ∯_S F · dS feilet:\n{}",
+        o_greek.text
     );
 }

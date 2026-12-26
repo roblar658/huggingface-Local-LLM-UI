@@ -1228,6 +1228,14 @@ impl LatexParser {
                     return Some(MathNode::Var(c.to_string()));
                 }
 
+                // Direkte Unicode store operatorer (`∫`, `∬`, `∭`, `∮`, `∯`, `∰`, `∑`, `∏`, `⋃`, `⋂`)
+                if matches!(c, '∫' | '∬' | '∭' | '∮' | '∯' | '∰' | '∑' | '∏' | '⋃' | '⋂') {
+                    return Some(MathNode::BigOp {
+                        symbol: c.to_string(),
+                        prefer_limits: matches!(c, '∑' | '∏' | '⋃' | '⋂'),
+                    });
+                }
+
                 // Matematiske operatorer og relasjoner med behagelig luft
                 let (sym, pad) = match c {
                     '-' => ("−".to_string(), 0.24),
@@ -1672,7 +1680,7 @@ fn symbol_padding(cmd: &str) -> f32 {
 
 pub fn lookup_latex_symbol(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
-        // Greske små bokstaver
+        // Greske små bokstaver (komplett matematisk alfabet inkl. alle varianter)
         "alpha" => "α",
         "beta" => "β",
         "gamma" => "γ",
@@ -1685,6 +1693,7 @@ pub fn lookup_latex_symbol(cmd: &str) -> Option<&'static str> {
         "vartheta" => "ϑ",
         "iota" => "ι",
         "kappa" => "κ",
+        "varkappa" => "ϰ",
         "lambda" => "λ",
         "mu" => "μ",
         "nu" => "ν",
@@ -1703,18 +1712,32 @@ pub fn lookup_latex_symbol(cmd: &str) -> Option<&'static str> {
         "chi" => "χ",
         "psi" => "ψ",
         "omega" => "ω",
-        // Greske store bokstaver
-        "Gamma" => "Γ",
-        "Delta" => "Δ",
-        "Theta" => "Θ",
-        "Lambda" => "Λ",
-        "Xi" => "Ξ",
-        "Pi" => "Π",
-        "Sigma" => "Σ",
-        "Upsilon" => "Υ",
-        "Phi" => "Φ",
-        "Psi" => "Ψ",
-        "Omega" => "Ω",
+        "digamma" => "ϝ",
+        // Greske store bokstaver (komplett inkl. var-varianter og latinsk-like versaler)
+        "Alpha" => "Α",
+        "Beta" => "Β",
+        "Gamma" | "varGamma" => "Γ",
+        "Delta" | "varDelta" => "Δ",
+        "Epsilon" => "Ε",
+        "Zeta" => "Ζ",
+        "Eta" => "Η",
+        "Theta" | "varTheta" => "Θ",
+        "Iota" => "Ι",
+        "Kappa" => "Κ",
+        "Lambda" | "varLambda" => "Λ",
+        "Mu" => "Μ",
+        "Nu" => "Ν",
+        "Xi" | "varXi" => "Ξ",
+        "Omicron" => "Ο",
+        "Pi" | "varPi" => "Π",
+        "Rho" => "Ρ",
+        "Sigma" | "varSigma" => "Σ",
+        "Tau" => "Τ",
+        "Upsilon" | "varUpsilon" => "Υ",
+        "Phi" | "varPhi" => "Φ",
+        "Chi" => "Χ",
+        "Psi" | "varPsi" => "Ψ",
+        "Omega" | "varOmega" => "Ω",
         // Relasjoner og binære operatorer
         "pm" => "±",
         "mp" => "∓",

@@ -32,7 +32,16 @@ except Exception:
     cv2 = None
 
 
-# Komplett katalog av vanlige matematiske symboler (84 symboler — inkl. flerdimensjonal kalkulus!)
+# Komplett katalog av vanlige matematiske symboler (95 symboler — inkl. flerdimensjonal kalkulus og HELE det greske mattealfabetet!)
+ALL_GREEK_LOWER: List[str] = [
+    "α", "β", "γ", "δ", "ε", "ϵ", "ζ", "η", "θ", "ϑ", "ι", "κ", "ϰ", "λ",
+    "μ", "ν", "ξ", "π", "ϖ", "ρ", "ϱ", "σ", "ς", "τ", "υ", "φ", "ϕ", "χ", "ψ", "ω",
+]
+ALL_GREEK_UPPER: List[str] = [
+    "Γ", "Δ", "Θ", "Λ", "Ξ", "Π", "Σ", "Υ", "Φ", "Ψ", "Ω",
+]
+ALL_GREEK_SYMBOLS = set(ALL_GREEK_LOWER) | set(ALL_GREEK_UPPER)
+
 MATH_SYMBOLS: List[str] = [
     # Store operatorer (rekker, produkter, integraler inkl. linje-/flate-/volumintegraler, mengder)
     "∑", "∏", "∫", "∬", "∭", "∮", "∯", "∰", "⋃", "⋂",
@@ -50,11 +59,7 @@ MATH_SYMBOLS: List[str] = [
     "ℝ", "ℤ", "ℕ", "ℚ", "ℂ",
     # Geometri & vinkler (dobbel norm `‖` detekteres geometrisk fra to sidestilte `|`, så den aldri kolliderer med `i`)
     "⊥", "∥", "∠",
-    # Greske små bokstaver (inkl. ϕ = \varphi for kulekoordinater!)
-    "α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "λ", "μ", "ξ", "π", "ρ", "σ", "τ", "φ", "ϕ", "χ", "ψ", "ω",
-    # Greske store bokstaver
-    "Γ", "Δ", "Θ", "Λ", "Ξ", "Π", "Σ", "Φ", "Ψ", "Ω",
-]
+] + ALL_GREEK_LOWER + ALL_GREEK_UPPER
 
 BIG_OPERATORS = {"∑", "∏", "∫", "∬", "∭", "∮", "∯", "∰", "⋃", "⋂"}
 
@@ -67,14 +72,15 @@ ASCII_CONFUSABLES: List[str] = (
         "000", "0000", "10", "100", "88", "80", "08", "99", "66",
         "ooo", "OOO", "Ou", "ou", "er", "re", "in", "on", "an", "en",
         "mm", "nn", "rn", "cl", "ll", "fi", "fl", "ff", "ti", "tt", "tr", "st", "ar", "or",
+        "ut", "ne", "se", "et", "at", "av", "og",
     ]
 )
 
 ARROW_MATH_SYMBOLS = {"→", "←", "↔", "⇒", "⇐", "⇔", "↦"}
 
 STRICT_MARGIN_MATH = {
-    "×", "∨", "∧", "∪", "∩", "⊂", "⊃", "∼", "∥", "Γ", "Λ", "Ξ", "Π", "Σ", "∝", "∞",
-    "α", "γ", "ε", "η", "ι", "κ", "ν", "ρ", "τ", "υ", "χ", "ω", "δ", "σ",
+    "×", "∨", "∧", "∪", "∩", "⊂", "⊃", "∼", "∥", "Γ", "Λ", "Ξ", "Π", "Σ", "Υ", "∝", "∞",
+    "α", "γ", "δ", "ε", "ϵ", "ζ", "η", "ϑ", "ι", "κ", "ϰ", "μ", "ν", "ϖ", "ρ", "ϱ", "σ", "ς", "τ", "υ", "χ", "ω",
     "ℝ", "ℤ", "ℕ", "ℚ", "ℂ", "∂", "¬",
 }
 
@@ -87,8 +93,10 @@ def _find_windows_math_fonts() -> List[Tuple[str, int, str]]:
         ("seguisym.ttf", 0, "math"),      # Segoe UI Symbol
         ("cambria.ttc", 0, "serif"),      # Cambria Regular
         ("cambriai.ttf", 0, "italic"),    # Cambria Italic
+        ("cambriab.ttf", 0, "bold"),      # Cambria Bold (matcher KaTeX/skjermvekt for store greske bokstaver som Φ, Ψ, Ω)
         ("times.ttf", 0, "serif"),        # Times New Roman
         ("timesi.ttf", 0, "italic"),      # Times Italic
+        ("timesbd.ttf", 0, "bold"),       # Times Bold
         ("arial.ttf", 0, "sans"),         # Arial
         ("consola.ttf", 0, "mono"),       # Consolas
     ]
@@ -254,6 +262,7 @@ class MathSymbolClassifier:
         self.math_blur: Optional[np.ndarray] = None
         self.math_hog: Optional[np.ndarray] = None
         self.math_log_ar: Optional[np.ndarray] = None
+        self.math_fill: Optional[np.ndarray] = None
         self.math_holes: Optional[np.ndarray] = None
         self.math_ncc: Optional[np.ndarray] = None
 
@@ -261,6 +270,7 @@ class MathSymbolClassifier:
         self.ascii_blur: Optional[np.ndarray] = None
         self.ascii_hog: Optional[np.ndarray] = None
         self.ascii_log_ar: Optional[np.ndarray] = None
+        self.ascii_fill: Optional[np.ndarray] = None
         self.ascii_holes: Optional[np.ndarray] = None
         self.ascii_ncc: Optional[np.ndarray] = None
 
@@ -283,7 +293,7 @@ class MathSymbolClassifier:
                     ascii_fonts.append((f, kind))
                 else:
                     ascii_fonts.append((f, kind))
-                    if kind in ("serif", "italic"):
+                    if kind in ("serif", "italic", "bold", "sans"):
                         math_fonts.append((f, kind))
             except Exception:
                 continue
@@ -291,15 +301,24 @@ class MathSymbolClassifier:
         if not math_fonts:
             return
 
-        m_labels, m_blurs, m_hogs, m_ars, m_holes, m_nccs = [], [], [], [], [], []
-        common_serif_math = {
-            "π", "α", "β", "γ", "δ", "θ", "λ", "μ", "σ", "ω", "Δ", "Σ", "Π", "Ω",
-            "±", "×", "÷", "≤", "≥", "≠", "≈", "∞", "√", "∫", "∑", "∏", "∂",
-        }
+        m_labels, m_blurs, m_hogs, m_ars, m_fills, m_holes, m_nccs = [], [], [], [], [], [], []
+        common_serif_math = (
+            set(ALL_GREEK_SYMBOLS)
+            | {"±", "×", "÷", "≤", "≥", "≠", "≈", "∞", "√", "∫", "∑", "∏", "∂"}
+        )
+        # Symmetrisk malbank: bruk bold-fonter (Cambria Bold / Times Bold) kun for greske symboler OG symmetrisk på ASCII_CONFUSABLES,
+        # og ALDRI asymmetrisk dilatering som kunstig løfter greske symboler over vanlige bokstaver/sifre!
         for sym in MATH_SYMBOLS:
             seen_for_sym = []
             for font, kind in math_fonts:
-                if kind != "math" and sym not in common_serif_math:
+                if kind == "sans" and sym not in ALL_GREEK_UPPER:
+                    continue
+                if kind == "bold" and sym not in ALL_GREEK_SYMBOLS:
+                    continue
+                if kind not in ("math", "sans", "bold") and sym not in common_serif_math:
+                    continue
+                # Bruk kursiv kun for små greske bokstaver (store greske som Φ, Ω, Δ er oppreiste i LaTeX/KaTeX!)
+                if kind == "italic" and sym in ALL_GREEK_UPPER:
                     continue
                 crop = _render_char_binary(sym, font)
                 if crop is None:
@@ -320,7 +339,7 @@ class MathSymbolClassifier:
                     feat = extract_glyph_features(var_crop)
                     if feat is None:
                         continue
-                    b_vec, h_vec, lar, _, holes, ncc = feat
+                    b_vec, h_vec, lar, fl, holes, ncc = feat
                     if any(float(np.dot(b_vec, prev)) > 0.988 for prev in seen_for_sym):
                         continue
                     seen_for_sym.append(b_vec)
@@ -328,10 +347,11 @@ class MathSymbolClassifier:
                     m_blurs.append(b_vec)
                     m_hogs.append(h_vec)
                     m_ars.append(lar)
+                    m_fills.append(fl)
                     m_holes.append(holes)
                     m_nccs.append(ncc)
 
-        a_labels, a_blurs, a_hogs, a_ars, a_holes, a_nccs = [], [], [], [], [], []
+        a_labels, a_blurs, a_hogs, a_ars, a_fills, a_holes, a_nccs = [], [], [], [], [], [], []
         for ch in ASCII_CONFUSABLES:
             seen_for_ch = []
             for font, _ in ascii_fonts:
@@ -341,7 +361,7 @@ class MathSymbolClassifier:
                 feat = extract_glyph_features(crop)
                 if feat is None:
                     continue
-                b_vec, h_vec, lar, _, holes, ncc = feat
+                b_vec, h_vec, lar, fl, holes, ncc = feat
                 if any(float(np.dot(b_vec, prev)) > 0.988 for prev in seen_for_ch):
                     continue
                 seen_for_ch.append(b_vec)
@@ -349,6 +369,7 @@ class MathSymbolClassifier:
                 a_blurs.append(b_vec)
                 a_hogs.append(h_vec)
                 a_ars.append(lar)
+                a_fills.append(fl)
                 a_holes.append(holes)
                 a_nccs.append(ncc)
 
@@ -357,6 +378,7 @@ class MathSymbolClassifier:
             self.math_blur = np.stack(m_blurs, axis=0)
             self.math_hog = np.stack(m_hogs, axis=0)
             self.math_log_ar = np.array(m_ars, dtype=np.float32)
+            self.math_fill = np.array(m_fills, dtype=np.float32)
             self.math_holes = np.array(m_holes, dtype=np.int32)
             self.math_ncc = np.array(m_nccs, dtype=np.int32)
 
@@ -364,6 +386,7 @@ class MathSymbolClassifier:
             self.ascii_blur = np.stack(a_blurs, axis=0)
             self.ascii_hog = np.stack(a_hogs, axis=0)
             self.ascii_log_ar = np.array(a_ars, dtype=np.float32)
+            self.ascii_fill = np.array(a_fills, dtype=np.float32)
             self.ascii_holes = np.array(a_holes, dtype=np.int32)
             self.ascii_ncc = np.array(a_nccs, dtype=np.int32)
             self.ready = True
@@ -373,11 +396,13 @@ class MathSymbolClassifier:
         b_vec: np.ndarray,
         h_vec: np.ndarray,
         log_ar: float,
+        fill: float,
         holes: int,
         n_cc: int,
         blur_mat: np.ndarray,
         hog_mat: np.ndarray,
         lar_arr: np.ndarray,
+        fill_arr: np.ndarray,
         holes_arr: np.ndarray,
         ncc_arr: np.ndarray,
     ) -> np.ndarray:
@@ -411,8 +436,8 @@ class MathSymbolClassifier:
             return None
 
         m_scores = self._score_against(
-            b_vec, h_vec, log_ar, holes, n_cc,
-            self.math_blur, self.math_hog, self.math_log_ar, self.math_holes, self.math_ncc,
+            b_vec, h_vec, log_ar, fill, holes, n_cc,
+            self.math_blur, self.math_hog, self.math_log_ar, self.math_fill, self.math_holes, self.math_ncc,
         )
         if allowed_symbols is not None:
             mask = np.array([lbl in allowed_symbols for lbl in self.math_labels], dtype=bool)
@@ -424,15 +449,37 @@ class MathSymbolClassifier:
         best_m_score = float(m_scores[best_m_idx])
         best_sym = self.math_labels[best_m_idx]
 
+        # Skille symmetrisk stor `Φ` fra liten kursiv `ϕ` når begge har 2 lukkede hull og `Φ` scorer nesten likt
+        if best_sym == "ϕ" and holes == 2 and -0.25 <= log_ar <= 0.22:
+            fg_p = bin_crop > 0
+            hp, wp = fg_p.shape[:2]
+            if hp >= 10 and wp >= 8:
+                top_cov_p = float(fg_p[:max(1, int(hp * 0.18)), :].any(axis=0).mean())
+                bot_cov_p = float(fg_p[min(hp - 1, int(hp * 0.82)):, :].any(axis=0).mean())
+                h2p, w2p = max(1, hp // 2), max(1, wp // 2)
+                sym_v = abs(float(fg_p[:h2p, :].mean()) - float(fg_p[h2p:, :].mean()))
+                if top_cov_p >= 0.25 and bot_cov_p >= 0.25 and sym_v <= 0.14:
+                    phi_mask = np.array([lbl == "Φ" for lbl in self.math_labels], dtype=bool)
+                    if np.any(phi_mask):
+                        phi_sc = float(np.max(np.where(phi_mask, m_scores, -10.0)))
+                        if phi_sc >= best_m_score - 0.06:
+                            best_sym = "Φ"
+                            best_m_score = max(best_m_score, phi_sc)
+
         if best_sym == "⩽":
             best_sym = "≤"
         elif best_sym == "⩾":
             best_sym = "≥"
 
         a_scores = self._score_against(
-            b_vec, h_vec, log_ar, holes, n_cc,
-            self.ascii_blur, self.ascii_hog, self.ascii_log_ar, self.ascii_holes, self.ascii_ncc,
+            b_vec, h_vec, log_ar, fill, holes, n_cc,
+            self.ascii_blur, self.ascii_hog, self.ascii_log_ar, self.ascii_fill, self.ascii_holes, self.ascii_ncc,
         )
+        # Ikke la et lite punktum/komma/apostrof (`.`, `,`, `'`) slå ut ekte mattesymboler med hull eller åpen struktur (`Φ`, `Θ`, `∞`),
+        # MEN behold `.` for solide runde prikker/kulepunkter (`holes == 0` og `fill >= 0.66`) så `•` aldri blir `Φ`!
+        if holes >= 1 or fill < 0.66:
+            dot_mask = np.array([lbl not in (".", ",", "'", "`") for lbl in self.ascii_labels], dtype=bool)
+            a_scores = np.where(dot_mask, a_scores, -10.0)
         best_a_idx = int(np.argmax(a_scores))
         best_a_score = float(a_scores[best_a_idx])
         best_ascii = self.ascii_labels[best_a_idx]
@@ -447,12 +494,34 @@ class MathSymbolClassifier:
             req_score = max(0.66, min_score - 0.03)
             req_margin = max(0.025, min_margin - 0.015)
 
+        if best_sym in ("Φ", "Θ", "θ", "ϕ", "∅") and holes == 0 and fill >= 0.60:
+            return None
+
         if best_sym == "∞":
             if log_ar < 0.22:
                 return None
             # Ekte '∞' har en tydelig innsnevring i midten (i motsetning til brede ovale '00'/'000')
             if not _is_valid_infinity_geometry(bin_crop):
                 return None
+        # Krev svært tydelig margin for sjeldne greske varianter som lett forveksles med sifre/bokstavpar (`1.` -> `ι`, `er` -> `ϖ`, `y` -> `η`, `3` -> `ϑ`)
+        if best_sym in ("ι", "ϖ", "ς", "υ", "ϰ", "ϱ") and margin < (0.09 if in_math_context else 0.14):
+            return None
+        if best_sym == "ι" and best_ascii in ("1", "I", "l", "i", "|", "!") and margin < 0.14:
+            return None
+        if best_sym == "ϖ" and best_ascii in ("er", "en", "on", "ou", "oo", "w", "m") and margin < 0.14:
+            return None
+        if best_sym == "ϑ" and best_ascii in ("3", "8", "0", "9", "g") and margin < 0.10:
+            return None
+        if best_sym == "π":
+            # Ekte `π` har to adskilte ben i bunnen (tomt midtfelt nederst) — hindrer at kursiv `E` eller `Z` matcher `π`!
+            fg_pi = bin_crop > 0
+            h_pi, w_pi = fg_pi.shape[:2]
+            if h_pi >= 8 and w_pi >= 8:
+                bot_band = fg_pi[min(h_pi - 1, int(h_pi * 0.76)):, :]
+                bot_cov_pi = float(bot_band.any(axis=0).mean())
+                bot_mid_pi = float(bot_band[:, int(w_pi * 0.35):max(int(w_pi * 0.35) + 1, int(w_pi * 0.65))].mean())
+                if bot_cov_pi >= 0.70 and bot_mid_pi >= 0.38:
+                    return None
         if best_sym in ARROW_MATH_SYMBOLS:
             if not _is_valid_arrow_geometry(bin_crop, best_sym):
                 return None
@@ -474,9 +543,9 @@ class MathSymbolClassifier:
             return None
         if best_sym in ("ℝ", "ℤ", "ℕ", "ℚ", "ℂ") and best_ascii in ("R", "Z", "N", "Q", "C") and margin < 0.045:
             return None
-        if best_sym == "Σ" and in_math_context and bin_crop.shape[0] >= 26:
+        if best_sym == "Σ" and in_math_context and (is_tall_operator or bin_crop.shape[0] >= 36):
             best_sym = "∑"
-        if best_sym == "Π" and in_math_context and bin_crop.shape[0] >= 26:
+        if best_sym == "Π" and in_math_context and (is_tall_operator or bin_crop.shape[0] >= 36):
             best_sym = "∏"
 
         if best_m_score >= req_score and margin >= req_margin:
@@ -499,8 +568,8 @@ class MathSymbolClassifier:
         if fill < 0.04 or fill > 0.92:
             return None
         scores = self._score_against(
-            b_vec, h_vec, log_ar, holes, n_cc,
-            self.ascii_blur, self.ascii_hog, self.ascii_log_ar, self.ascii_holes, self.ascii_ncc,
+            b_vec, h_vec, log_ar, fill, holes, n_cc,
+            self.ascii_blur, self.ascii_hog, self.ascii_log_ar, self.ascii_fill, self.ascii_holes, self.ascii_ncc,
         )
         if allowed_chars is not None:
             mask = np.array([lbl in allowed_chars for lbl in self.ascii_labels], dtype=bool)
@@ -510,6 +579,9 @@ class MathSymbolClassifier:
         else:
             mask = np.array([len(lbl) == 1 for lbl in self.ascii_labels], dtype=bool)
             scores = np.where(mask, scores, -10.0)
+            if holes >= 1 or fill < 0.68 or min(bin_crop.shape[:2]) >= 8:
+                dot_mask = np.array([lbl not in (".", "`") for lbl in self.ascii_labels], dtype=bool)
+                scores = np.where(dot_mask, scores, -10.0)
         best_i = int(np.argmax(scores))
         best_sc = float(scores[best_i])
         if best_sc >= min_score:
@@ -651,17 +723,20 @@ def _is_valid_arrow_geometry(bin_crop: np.ndarray, sym: str) -> bool:
 
 
 def _is_valid_infinity_geometry(bin_crop: np.ndarray) -> bool:
-    """Skiller ekte '∞' (<= 2 hull) fra sammenhengende flersiffer-klumper som '000' (>= 3 hull)."""
+    """Skiller ekte '∞' (bredde >= 1.44, moderat fyll <= 0.62, <= 2 hull) fra sammenhengende '000'/'ne'."""
     if bin_crop is None or bin_crop.size == 0:
         return False
     h, w = bin_crop.shape[:2]
     if w < 6 or h < 4:
         return False
+    ar = float(w) / max(1.0, float(h))
+    if ar < 1.44:
+        return False
     fg = bin_crop > 0
-    if float(fg.mean()) > 0.68:
+    if float(fg.mean()) > 0.62:
         return False
     holes, _ = _count_holes_and_ccs((fg.astype(np.uint8) * 255))
-    if holes >= 3:
+    if holes >= 3 or (h >= 18 and holes == 0):
         return False
     return True
 
@@ -992,29 +1067,39 @@ _MATH_UNICODE_TO_LATEX: Dict[str, str] = {
     "γ": r"\gamma",
     "δ": r"\delta",
     "ε": r"\varepsilon",
+    "ϵ": r"\epsilon",
     "ζ": r"\zeta",
     "η": r"\eta",
     "θ": r"\theta",
+    "ϑ": r"\vartheta",
+    "ι": r"\iota",
     "κ": r"\kappa",
+    "ϰ": r"\varkappa",
     "λ": r"\lambda",
     "μ": r"\mu",
     "ν": r"\nu",
     "ξ": r"\xi",
     "π": r"\pi",
+    "ϖ": r"\varpi",
     "ρ": r"\rho",
+    "ϱ": r"\varrho",
     "σ": r"\sigma",
+    "ς": r"\varsigma",
     "τ": r"\tau",
+    "υ": r"\upsilon",
     "φ": r"\varphi",
     "ϕ": r"\phi",
     "χ": r"\chi",
     "ψ": r"\psi",
     "ω": r"\omega",
     "Γ": r"\Gamma",
+    "Δ": r"\Delta",
     "Θ": r"\Theta",
     "Λ": r"\Lambda",
     "Ξ": r"\Xi",
     "Π": r"\Pi",
     "Σ": r"\Sigma",
+    "Υ": r"\Upsilon",
     "Φ": r"\Phi",
     "Ψ": r"\Psi",
     "Ω": r"\Omega",
@@ -2491,24 +2576,25 @@ def _classify_tall_integral_crop(sub_mask: np.ndarray) -> Optional[str]:
             counts.append(cnt)
         return int(round(_median(counts))) if counts else 0
 
-    # 1. Ringede integraler (`∮`, `∯`, `∰`) — lukket ring midt på skaper 2, 3 eller 4 lukkede hull!
+    # 1. Ringede integraler (`∮`, `∯`, `∰`) — lukket ring midt på skaper 1–4 hull (kan ha 1 hull på `∯` hvis ytre ovalkant bryter med 1px!),
+    #    så antall integralstammer over/under ringen (`stem_runs_upper`, `stem_runs_lower`) skiller `∮` (1), `∯` (2) og `∰` (3) 100 %!
     if 1 <= holes <= 5 and 0.22 <= ar <= 1.72 and 0.11 <= fill <= 0.56:
         bm = _band_mx(0.36, 0.64)
         if bm is not None:
             mid_span = bm[1]
             top_bot_dx = b0[0] - b5[0]
-            # Sjekk at midtpartiet buler ut til en ring og at topp-krokene ligger til høyre for bunn-krokene
             stem_runs_upper = _count_runs_at((0.20, 0.24, 0.28))
             stem_runs_lower = _count_runs_at((0.72, 0.76, 0.80))
             stem_runs = max(stem_runs_upper, stem_runs_lower)
-            if mid_span >= 0.56 and top_bot_dx >= (0.24 if holes <= 2 else 0.08):
-                if (holes >= 4 and 0.62 <= ar <= 1.70) or (holes == 3 and stem_runs >= 3 and ar >= 0.82):
+            min_stem_runs = min(stem_runs_upper, stem_runs_lower)
+            if mid_span >= 0.56 and top_bot_dx >= (0.20 if (holes <= 2 and min_stem_runs <= 1) else 0.08):
+                if (holes >= 4 and 0.62 <= ar <= 1.70) or (min_stem_runs >= 3 and ar >= 0.72) or (holes == 3 and stem_runs >= 3 and ar >= 0.82):
                     return "∰"
-                if (holes == 3 and 0.42 <= ar <= 1.30) or (holes == 2 and stem_runs == 2 and ar >= 0.56):
+                if (holes == 3 and 0.42 <= ar <= 1.30) or (min_stem_runs == 2 and ar >= 0.45) or (holes == 2 and stem_runs == 2 and ar >= 0.52):
                     return "∯"
-                if holes == 2 and 0.22 <= ar <= 0.78 and top_bot_dx >= 0.24:
+                if min_stem_runs <= 1 and holes == 2 and 0.22 <= ar <= 0.78 and top_bot_dx >= 0.24:
                     return "∮"
-                if holes == 1 and 0.22 <= ar <= 0.68 and mid_span >= 0.62 and top_bot_dx >= 0.30 and b0[1] <= 0.65 and b5[1] <= 0.65:
+                if min_stem_runs <= 1 and holes == 1 and 0.22 <= ar <= 0.68 and mid_span >= 0.62 and top_bot_dx >= 0.30 and b0[1] <= 0.65 and b5[1] <= 0.65:
                     return "∮"
 
     # 2. Enkelt integral (`∫`) — streng S-kurve som skiller 100 % fra `/` og fra kursiv `f` (som har bred tverrstrek i midten!)
@@ -2535,9 +2621,18 @@ def _classify_tall_integral_crop(sub_mask: np.ndarray) -> Optional[str]:
             if max_mid_span <= 0.44 and -0.05 <= mid_dx <= 0.20 and hook_dx >= 0.24 and hook_dx / max(0.01, abs(mid_dx)) >= 1.45:
                 return "∫"
 
-    # 3. Sammenhengende dobbelt-/trippelintegral (`∬`, `∭`) der skråstilte kroker berører hverandre
+    # 3. Sammenhengende dobbelt-/trippelintegral (`∬`, `∭`, samt `∯`/`∰` dersom tynn oval brøt opp i 0 lukkede hull)
     if holes <= 1 and 0.48 <= ar <= 1.65 and 0.10 <= fill <= 0.44 and (b0[0] - b5[0]) >= 0.10:
+        stem_runs_upper = _count_runs_at((0.20, 0.24, 0.28))
+        stem_runs_lower = _count_runs_at((0.72, 0.76, 0.80))
+        min_stem = min(stem_runs_upper, stem_runs_lower)
         mid_runs = _count_runs_at((0.42, 0.46, 0.50, 0.54, 0.58))
+        bm0 = _band_mx(0.38, 0.62)
+        if bm0 is not None and bm0[1] >= max(b1[1], b4[1]) + 0.16:
+            if min_stem == 3 and mid_runs >= 5:
+                return "∰"
+            if min_stem == 2 and mid_runs >= 4:
+                return "∯"
         if mid_runs == 3 and 0.70 <= ar <= 1.65:
             return "∭"
         if mid_runs == 2 and 0.48 <= ar <= 1.15:
@@ -2551,20 +2646,21 @@ def _is_tall_integral_crop(sub_mask: np.ndarray) -> bool:
     return _classify_tall_integral_crop(sub_mask) == "∫"
 
 
-def _is_italic_math_x_crop(bin_crop: np.ndarray) -> bool:
+def _is_italic_math_x_crop(bin_crop: np.ndarray, allow_tiny: bool = False) -> bool:
     """
     Skiller KaTeX / Computer Modern kursiv `𝑥` (symmetrisk med blekk i alle 4 kvadranter
-    og kryssende midtparti) fra ekte bokstav `c` (åpen på høyre midtkant, `mid_r < 0.08`)
-    og fra `a` (lukket hull `holes >= 1`).
+    og kryssende midtparti) fra ekte bokstav `c` (åpen på høyre midtkant, `mid_r < 0.08`),
+    `m`/`w` (bred `ar > 1.32` eller 3 ben i nedre halvdel) og fra `a` (lukket hull `holes >= 1`).
     """
     if bin_crop is None or bin_crop.size == 0:
         return False
     fg = bin_crop > 0
     h, w = fg.shape[:2]
-    if h < 8 or w < 8:
+    min_dim = 7 if allow_tiny else 8
+    if h < min_dim or w < min_dim:
         return False
     ar = float(w) / max(1.0, float(h))
-    if not (0.78 <= ar <= 1.50):
+    if not (0.84 <= ar <= 1.32):
         return False
     holes, _ = _count_holes_and_ccs((fg.astype(np.uint8) * 255))
     if holes >= 1:
@@ -2577,23 +2673,23 @@ def _is_italic_math_x_crop(bin_crop: np.ndarray) -> bool:
     mid_l = float(fg[int(h * 0.30):max(int(h * 0.30) + 1, int(h * 0.70)), :max(1, int(w * 0.30))].mean())
     mid_r = float(fg[int(h * 0.30):max(int(h * 0.30) + 1, int(h * 0.70)), int(w * 0.65):].mean())
     center = float(fg[int(h * 0.35):max(int(h * 0.35) + 1, int(h * 0.65)), int(w * 0.30):max(int(w * 0.30) + 1, int(w * 0.70))].mean())
-    # Avvis KaTeX kursiv `z` som har nesten tomt venstre midtparti (`mid_l <= 0.21`), mens KaTeX `x` har `mid_l >= 0.25`!
-    if mid_l < 0.24:
+    # Avvis KaTeX kursiv `z` som har nesten tomt venstre midtparti (`mid_l <= 0.21`), mens KaTeX `x` har `mid_l >= 0.24` (eller `0.20` på bittesmå 8px eksponenter)!
+    if mid_l < (0.20 if allow_tiny else 0.24):
         return False
     # Avvis `z`/`Z` (mangler `\`-diagonal: øvre-venstre og nedre-høyre mellomfelt er helt tomme!)
     ul_mid = float(fg[int(h * 0.24):max(int(h * 0.24) + 1, int(h * 0.48)), :max(1, int(w * 0.36))].mean())
     lr_mid = float(fg[int(h * 0.52):max(int(h * 0.52) + 1, int(h * 0.76)), int(w * 0.64):].mean())
     if ul_mid < 0.10 and lr_mid < 0.10:
         return False
-    # Avvis versaler som `E`/`Z`/`I` som har heldekkende horisontale topp- og bunnstreker
+    # Avvis versaler som `E`/`Z`/`I` som har heldekkende horisontale topp- og bunnstreker og åpent sentrum
     top_cov = float(fg[:max(1, int(h * 0.22)), :].any(axis=0).mean())
     bot_cov = float(fg[min(h - 1, int(h * 0.78)):, :].any(axis=0).mean())
-    if top_cov >= 0.78 and bot_cov >= 0.78 and center < 0.56:
+    if top_cov >= 0.78 and bot_cov >= 0.78 and center < 0.42:
         return False
     return tl >= 0.35 and tr >= 0.48 and bl >= 0.42 and br >= 0.35 and mid_r >= 0.16 and center >= 0.46
 
 
-def _is_italic_math_z_crop(bin_crop: np.ndarray, ref_cap_h: float, clf: MathSymbolClassifier) -> bool:
+def _is_italic_math_z_crop(bin_crop: np.ndarray, ref_cap_h: float, clf: MathSymbolClassifier, allow_tiny: bool = False) -> bool:
     """
     Skiller KaTeX / Computer Modern kursiv `𝑧` (lav x-høyde <= 78 % av sifferhøyde,
     kvadratisk aspect ratio ~0.80..1.28, lavt venstre midtparti <= 0.24 og sterk `z`-mal)
@@ -2603,7 +2699,8 @@ def _is_italic_math_z_crop(bin_crop: np.ndarray, ref_cap_h: float, clf: MathSymb
         return False
     fg = bin_crop > 0
     h, w = fg.shape[:2]
-    if h < 8 or w < 8:
+    min_dim = 7 if allow_tiny else 8
+    if h < min_dim or w < min_dim:
         return False
     if ref_cap_h >= 12.0 and float(h) > ref_cap_h * 0.78:
         return False
@@ -2620,7 +2717,11 @@ def _is_italic_math_z_crop(bin_crop: np.ndarray, ref_cap_h: float, clf: MathSymb
     bot_cov = float(fg[min(h - 1, int(h * 0.76)):, :].any(axis=0).mean())
     if top_cov < 0.58 or bot_cov < 0.62:
         return False
-    ac = clf.classify_ascii_char(bin_crop, allowed_chars={"z", "Z", "2", "x", "c", "s", "r", "a", "e"}, min_score=0.60)
+    # Når glyfen er tydelig x-høyde (<= 76 % av versalhøyde) OG kvadratisk (ar >= 0.84) med nesten tomt venstre midtparti,
+    # kan den IKKE være et fullhøyde-siffer `2` (som alltid er full sifferhøyde og smal ar ~0.65) — la derfor ikke `2` slå ut `z`!
+    is_clear_xheight_sq = (ref_cap_h >= 12.0 and float(h) <= ref_cap_h * 0.76 and ar >= 0.84 and mid_l <= 0.20) or allow_tiny
+    cand_chars = {"z", "Z", "x", "c", "s", "r", "a", "e"} if is_clear_xheight_sq else {"z", "Z", "2", "x", "c", "s", "r", "a", "e"}
+    ac = clf.classify_ascii_char(bin_crop, allowed_chars=cand_chars, min_score=0.52 if is_clear_xheight_sq else 0.60)
     return ac is not None and ac[0] in ("z", "Z")
 
 
@@ -2944,12 +3045,10 @@ def _parse_math_segment_ccs(
             stream.append({"is_struct": False, "ci": ci, "c": c, "x0": c["x0"], "x1": c["x1"], "y0": c["y0"], "y1": c["y1"]})
     stream.sort(key=lambda item: item["x0"])
 
-    # Flerdimensjonale symboler som skal gjenkjennes direkte som enkelt-CCs i integrander
+    # Flerdimensjonale symboler og HELE det greske mattealfabetet som skal gjenkjennes direkte som enkelt-CCs i integrander
     seg_math_syms = {
-        "∇", "∂", "×", "Δ", "∞", "±", "∓", "≤", "≥", "≠", "≈", "≡", "∈", "∉", "ℝ", "ℤ", "ℕ", "ℂ", "→",
-        "α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "κ", "λ", "μ", "ν", "ξ", "π", "ρ", "σ", "τ", "φ", "ϕ", "χ", "ψ", "ω",
-        "Γ", "Θ", "Λ", "Ξ", "Π", "Σ", "Φ", "Ψ", "Ω",
-    }
+        "∇", "∂", "×", "∞", "±", "∓", "≤", "≥", "≠", "≈", "≡", "∈", "∉", "ℝ", "ℤ", "ℕ", "ℂ", "→",
+    } | ALL_GREEK_SYMBOLS
 
     def _classify_cc_as_math(ci_m: int, cm_dict: dict, prev_tok: Optional[str]) -> Optional[str]:
         if ci_m in accent_map:
@@ -3220,6 +3319,20 @@ def _parse_math_segment_ccs(
                         break
 
         if len(tok_grp) == 1:
+            # Hvis PP-OCRv4 returnerer CJK-tegn (f.eks. `蛋` for gresk `Φ`) eller svært lav tillit på en enkelt glyf i en ligning,
+            # sjekk ALLTID greske og matematiske symboler før ASCII-reserve!
+            if any(_is_cjk_homoglyph(ch) for ch in tt) or not tt or tsc < 0.35:
+                m_cjk = clf.classify(
+                    m_tok,
+                    allowed_symbols=seg_math_syms - {"×"},
+                    min_score=0.58,
+                    min_margin=0.015,
+                    in_math_context=True,
+                )
+                if m_cjk is not None:
+                    out_tokens.append((_math_sym_to_latex(m_cjk[0]), float(tx0), float(tx1), float(ty1 - ty0)))
+                    s_i += 1
+                    continue
             # Sjekk KaTeX kursiv `z` FØR `x` slik at `I = \iiint_E z dV` aldri blir `x dV` ved lav skalering!
             if tt in ("x", "X", "2", "z", "Z", "c", "C", "") and _is_italic_math_z_crop(m_tok, max(ref_h_prep, 16.0), clf):
                 tt = "z"
@@ -3442,8 +3555,8 @@ def _detect_display_big_op_equations(
         grp_y1 = max(o["y1"] for o in grp)
         grp_h = float(grp_y1 - grp_y0)
         grp_cy = 0.5 * (grp_y0 + grp_y1)
-        band_y0 = max(0, int(grp_y0 - ref_h_prep * 0.85))
-        band_y1 = min(H, int(grp_y1 + ref_h_prep * 0.95))
+        band_y0 = max(0, int(grp_y0 - ref_h_prep * 1.15))
+        band_y1 = min(H, int(grp_y1 + ref_h_prep * 1.25))
 
         # Utsett til gammel 2D-pipeline KUN dersom linjen har kvadratrot `√` (eller `∑` + brøkstrek),
         # slik at eksisterende `∑_{n=1}^{∞} \frac{1}{n^2} = ∫_{0}^{∞} √(X+1) dx` bevares 100 %,
@@ -4036,20 +4149,49 @@ def _detect_inline_scripts_in_boxes(
         if len(clusters) < 2:
             continue
 
-        # Finn estimert hoved-grunnlinje (line_baseline) fra faktisk tegnhøyde (90-persentil av klyngene,
-        # IKKE DBNets ytterboks `bh` som kan ha mye vertikal luft!)
+        # Finn estimert hoved-grunnlinje (line_baseline) fra faktisk tegnhøyde, og utelukk høye smale
+        # parenteser/vinkelklammer (`(`, `)`, `⟨`, `⟩`) fra `cap_cl_h` slik at ekte versal-/sifferhøyde
+        # ikke blåses opp fra ~18px til ~25px på vektorfeltlinjer som `F(x,y,z) = ⟨x³ + ..., e^{xz}⟩`!
         all_cl_hs = [float(c[3] - c[1]) for c in clusters if (c[3] - c[1]) >= 6]
         if not all_cl_hs:
             continue
-        cap_cl_h = max(10.0, float(np.percentile(all_cl_hs, 90)))
-        norm_bots = [float(c[3]) for c in clusters if (c[3] - c[1]) >= cap_cl_h * 0.50]
-        tall_hs = [float(c[3] - c[1]) for c in clusters if (c[3] - c[1]) >= cap_cl_h * 0.65]
+        med_all_h = _median(all_cl_hs)
+        non_delim_hs = [
+            float(c[3] - c[1])
+            for c in clusters
+            if (c[3] - c[1]) >= 6
+            and not ((c[3] - c[1]) >= med_all_h * 1.20 and (c[2] - c[0]) <= (c[3] - c[1]) * 0.42)
+        ]
+        cap_cl_h = max(10.0, float(np.percentile(non_delim_hs if non_delim_hs else all_cl_hs, 90)))
+        norm_bots = [
+            float(c[3])
+            for c in clusters
+            if (c[3] - c[1]) >= cap_cl_h * 0.50
+            and not ((c[3] - c[1]) >= cap_cl_h * 1.18 and (c[2] - c[0]) <= (c[3] - c[1]) * 0.42)
+        ]
+        tall_hs = [
+            float(c[3] - c[1])
+            for c in clusters
+            if cap_cl_h * 0.65 <= (c[3] - c[1]) <= cap_cl_h * 1.25
+        ]
+        if not norm_bots:
+            norm_bots = [float(c[3]) for c in clusters if (c[3] - c[1]) >= cap_cl_h * 0.50]
+        if not tall_hs:
+            tall_hs = [float(c[3] - c[1]) for c in clusters if (c[3] - c[1]) >= cap_cl_h * 0.65]
         if not norm_bots or not tall_hs:
             continue
         line_baseline = _median(norm_bots)
         med_base_h = max(12.0, _median(tall_hs))
 
-        # Skann etter ekte hevet (`A^{-1}`, `PDP^{-1}`, `A^4`, `x^2`, `y^2`, `z^2`) og senket (`λ_1`, `λ_2`) skrift
+        def _is_opening_delim_cluster(cl_d: List[int]) -> bool:
+            dw = float(cl_d[2] - cl_d[0])
+            dh = float(cl_d[3] - cl_d[1])
+            if dh < med_base_h * 0.85 or dw > dh * 0.48:
+                return False
+            sub_d = line_mask[cl_d[1]:cl_d[3], cl_d[0]:cl_d[2]]
+            return _classify_delimiter_crop(sub_d) in ("(", "[", "{", "|") or _classify_angle_bracket_crop(sub_d) == "⟨"
+
+        # Skann etter ekte hevet (`A^{-1}`, `PDP^{-1}`, `A^4`, `x^2`, `y^2`, `z^2`, `e^{xz}`) og senket (`λ_1`, `λ_2`) skrift
         events = []  # list of (kind, start_ci, end_ci, base_start_ci, base_end_ci, script_start_ci, script_end_ci, trail_ci_or_None, preset_expr)
         ci = 0
         n_cl = len(clusters)
@@ -4066,6 +4208,7 @@ def _detect_inline_scripts_in_boxes(
                 ci == 0
                 or (ci - 1) <= prev_event_end
                 or float(bx_0 - clusters[ci - 1][2]) >= max(3.0, med_base_h * 0.16)
+                or _is_opening_delim_cluster(clusters[ci - 1])
                 or (
                     clusters[ci - 1][3] - clusters[ci - 1][1] <= med_base_h * 0.26
                     and (clusters[ci - 1][2] - clusters[ci - 1][0]) >= (clusters[ci - 1][3] - clusters[ci - 1][1]) * 2.0
@@ -4099,7 +4242,12 @@ def _detect_inline_scripts_in_boxes(
                         nxt_d = clusters[ci + 1]
                         nw_d, nh_d = float(nxt_d[2] - nxt_d[0]), float(nxt_d[3] - nxt_d[1])
                         ng_d = float(nxt_d[0] - bx_1)
-                        if nh_d <= med_base_h * 0.56 and nw_d <= med_base_h * 0.42 and float(nxt_d[3]) >= line_baseline - med_base_h * 0.15 and ng_d <= med_base_h * 0.45:
+                        if (
+                            nh_d <= max(med_base_h * 0.65, cap_cl_h * 0.58)
+                            and nw_d <= max(med_base_h * 0.42, 7.0)
+                            and float(nxt_d[3]) >= line_baseline - med_base_h * 0.15
+                            and ng_d <= max(med_base_h * 0.65, cap_cl_h * 0.55)
+                        ):
                             trail_ci_d = ci + 1
                     end_d = trail_ci_d if trail_ci_d is not None else ci
                     events.append(("inline_split", ci, end_d, ci, ci + 1, ci, ci + 1, trail_ci_d, diag_expr))
@@ -4142,12 +4290,11 @@ def _detect_inline_scripts_in_boxes(
                     and scy <= b_cy - b_h * 0.08
                     and float(sy1) <= eff_bot - ref_cap * 0.30
                 )
-                # Løftet siffer/bokstav (avvis tynn apostrof `'` med `sw < ref_cap * 0.24` som i `Stokes'`!)
-                # For lav x-høyde base (`x^2`, `z^2`) måles `sh` mot `ref_cap` (ekte versalhøyde),
-                # og eksponenten må stikke tydelig over basens topp (`sy0 <= by_0 - ref_cap * 0.14`) og sveve over grunnlinjen!
+                # Løftet siffer/bokstav (avvis tynn apostrof `'` med `sw < ref_cap * 0.28` som i `Stokes'`!)
+                # Støtter både siffer-eksponenter (`x^3`, `y^2`, `A^{-1}`) OG små x-høyde eksponenter (`e^{xz}`, `e^{xy}`, `x^n`)!
                 is_raised_glyph = (
-                    max(ref_cap * 0.36, b_h * 0.40) <= sh <= max(b_h * 0.78, ref_cap * 0.76)
-                    and sw >= max(5.0, ref_cap * 0.24)
+                    max(6.0, ref_cap * 0.32) <= sh <= max(b_h * 0.85, ref_cap * 0.82)
+                    and sw >= max(5.0, ref_cap * 0.28)
                     and float(sy1) <= eff_bot - ref_cap * 0.26
                     and (
                         (float(sy0) <= float(by_0) + b_h * 0.22 and b_h >= ref_cap * 0.65 and not base_is_descender)
@@ -4178,10 +4325,10 @@ def _detect_inline_scripts_in_boxes(
                     nw, nh = float(nxt[2] - nxt[0]), float(nxt[3] - nxt[1])
                     ngap = float(nxt[0] - clusters[sup_indices[-1]][2])
                     is_trail_p = (
-                        nh <= med_base_h * 0.56
-                        and nw <= med_base_h * 0.42
+                        nh <= max(med_base_h * 0.65, ref_cap * 0.58)
+                        and nw <= max(med_base_h * 0.42, 7.0)
                         and float(nxt[3]) >= eff_bot - med_base_h * 0.15
-                        and ngap <= med_base_h * 0.45
+                        and ngap <= max(med_base_h * 0.65, ref_cap * 0.55)
                     )
                     is_close_delim = (
                         nh >= med_base_h * 0.90
@@ -4211,6 +4358,7 @@ def _detect_inline_scripts_in_boxes(
                         b_start == 0
                         or (events and b_start == events[-1][2] + 1)
                         or float(clusters[b_start][0] - clusters[b_start - 1][2]) >= max(3.0, med_base_h * 0.16)
+                        or _is_opening_delim_cluster(clusters[b_start - 1])
                         or (
                             clusters[b_start - 1][3] - clusters[b_start - 1][1] <= med_base_h * 0.26
                             and (clusters[b_start - 1][2] - clusters[b_start - 1][0]) >= (clusters[b_start - 1][3] - clusters[b_start - 1][1]) * 2.0
@@ -4223,7 +4371,7 @@ def _detect_inline_scripts_in_boxes(
                         continue
 
             # B. Sjekk SENKET SKRIFT (subscript) på frittstående 1-tegns variabel/gresk bokstav (f.eks. `λ_1`, `λ_2`, `x_1`)
-            #    Krev høyde >= 0.48 * b_h slik at komma `,` etter sifre (`3, 4, 5,`) ALDRI feiltolkes som indeks!
+            #    Avvis komma `,` og semikolon `;` (smal bredde + komma-mal) slik at `y sin z,` ALDRI blir `$z_5$`!
             if left_isolated and not base_is_descender and b_h >= max(11.0, med_base_h * 0.65) and b_w <= b_h * 1.15:
                 sc = clusters[ci + 1]
                 sx0, sy0, sx1, sy1, _ = sc
@@ -4232,11 +4380,20 @@ def _detect_inline_scripts_in_boxes(
                 gap = float(sx0 - bx_1)
                 is_sub = (
                     gap <= b_h * 0.35
-                    and (b_h * 0.48) <= sh <= (b_h * 0.78)
-                    and sw >= max(5.0, b_h * 0.26)
+                    and max(b_h * 0.48, ref_cap * 0.42) <= sh <= (b_h * 0.80)
+                    and sw >= max(5.0, ref_cap * 0.28)
                     and sy0 >= by_0 + b_h * 0.34
                     and sy1 >= by_1 + b_h * 0.12
                 )
+                if is_sub and sw <= ref_cap * 0.42:
+                    sub_crop_chk = line_mask[sy0:sy1, sx0:sx1]
+                    p_chk = clf.classify_ascii_char(
+                        sub_crop_chk,
+                        allowed_chars={",", ".", ";", "'", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "i", "j", "k", "n", "m", "x", "y", "z"},
+                        min_score=0.55,
+                    )
+                    if p_chk is not None and p_chk[0] in (",", ".", ";", "'"):
+                        is_sub = False
                 if is_sub:
                     sub_end = ci + 2
                     if sub_end < n_cl:
@@ -4304,7 +4461,11 @@ def _detect_inline_scripts_in_boxes(
                     sp0_m = line_mask[sp[0][1]:sp[0][3], sp[0][0]:sp[0][2]]
                     sp1_h = float(sp[1][3] - sp[1][1])
                     sp1_w = float(sp[1][2] - sp[1][0])
-                    if sp1_h <= med_base_h * 0.56 and sp1_w <= med_base_h * 0.42 and float(sp[1][3]) >= line_baseline - med_base_h * 0.15:
+                    if (
+                        sp1_h <= max(med_base_h * 0.65, cap_cl_h * 0.58)
+                        and sp1_w <= max(med_base_h * 0.42, 7.0)
+                        and float(sp[1][3]) >= line_baseline - med_base_h * 0.15
+                    ):
                         p_ch = "," if sp1_h >= sp1_w * 1.15 else "."
                         if _is_italic_math_z_crop(sp0_m, med_base_h, clf):
                             preset_t = f"z{p_ch}"
@@ -4379,6 +4540,7 @@ def _detect_inline_scripts_in_boxes(
                     "y1": max(c[3] for c in ev_cl),
                     "base_rect": (min(c[0] for c in b_cl), min(c[1] for c in b_cl), max(c[2] for c in b_cl), max(c[3] for c in b_cl)),
                     "script_rect": (min(c[0] for c in sc_rec_cl), min(c[1] for c in sc_rec_cl), max(c[2] for c in sc_rec_cl), max(c[3] for c in sc_rec_cl)),
+                    "script_clusters": [line_mask[c[1]:c[3], c[0]:c[2]] for c in sc_rec_cl],
                     "base_txt": base_sym,
                     "script_minus": script_minus,
                     "script_txt": "",
@@ -4451,10 +4613,61 @@ def _detect_inline_scripts_in_boxes(
                 seg["score"] = sc_f
             elif field == "base":
                 val = _recognize_small_math_crop_fallback(raw_t, sc_f, m_crop, clf, prefer_digits=False)
-                seg["base_txt"] = val.strip(".,;:'\"`")
+                val = val.strip(".,;:'\"`")
+                # Kursiv KaTeX `y` har 0 lukkede hull (åpen topp), mens `g` alltid har minst 1 lukket hull!
+                if val == "g" and m_crop is not None and m_crop.size > 0:
+                    bh_c, _ = _count_holes_and_ccs((m_crop > 0).astype(np.uint8) * 255)
+                    if bh_c == 0:
+                        y_chk = clf.classify_ascii_char(m_crop, allowed_chars={"y"}, min_score=0.42)
+                        if y_chk is not None:
+                            val = "y"
+                seg["base_txt"] = val
             elif field == "script":
-                val = _recognize_small_math_crop_fallback(raw_t, sc_f, m_crop, clf, prefer_digits=True)
-                seg["script_txt"] = val.strip(".,;:'\"`")
+                sc_crops = seg.get("script_clusters") or []
+                max_sc_h = max((c.shape[0] for c in sc_crops), default=14)
+                val = _recognize_small_math_crop_fallback(raw_t, sc_f, m_crop, clf, prefer_digits=(len(sc_crops) <= 1 or max_sc_h >= 12))
+                val = val.strip(".,;:'\"`")
+                # For bittesmå flertegns-eksponenter (f.eks. `e^{xz}`, `e^{xy}`, `e^{iθ}`, `e^{-x}`) der PP-OCRv4 feiler
+                # eller dropper tegn: les hver enkelt eksponent-klynge med gresk + kursiv x/z + multi-font malbank!
+                if len(sc_crops) >= 2 and (sc_f < 0.72 or len(val) < len(sc_crops) or max_sc_h <= 11):
+                    per_chars = []
+                    tiny_alnum = set("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+-")
+                    for cm_sc in sc_crops:
+                        if cm_sc is None or cm_sc.size == 0:
+                            continue
+                        sh_c, sw_c = cm_sc.shape[:2]
+                        if sh_c <= 4 and sw_c >= max(5, sh_c * 2):
+                            per_chars.append("-")
+                            continue
+                        if _is_plus_sign_crop(cm_sc):
+                            per_chars.append("+")
+                            continue
+                        if _is_italic_math_z_crop(cm_sc, float(max_sc_h) * 1.45, clf, allow_tiny=True):
+                            per_chars.append("z")
+                            continue
+                        if _is_italic_math_x_crop(cm_sc, allow_tiny=True):
+                            per_chars.append("x")
+                            continue
+                        gm_sc = clf.classify(cm_sc, allowed_symbols=ALL_GREEK_SYMBOLS | {"∞"}, min_score=0.72, min_margin=0.04, in_math_context=True)
+                        if gm_sc is not None:
+                            per_chars.append(_math_sym_to_latex(gm_sc[0]))
+                            continue
+                        ac_sc = clf.classify_ascii_char(cm_sc, allowed_chars=tiny_alnum, min_score=0.50)
+                        if ac_sc is not None:
+                            per_chars.append(ac_sc[0])
+                    if len(per_chars) == len(sc_crops):
+                        val = "".join(per_chars)
+                elif len(sc_crops) == 1 and (not val or (not val.isdigit() and sc_f < 0.45)):
+                    cm0 = sc_crops[0]
+                    if _is_italic_math_z_crop(cm0, float(max_sc_h) * 1.45, clf, allow_tiny=True):
+                        val = "z"
+                    elif _is_italic_math_x_crop(cm0, allow_tiny=True):
+                        val = "x"
+                    else:
+                        gm0 = clf.classify(cm0, allowed_symbols=ALL_GREEK_SYMBOLS | {"∞"}, min_score=0.76, min_margin=0.06, in_math_context=True)
+                        if gm0 is not None:
+                            val = _math_sym_to_latex(gm0[0])
+                seg["script_txt"] = val
 
     for bi, bx0, by0, segs in reversed(replacements):
         # Valider at minst ett script ble gjenkjent som ekte alfanumerisk matte
@@ -4478,7 +4691,7 @@ def _detect_inline_scripts_in_boxes(
                 st = ("-" if seg["script_minus"] else "") + seg["script_txt"].strip()
                 # Avvis senket skrift på rene sifre (`3, 4, 5,`) og avvis navn/prosaord som slutter på liten bokstav (`Stokes'`!)
                 valid_base = bool(bt) and not (seg["kind"] == "sub" and bt.isdigit()) and not (len(bt) >= 2 and bt[-1].islower())
-                if valid_base and st and re.match(r"^[+\-−]?[A-Za-z0-9\+\-−\*]+$", st):
+                if valid_base and st and re.match(r"^[+\-−]?[A-Za-z0-9\\+\-−\*]+$", st):
                     op = "^" if seg["kind"] == "sup" else "_"
                     st_fmt = st if len(st) == 1 else f"{{{st}}}"
                     expr = f"${bt}{op}{st_fmt}${seg['trail']}"
@@ -4533,10 +4746,25 @@ def _refine_math_lines_by_glyph_split(
         )
         if not _line_needs_inline_math_scan(b, force_math_mode, row_has_math=row_has_math):
             continue
+        # Ikke splitt rene heltall med tusenskilletegn (f.eks. `1 000 000` der to sammensmeltede nuller `00` ellers kan feilmatche `∞`!)
+        if re.match(r"^\d[\d\s]*$", b["text"].strip()):
+            continue
         bx0 = max(0, int(math.floor(b["left"] * scale + border_px)) - 2)
         by0 = max(0, int(math.floor(b["top"] * scale + border_px)) - 3)
         bx1 = min(W, int(math.ceil(b["right"] * scale + border_px)) + 2)
         by1 = min(H, int(math.ceil(b["bottom"] * scale + border_px)) + 3)
+        # Klem padding mot nabobokser på samme rad slik at `±2px` ALDRI klipper en flik av nabotegnet (f.eks. `⟨` + `$x^3$` -> `⟨-`!)
+        for oi, ob in enumerate(boxes):
+            if oi == bi or abs(ob["center_y"] - b["center_y"]) > max(b["height"], ob["height"]) * 0.70:
+                continue
+            if ob["left"] >= b["right"] - 0.5:
+                ob_l = int(math.floor(ob["left"] * scale + border_px))
+                if ob_l < bx1:
+                    bx1 = max(int(math.ceil(b["right"] * scale + border_px)), ob_l)
+            elif ob["right"] <= b["left"] + 0.5:
+                ob_r = int(math.ceil(ob["right"] * scale + border_px))
+                if ob_r > bx0:
+                    bx0 = min(int(math.floor(b["left"] * scale + border_px)), ob_r)
         bw = bx1 - bx0
         bh = by1 - by0
         if bw < (16 if row_has_math else 24) or bh < 10 or bh > 220:
@@ -4596,9 +4824,17 @@ def _refine_math_lines_by_glyph_split(
         math_hits_in_line: Dict[int, Tuple[str, float]] = {}
         b_txt_raw = b["text"].strip()
         alpha_words = re.findall(r"[A-Za-zÆØÅæøå]{3,}", b_txt_raw)
+        all_alpha_toks = re.findall(r"[A-Za-zÆØÅæøå]+", b_txt_raw)
         is_clean_prose_line = (
-            b["score"] >= 0.84
-            and len(alpha_words) >= 2
+            (
+                (b["score"] >= 0.84 and len(alpha_words) >= 2)
+                or (
+                    b["score"] >= 0.78
+                    and len(alpha_words) >= 1
+                    and len(all_alpha_toks) >= 2
+                    and all(len(w) >= 2 and w.islower() for w in all_alpha_toks)
+                )
+            )
             and not _has_math_symbol(b_txt_raw)
             and not any(op in b_txt_raw for op in "=<>+-/|^_~")
             and "  " not in b_txt_raw
@@ -4648,9 +4884,10 @@ def _refine_math_lines_by_glyph_split(
                 math_hits_in_line[0] = ("*", 0.96)
 
         # Marker indre klynger av tette flertegns prosaord (>= 4 tett-kjernede klynger på rad, som `koordinatplanene`)
-        # KUN når linjen faktisk har prosaord (`len(alpha_words) >= 1`), og bryt alltid ved parenteser/komma
-        # slik at `F(x, y, z)` ALDRI feilmerkes som et prosaord!
+        # samt HELE 3+-bokstavs prosaord (`in_prose_word_all`, f.eks. `med`, `kulen`, `radius`) slik at `m` i `med`
+        # ALDRI erstattes av mattevariabelen `x`, mens `F(x, y, z)` fremdeles bryter ved parenteser/komma!
         in_prose_word_interior = set()
+        in_prose_word_all = set()
         if len(alpha_words) >= 1:
             run_s = 0
             tight_word_gap = max(3, int(bh * 0.16))
@@ -4668,6 +4905,9 @@ def _refine_math_lines_by_glyph_split(
                     if ce_h <= bh * 0.35 or (ce_h >= bh * 0.72 and ce_w <= ce_h * 0.36):
                         break
                     run_e += 1
+                if (run_e - run_s) >= 3:
+                    for rk in range(run_s, run_e):
+                        in_prose_word_all.add(rk)
                 if (run_e - run_s) >= 4:
                     for rk in range(run_s + 1, run_e - 1):
                         in_prose_word_interior.add(rk)
@@ -4798,6 +5038,10 @@ def _refine_math_lines_by_glyph_split(
                 if ab_ch is not None:
                     math_hits_in_line[ci] = (ab_ch, 0.95)
                     continue
+                # Lås høy avsluttende parentes `)` på rene matteuttrykkslinjer (f.eks. `cos(xy)⟩`) så `y)` ikke slås sammen og mister `y`!
+                if (is_algebra_eq_line or (row_has_math and len(alpha_words) <= 1)) and _classify_delimiter_crop(crop) == ")":
+                    math_hits_in_line[ci] = (")", 0.95)
+                    continue
             if is_algebra_eq_line and len(cluster_members[ci]) == 1 and _is_plus_sign_crop(crop):
                 math_hits_in_line[ci] = ("+", 0.95)
                 continue
@@ -4821,9 +5065,11 @@ def _refine_math_lines_by_glyph_split(
         # Tredje pass på bekreftet mattelinje: redde KaTeX kursiv `z` og `x` i ekte mattekontekst
         # (f.eks. `(x ≥ 0, y ≥ 0, z ≥ 0)`, `x = 0, y = 0, z = 0`, `2x + y + z = 4`)
         # slik at PP-OCRv4 verken dropper `x` eller forveksler kort kursiv `z` med høyt siffer `2`!
-        op_indices = {k for k, (sv, _) in math_hits_in_line.items() if sv in ("=", "≤", "≥", "⩽", "⩾", "+", "-", "·", "×", "≠", "≈", "∈", "⟨", "⟩")}
+        op_indices = {k for k, (sv, _) in math_hits_in_line.items() if sv in ("=", "≤", "≥", "⩽", "⩾", "+", "-", "·", "×", "≠", "≈", "∈", "⟨", "⟩", ")")}
         for ci, (cx0, cy0, cx1, cy1, _) in enumerate(clusters):
             if ci in math_hits_in_line or ci in in_prose_word_interior or len(cluster_members[ci]) != 1:
+                continue
+            if ci in in_prose_word_all and (ci - 1) not in op_indices and (ci + 1) not in op_indices:
                 continue
             prev_touch = ci > 0 and (cx0 - clusters[ci - 1][2]) <= max(2, int(bh * 0.14))
             next_touch = (ci + 1 < len(clusters)) and (clusters[ci + 1][0] - cx1) <= max(2, int(bh * 0.14))
@@ -4937,6 +5183,15 @@ def _refine_math_lines_by_glyph_split(
                 sc_f = float(raw_sc)
             except Exception:
                 sc_f = 0.0
+            # Redde greske/mattesymboler når PP-OCRv4 feilaktig outputter CJK på en 1-klynge mattespan
+            if is_single_cl and any(_is_cjk_homoglyph(ch) for ch in txt) and span_mask is not None and span_mask.size > 0:
+                gm_sp = clf.classify(span_mask, allowed_symbols=ALL_GREEK_SYMBOLS | {"∞", "∂", "∇", "∅", "∀", "∃", "∈", "∉"}, min_score=0.58, min_margin=0.015, in_math_context=True)
+                if gm_sp is not None:
+                    txt = gm_sp[0]
+                    sc_f = max(sc_f, 0.90)
+            # Fjern støy-punktum etter enslig mattevariabel (f.eks. `y.` før `)` i `cos(xy)`)
+            if is_single_cl and adj_op and len(txt) == 2 and txt[0].isalpha() and txt[1] == ".":
+                txt = txt[0]
             sh_g, sw_g, sy1_g, cap_h_g, bot_g, bh_g = span_geom
             # Rett innledende `O` -> `0` rett etter matteoperator (f.eks. `= O og planet:` -> `= 0 og planet:`, `≥ O)` -> `≥ 0)`)
             if prev_is_op and first_mask is not None and first_mask.size > 0 and re.match(r"^[Oo](?:$|[\s,\)\]\.;:])", txt):
@@ -5008,8 +5263,8 @@ def _refine_math_lines_by_glyph_split(
                 gap_orig = nb["left"] - prev_b["right"]
                 if (
                     nb["text"] in ("x", "y", "z")
-                    and gap_orig <= max(3.0, prev_b["height"] * 0.25)
-                    and (re.match(r"^\d+$", prev_b["text"]) or prev_b["text"].endswith("("))
+                    and gap_orig <= max(3.5, prev_b["height"] * 0.28)
+                    and (re.match(r"^\d+$", prev_b["text"]) or prev_b["text"].endswith(("(", "x", "y", "z")))
                 ):
                     prev_b["text"] = prev_b["text"] + nb["text"]
                     prev_b["right"] = max(prev_b["right"], nb["right"])
@@ -5019,7 +5274,7 @@ def _refine_math_lines_by_glyph_split(
                     gap_orig <= max(4.0, prev_b["height"] * 0.30)
                     and (
                         (prev_b["text"] == "⟨" and nb["text"] == "-")
-                        or (nb["text"] in (")", ",", ".") and prev_b["text"] in ("x", "y", "z"))
+                        or (nb["text"] in (")", ",", ".") and prev_b["text"].endswith(("x", "y", "z")))
                         or (nb["text"].startswith(",") and prev_b["text"].endswith(("x", "y", "z")))
                     )
                 ):

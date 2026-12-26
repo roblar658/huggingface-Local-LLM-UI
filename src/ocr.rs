@@ -583,16 +583,24 @@ fn is_cjk(c: char) -> bool {
 }
 
 fn count_code_math_ops(s: &str) -> usize {
+    // Greske symboler (komplett støtte for alle små/store greske symboler og varianter i matematikk)
     const OPS: &[&str] = &[
         "<=", ">=", "!=", "==", "->", "=>", "&&", "||", "+=", "-=", "::", "..", "&[",
         "≤", "≥", "≠", "≈", "≡", "±", "∓", "×", "÷", "→", "←", "↔", "⇒", "⇐", "⇔",
         "∑", "∏", "∫", "∬", "∭", "∮", "∯", "∰", "⋃", "⋂", "√", "∞", "∂", "∇", "∆",
         "∀", "∃", "¬", "∧", "∨", "∈", "∉", "⊂", "⊃", "⊆", "⊇", "∪", "∩", "∅",
         "ℝ", "ℤ", "ℕ", "ℚ", "ℂ", "⊥", "∥", "‖", "∠", "∝", "·", "⟨", "⟩",
-        "α", "β", "γ", "δ", "ε", "θ", "λ", "μ", "π", "ρ", "σ", "τ", "φ", "ϕ", "ψ", "ω",
-        "Δ", "Θ", "Λ", "Σ", "Π", "Φ", "Ψ", "Ω",
+        "α", "β", "γ", "δ", "ε", "ϵ", "ζ", "η", "θ", "ϑ", "ι", "κ", "ϰ", "λ",
+        "μ", "ν", "ξ", "π", "ϖ", "ρ", "ϱ", "σ", "ς", "τ", "υ", "φ", "ϕ", "χ", "ψ", "ω",
+        "Γ", "Δ", "Θ", "Λ", "Ξ", "Π", "Σ", "Υ", "Φ", "Ψ", "Ω",
         r"\frac", r"\sqrt", r"\begin{", r"\int", r"\iint", r"\iiint", r"\oint", r"\oiint", r"\oiiint",
         r"\sum", r"\prod", r"\nabla", r"\partial", r"\cdot", r"\times", r"\vec", r"\hat",
+        r"\alpha", r"\beta", r"\gamma", r"\delta", r"\epsilon", r"\varepsilon", r"\zeta", r"\eta",
+        r"\theta", r"\vartheta", r"\iota", r"\kappa", r"\varkappa", r"\lambda", r"\mu", r"\nu",
+        r"\xi", r"\pi", r"\varpi", r"\rho", r"\varrho", r"\sigma", r"\varsigma", r"\tau",
+        r"\upsilon", r"\phi", r"\varphi", r"\chi", r"\psi", r"\omega",
+        r"\Gamma", r"\Delta", r"\Theta", r"\Lambda", r"\Xi", r"\Pi", r"\Sigma", r"\Upsilon",
+        r"\Phi", r"\Psi", r"\Omega",
     ];
     let mut total = 0usize;
     for op in OPS {
@@ -617,6 +625,22 @@ fn contains_rich_math_symbol(s: &str) -> bool {
         || s.contains(r"\partial")
         || s.contains(r"\vec")
         || s.contains(r"\hat")
+        || s.contains(r"\Phi")
+        || s.contains(r"\Psi")
+        || s.contains(r"\Omega")
+        || s.contains(r"\Delta")
+        || s.contains(r"\Gamma")
+        || s.contains(r"\Theta")
+        || s.contains(r"\Lambda")
+        || s.contains(r"\Sigma")
+        || s.contains(r"\alpha")
+        || s.contains(r"\beta")
+        || s.contains(r"\gamma")
+        || s.contains(r"\theta")
+        || s.contains(r"\lambda")
+        || s.contains(r"\varphi")
+        || s.contains(r"\phi")
+        || s.contains(r"\omega")
         || (s.contains('$') && (s.contains('^') || s.contains('_')))
         || s.chars().any(|c| {
             matches!(
@@ -626,8 +650,9 @@ fn contains_rich_math_symbol(s: &str) -> bool {
                     | '∀' | '∃' | '∄' | '¬' | '∧' | '∨' | '⇒' | '⇐' | '⇔' | '→' | '←' | '↔' | '↦'
                     | '∈' | '∉' | '⊂' | '⊃' | '⊆' | '⊇' | '∪' | '∩' | '∅'
                     | 'ℝ' | 'ℤ' | 'ℕ' | 'ℚ' | 'ℂ' | '⊥' | '∥' | '‖' | '∠' | '⟨' | '⟩'
-                    | 'α' | 'β' | 'γ' | 'δ' | 'ε' | 'ζ' | 'η' | 'θ' | 'λ' | 'μ' | 'ξ' | 'π' | 'ρ' | 'σ' | 'τ' | 'φ' | 'ϕ' | 'χ' | 'ψ' | 'ω'
-                    | 'Γ' | 'Δ' | 'Θ' | 'Λ' | 'Ξ' | 'Π' | 'Σ' | 'Φ' | 'Ψ' | 'Ω'
+                    | 'α' | 'β' | 'γ' | 'δ' | 'ε' | 'ϵ' | 'ζ' | 'η' | 'θ' | 'ϑ' | 'ι' | 'κ' | 'ϰ' | 'λ'
+                    | 'μ' | 'ν' | 'ξ' | 'π' | 'ϖ' | 'ρ' | 'ϱ' | 'σ' | 'ς' | 'τ' | 'υ' | 'φ' | 'ϕ' | 'χ' | 'ψ' | 'ω'
+                    | 'Γ' | 'Δ' | 'Θ' | 'Λ' | 'Ξ' | 'Π' | 'Σ' | 'Υ' | 'Φ' | 'Ψ' | 'Ω'
             )
         })
 }
@@ -786,15 +811,16 @@ pub(crate) fn restore_norwegian_diacritics(base: &str, win_text: &str) -> String
         .collect();
 
     for (wi, clean) in win_words.iter().enumerate() {
-        // Gjenopprett sammenslåtte 2- og 3-ordssekvenser fra RapidOCR (f.eks. "Regnut" -> "Regn ut", "Eidet" -> "E i det")
-        // når WinOCR har mellomrom mellom ordene!
+        // Gjenopprett sammenslåtte 2- og 3-ordssekvenser fra RapidOCR (f.eks. "Regnut" -> "Regn ut", "Eidet" -> "E i det",
+        // "Cer" -> "C er", "npekende" -> "n pekende") når WinOCR har mellomrom mellom ordene!
         if wi + 1 < win_words.len()
             && clean.chars().all(|c| c.is_alphabetic())
             && win_words[wi + 1].chars().all(|c| c.is_alphabetic())
             && ((clean.chars().count() >= 2 && win_words[wi + 1].chars().count() >= 2)
                 || (clean.chars().count() == 1
-                    && clean.chars().next().map(|c| c.is_uppercase()).unwrap_or(false)
-                    && matches!(win_words[wi + 1].as_str(), "er" | "og" | "av" | "til")))
+                    && ((clean.chars().next().map(|c| c.is_uppercase()).unwrap_or(false)
+                        && matches!(win_words[wi + 1].as_str(), "er" | "og" | "av" | "til"))
+                        || win_words[wi + 1].chars().count() >= 4)))
         {
             let joined = format!(
                 "{}{}",
@@ -802,7 +828,12 @@ pub(crate) fn restore_norwegian_diacritics(base: &str, win_text: &str) -> String
                 fold_norwegian_single_char(&win_words[wi + 1]).to_lowercase()
             );
             let min_len = if clean.chars().count() == 1 { 3 } else { 5 };
-            if joined.chars().count() >= min_len && !dict.contains_key(&joined) {
+            if joined.chars().count() >= min_len
+                && !win_words
+                    .iter()
+                    .any(|w| fold_norwegian_single_char(w).to_lowercase() == joined)
+                && !dict.contains_key(&joined)
+            {
                 dict.insert(joined, format!("{} {}", clean, win_words[wi + 1]));
             }
         }
