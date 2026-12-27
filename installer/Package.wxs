@@ -2,7 +2,7 @@
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package Name="Hugging Face Local Assistant"
            Manufacturer="Roblar"
-           Version="0.2.20"
+           Version="0.3.0"
            UpgradeCode="9B24D982-F02A-4B29-873E-2A4B8F3C5912"
            Scope="perMachine">
 
@@ -10,12 +10,16 @@
 
     <MediaTemplate EmbedCab="yes" />
 
-    <Property Id="ARPCOMMENTS" Value="Lokal AI-assistent med støtte for Google Gemma 4 (hybrid GPU+CPU med asynkron overlapp og AVX2+F16C), Qwen 3/3.5, Llama 3 og Phi-4." />
+    <Property Id="ARPCOMMENTS" Value="Lokal AI-assistent med støtte for Google Gemma 4 (hybrid GPU+CPU med asynkron overlapp og AVX2+F16C), Qwen 3/3.5, Llama 3, Phi-4 og integrert OCR Strata (2D CNN + Transformer)." />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/roblar658/huggingface-Local-LLM-UI" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Hugging Face Local Assistant">
-        <Directory Id="ToolsFolder" Name="tools" />
+        <Directory Id="ToolsFolder" Name="tools">
+          <Directory Id="OcrStrataFolder" Name="ocr_strata">
+            <Directory Id="OcrStrataCheckpointsFolder" Name="checkpoints" />
+          </Directory>
+        </Directory>
       </Directory>
     </StandardDirectory>
 
@@ -50,21 +54,44 @@
                   WorkingDirectory="INSTALLFOLDER" />
       </Component>
 
-      <Component Id="WinOcrExe" Guid="E641B2E3-6F47-497F-99F1-2B179428F102">
-        <File Id="WinOcrExeFile" Source="..\target\release\win_ocr.exe" KeyPath="yes" />
-      </Component>
-
       <Component Id="LicenseFile" Guid="A781878B-8228-4DE3-A337-E682BE9DEE67">
         <File Id="LicenseRtfFile" Source="License.rtf" KeyPath="yes" />
       </Component>
     </ComponentGroup>
 
     <ComponentGroup Id="ToolComponents" Directory="ToolsFolder">
-      <Component Id="OcrEnginePy" Guid="3E49E0F2-7212-4589-9A24-F8A389D6C024">
-        <File Id="OcrEnginePyFile" Source="..\tools\ocr_engine.py" KeyPath="yes" />
+      <Component Id="OcrStrataServerPy" Guid="91B4C6D2-4F82-4A71-9E15-3C8F02D4B7A1">
+        <File Id="OcrStrataServerPyFile" Source="..\tools\ocr_strata_server.py" KeyPath="yes" />
       </Component>
-      <Component Id="MathOcrPy" Guid="7C5A841E-3B19-4F02-9D6E-8A2C51B4E903">
-        <File Id="MathOcrPyFile" Source="..\tools\math_ocr.py" KeyPath="yes" />
+    </ComponentGroup>
+
+    <ComponentGroup Id="OcrStrataPackageComponents" Directory="OcrStrataFolder">
+      <Component Id="OcrStrataInitPy" Guid="5E8C31A4-2D90-4B18-8F34-61A2C9E0D411">
+        <File Id="OcrStrataInitPyFile" Source="..\tools\ocr_strata\__init__.py" KeyPath="yes" />
+      </Component>
+      <Component Id="OcrStrataConfigPy" Guid="5E8C31A4-2D90-4B18-8F34-61A2C9E0D412">
+        <File Id="OcrStrataConfigPyFile" Source="..\tools\ocr_strata\config.py" KeyPath="yes" />
+      </Component>
+      <Component Id="OcrStrataSymbolsPy" Guid="5E8C31A4-2D90-4B18-8F34-61A2C9E0D413">
+        <File Id="OcrStrataSymbolsPyFile" Source="..\tools\ocr_strata\symbols.py" KeyPath="yes" />
+      </Component>
+      <Component Id="OcrStrataTokenizerPy" Guid="5E8C31A4-2D90-4B18-8F34-61A2C9E0D414">
+        <File Id="OcrStrataTokenizerPyFile" Source="..\tools\ocr_strata\tokenizer.py" KeyPath="yes" />
+      </Component>
+      <Component Id="OcrStrataModelPy" Guid="5E8C31A4-2D90-4B18-8F34-61A2C9E0D415">
+        <File Id="OcrStrataModelPyFile" Source="..\tools\ocr_strata\model.py" KeyPath="yes" />
+      </Component>
+      <Component Id="OcrStrataLayoutPy" Guid="5E8C31A4-2D90-4B18-8F34-61A2C9E0D416">
+        <File Id="OcrStrataLayoutPyFile" Source="..\tools\ocr_strata\layout.py" KeyPath="yes" />
+      </Component>
+      <Component Id="OcrStrataInferencePy" Guid="5E8C31A4-2D90-4B18-8F34-61A2C9E0D417">
+        <File Id="OcrStrataInferencePyFile" Source="..\tools\ocr_strata\inference.py" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="OcrStrataCheckpointComponents" Directory="OcrStrataCheckpointsFolder">
+      <Component Id="OcrStrataBestModelPt" Guid="7D2F90B8-6C13-4E55-A209-84B3E1F7C520">
+        <File Id="OcrStrataBestModelPtFile" Source="..\tools\ocr_strata\checkpoints\best_model.pt" KeyPath="yes" />
       </Component>
     </ComponentGroup>
 
@@ -76,6 +103,8 @@
     <Feature Id="ProductFeature" Title="Hugging Face Local Assistant" Level="1">
       <ComponentGroupRef Id="ProductComponents" />
       <ComponentGroupRef Id="ToolComponents" />
+      <ComponentGroupRef Id="OcrStrataPackageComponents" />
+      <ComponentGroupRef Id="OcrStrataCheckpointComponents" />
       <ComponentRef Id="ApplicationShortcut" />
     </Feature>
 
@@ -83,4 +112,3 @@
     <WixVariable Id="WixUILicenseRtf" Value="License.rtf" />
   </Package>
 </Wix>
-

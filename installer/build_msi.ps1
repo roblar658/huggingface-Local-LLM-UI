@@ -1,10 +1,10 @@
-# Byggescript for Hugging Face Local Assistant MSI-installasjonspakke (Gemma 4 & Hybrid CUDA/AVX2+F16C)
+# Byggescript for Hugging Face Local Assistant MSI-installasjonspakke (Gemma 4, Hybrid CUDA/AVX2 & OCR Strata)
 $ErrorActionPreference = "Stop"
 
 $repoRoot = (Get-Item $PSScriptRoot).Parent.FullName
 Set-Location $repoRoot
 
-# Sørg for at cargo, dotnet og wix er tilgjengelige i PATH
+# Sørg for at cargo og wix er tilgjengelige i PATH
 $extraPaths = @(
     "$env:USERPROFILE\.cargo\bin",
     "$env:USERPROFILE\.dotnet\tools",
@@ -18,7 +18,7 @@ foreach ($p in $extraPaths) {
     }
 }
 
-foreach ($tool in @("cargo", "dotnet", "wix")) {
+foreach ($tool in @("cargo", "wix")) {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
         throw "Fant ikke nødvendig verktøy '$tool' i PATH."
     }
@@ -26,7 +26,6 @@ foreach ($tool in @("cargo", "dotnet", "wix")) {
 
 # Lukk eventuelle kjørende instanser for å unngå fil-lås under kompilering og pakking
 Stop-Process -Name "hf_local_assistant" -Force -ErrorAction SilentlyContinue
-Stop-Process -Name "win_ocr" -Force -ErrorAction SilentlyContinue
 
 Write-Host "========================================================" -ForegroundColor Cyan
 Write-Host " 1. Bygger optimalisert release-binær med cargo..." -ForegroundColor Cyan
@@ -37,25 +36,26 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host "========================================================" -ForegroundColor Cyan
-Write-Host " 2. Bygger Windows native OCR-hjelpeverktøy (win_ocr)..." -ForegroundColor Cyan
+Write-Host " 2. Verifiserer integrert OCR Strata-modell og -skript..." -ForegroundColor Cyan
 Write-Host "========================================================" -ForegroundColor Cyan
-$winOcrProj = Join-Path $repoRoot "tools\win_ocr\win_ocr.csproj"
-$winOcrPub  = Join-Path $repoRoot "target\release\win_ocr_publish"
-$winOcrOut  = Join-Path $repoRoot "target\release\win_ocr.exe"
-
-dotnet publish $winOcrProj -c Release -r win-x64 --self-contained false `
-    -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false `
-    -o $winOcrPub
-if ($LASTEXITCODE -ne 0) {
-    throw "dotnet publish for win_ocr feilet (exit code $LASTEXITCODE)"
+$ocrFiles = @(
+    "tools\ocr_strata_server.py",
+    "tools\ocr_strata\__init__.py",
+    "tools\ocr_strata\config.py",
+    "tools\ocr_strata\symbols.py",
+    "tools\ocr_strata\tokenizer.py",
+    "tools\ocr_strata\model.py",
+    "tools\ocr_strata\layout.py",
+    "tools\ocr_strata\inference.py",
+    "tools\ocr_strata\checkpoints\best_model.pt"
+)
+foreach ($rel in $ocrFiles) {
+    $full = Join-Path $repoRoot $rel
+    if (-not (Test-Path $full)) {
+        throw "Mangler påkrevd OCR Strata-fil for MSI-pakking: $full"
+    }
 }
-
-$builtOcr = Join-Path $winOcrPub "win_ocr.exe"
-if (-not (Test-Path $builtOcr)) {
-    throw "Fant ikke bygget win_ocr.exe i $winOcrPub"
-}
-Copy-Item -Path $builtOcr -Destination $winOcrOut -Force
-Remove-Item -Path $winOcrPub -Recurse -Force -ErrorAction SilentlyContinue
+Write-Host "Alle OCR Strata-filer og best_model.pt er verifisert." -ForegroundColor Green
 
 Write-Host "========================================================" -ForegroundColor Cyan
 Write-Host " 3. Pakker MSI med WiX Toolset v4..." -ForegroundColor Cyan

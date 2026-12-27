@@ -63,10 +63,10 @@ Applikasjonen tilbyr et komplett miljø for å finne, vurdere og kjøre åpne sp
   - Dedikert fane for vurdering, justering og forhåndsgodkjenning av systeminstruksjoner (System Prompt).
   - Samtalepanel med høykontrast-tekst, justerbare inferensparametere og avbryt-funksjon.
   - Samtalekontekst med støtte for fler-stegs samtaler formatert kronologisk med `[bruker]` og `[AI]` adskilt med mellomrom, samt tilhørende tolkningsinstruks i System Prompt.
-  - **Avansert OCR og bildevedlegg i prompt**:
-    - Mulighet for å lime inn flere bilder direkte inn i promptfeltet (via utklippstavle med `Ctrl+V`, skjermklipp via `Win+Shift+S`, eller eksplisitt knapp).
-    - Hvert vedlagte bilde vises som et miniatyrbilde (thumbnail) med knapp for fjerning.
-    - 2x bikubisk oppskalering, linjeskift- og layout-rekonstruksjon, samt automatisk gjenoppretting av numeriske seriffeller (f.eks. `100` vs `ioo`).
+  - **Integrert OCR Strata (`ocr_strata_trainer`) og bildevedlegg i prompt**:
+    - Mulighet for å lime inn flere bilder direkte inn i promptfeltet (via utklippstavle med `Ctrl+V`, skjermklipp via `Win+Shift+S`, dra-og-slipp, eller eksplisitt knapp).
+    - Hvert vedlagte bilde vises som et miniatyrbilde (thumbnail) med knapp for fjerning og redigering av utlest OCR-tekst.
+    - Bruker utelukkende den egenutviklede 2D ResNet-CNN + Transformer-modellen (`ocr_strata_trainer`, `best_model.pt`) via varm bakgrunnsprosess med støtte for norsk/engelsk tekst, alle 55 greske symboler og 2D-matematikk (dokumentmodus med beam search, hurtig greedy-modus og enkeltlinje-/formelmodus).
   - **Tilstandsbasert automatisk selvvurdering og fortsettelse (Auto-vurder og fortsett)**:
     - Dersom genereringen treffer token-grensen midt i en setning, fullføres den påbegynte setningen sømløst direkte fra eksisterende token-posisjon.
     - Deretter gjenbrukes eksisterende KV-cache og SSM-tilstand til å raskt vurdere om svaret er fullstendig og godt nok uten å måtte prosessere hele samtalen på nytt. Hvis svaret er ufullstendig, fortsetter modellen automatisk inntil svaret er komplett.
@@ -141,11 +141,12 @@ src/
   gemma4.rs           Dedikert Google Gemma 4-motor (E2B/E4B PLE, KV-deling, SWA, 26B-A4B MoE, 31B)
   chat_template.rs    Modellspesifikke chat-maler (Gemma 4/3/2, Llama 3, ChatML, Phi-4, Mistral) & innebygd GGUF-tokenizer
   inference.rs        GGUF-parser, Win32 mmap, 18 kvantiseringsformater, AVX2+FMA SIMD, Qwen3.5/Standard-motor, Prefix KV-cache
-  ocr.rs              OCR-integrasjon og utklippstavlehåndtering
+  ocr.rs              OCR Strata-integrasjon (varm PyTorch-daemon) og utklippstavlehåndtering
   hardware.rs         Maskinvaredeteksjon via Windows DXGI/NVML og dynamisk ressursstyring (ResourceGovernor)
   hf_client.rs        Klient mot Hugging Face Hub API med Gemma 4-katalog, filstørrelser og token-støtte
   recommender.rs      Beregning av minnebehov (inkl. E2B/E4B PLE og MoE) og maskinvarekompatibilitet
   downloader.rs       Atomisk, gjenopptakbar nedlasting (.part/Range) og per-modell tokenizer-oppløser
 tools/
-  ocr_engine.py       RapidOCR layout- og linjeskiftrekonstruksjon
+  ocr_strata_server.py       Varm JSON-lines daemon og CLI for OCR Strata + utklippstavle/thumbnails
+  ocr_strata/                Integrert 2D CNN + Transformer inferenspakke og checkpoints/best_model.pt
 ```

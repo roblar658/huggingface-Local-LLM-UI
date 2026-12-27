@@ -42,11 +42,11 @@ flowchart TD
         TokResolver["Tokenizer Resolver (Automatisk oppslag)"]
     end
 
-    subgraph Preproc["Multimodal Bilde- og Tekstbehandling"]
-        Clipboard["Utklippstavle / Skjermklipp (Ctrl+V / Win+Shift+S)"]
-        Upscaler["2x Bikubisk oppskalering & Kontrast"]
-        OCR["RapidOCR / Windows Media OCR"]
-        TrapCorrection["Gjenoppretting av seriftall (f.eks. '100' vs 'ioo')"]
+    subgraph Preproc["Multimodal Bilde- og Tekstbehandling (OCR Strata)"]
+        Clipboard["Utklippstavle / Skjermklipp / Dra-og-slipp (Ctrl+V / Win+Shift+S)"]
+        Upscaler["Gråtone, mørk-modus auto-invertering & 2D layoutsegmentering (layout.py)"]
+        OCR["OCR Strata (2D ResNet-CNN + Transformer, varm PyTorch-daemon)"]
+        TrapCorrection["Sammensetting av linjer, avsnitt og $$...$$ display-matematikk"]
         PromptBuilder["Sammensatt prompt (Bilder + Kontekst + Instruksjon)"]
     end
 
@@ -117,10 +117,9 @@ sequenceDiagram
     UI->>Worker: Starter asynkron oppgave (thread::spawn)
     
     opt Bilde vedlagt
-        Worker->>Worker: 2x Bikubisk oppskalering & OCR-prosessering
-        Worker->>Worker: Korrigerer seriftall (f.eks. 'ioo' -> '100')
-        Worker->>Channel: Send CompositePromptReady
-        Channel-->>UI: Oppdaterer promptvisning i chatlogg
+        Worker->>Worker: OCR Strata (varm 2D CNN + Transformer daemon)
+        Worker->>Channel: Send ImageOcrFinished / CompositePromptReady
+        Channel-->>UI: Oppdaterer OCR-tekst og promptvisning i chatlogg
     end
 
     Worker->>Engine: Låser modellmuteks (guard = llm.lock())
@@ -233,28 +232,28 @@ flowchart TD
 
 ---
 
-## 5. Multimodal OCR og sammensatt prompt-pipeline
+## 5. Multimodal OCR (`OCR Strata`) og sammensatt prompt-pipeline
 
-Bildeinnliming og skjermklipp forbehandles med bildeoppskalering og optisk tegngjenkjenning før teksten kombineres med samtalehistorikk og sendes til inferensmotoren.
+Bildeinnliming, dra-og-slipp og skjermklipp prosesseres utelukkende av den integrerte `ocr_strata_trainer`-modellen (2D ResNet-CNN + Transformer Encoder-Decoder) i en varm bakgrunnsprosess før teksten kombineres med samtalehistorikk og sendes til inferensmotoren.
 
 ```mermaid
 flowchart LR
     subgraph Input["Bildeinput"]
         Paste["Ctrl+V fra utklippstavle"]
         Snip["Win+Shift+S skjermklipp"]
-        Btn["'Lim inn bilde'-knapp"]
+        Btn["'Lim inn bilde' / Dra-og-slipp"]
     end
 
-    subgraph Preprocessing["Forbehandling"]
-        Upscale["2x Bikubisk oppskalering"]
-        Contrast["Gråtone & Kontrastforbedring"]
-        Deskew["Oppretting av skjev tekst"]
+    subgraph Preprocessing["Forbehandling & Layout"]
+        Upscale["Mørk-modus auto-invertering & kontrast"]
+        Contrast["2D dokumentsegmentering (layout.py)"]
+        Deskew["Linje-, avsnitts-, liste- & matteformel-splitting"]
     end
 
-    subgraph TextExtraction["Tekstgjenkjenning & Rekonstruksjon"]
-        OCR_Engine["RapidOCR / Windows Media OCR"]
-        Layout["Layout-analyse: Bevar linjeskift, tabeller & avsnitt"]
-        NumericTrap["Gjenoppretting av seriftall (f.eks. 'ioo' -> '100')"]
+    subgraph TextExtraction["OCR Strata (2D CNN + Transformer)"]
+        OCR_Engine["Varm PyTorch-daemon (best_model.pt, CUDA/CPU)"]
+        Layout["Norsk/engelsk tekst + 55 greske symboler + 2D LaTeX"]
+        NumericTrap["Beam search (beam=4) eller hurtig batched greedy"]
     end
 
     subgraph Composition["Prompt-sammensetting"]

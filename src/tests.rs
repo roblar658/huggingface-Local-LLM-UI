@@ -1022,382 +1022,6 @@ fn test_gemma4_cpu_quant_throughput_benchmark() {
 }
 
 #[test]
-fn test_hybrid_ocr_fusion_norwegian_code_math_and_live_e2e() {
-    use crate::ocr::{fuse_ocr_outputs, restore_norwegian_diacritics, OcrEngine, OcrMode};
-
-    // 1. Norsk prosa -> WinOCR vinner (bevarer æ, ø, å, Æ, Ø, Å)
-    let win_no = "Hvordan løser vi oppgaven på Østlandet?\nÅlesund og Bærum har 100 blåbær i år.";
-    let rap_no = "Hvordan loser vi oppgaven pa Ostlandet?\nAlesund og Baerum har 100 blabaer i ar.";
-    let (res_no, eng_no) = fuse_ocr_outputs(win_no, rap_no);
-    assert!(res_no.contains("løser") && res_no.contains("Østlandet") && res_no.contains("blåbær"));
-    assert!(eng_no.contains("WinOCR"));
-
-    // 2. Mørk-modus Rust-kode -> RapidOCR vinner + krøllparenteser `{` gjenopprettes fra WinOCR!
-    let win_code = "fn solve(n: usize, a: -Y i64 {\n  if n Ieø ø {\n    return (n as i64) * Ieøø;\n  let mut sum = Ø;\n  for i in Ø. -n { sum += a[i] as 164,\n  sum";
-    let rap_code = "fn solve(n: usize, a: &[i32]) -> i64 (\n  if n <= 100 && a[0] != 0 (\n    return (n as i64) * 1000;\n  let mut sum = 0;\n  for i in 0..n ( sum += a[i] as i64; }\n  sum";
-    let (res_code, _) = fuse_ocr_outputs(win_code, rap_code);
-    assert!(res_code.contains("-> i64 {"));
-    assert!(res_code.contains("if n <= 100 && a[0] != 0 {"));
-    assert!(res_code.contains("for i in 0..n { sum += a[i] as i64; }"));
-    assert!(res_code.contains("return (n as i64) * 1000;"));
-
-    // 3. Tett matte-tekst -> RapidOCR vinner (bevarer `<=`)
-    let win_math = "The value of N will be betaeen 1 and 100.\nConstraints: 1    A    1000, B = 50.";
-    let rap_math = "The value of N will be between 1 and 100.\nConstraints: 1 <= A <= 1000, B = 50.";
-    let (res_math, _) = fuse_ocr_outputs(win_math, rap_math);
-    assert!(res_math.contains("1 <= A <= 1000") && res_math.contains("between"));
-
-    // 4. Diakritikk-gjenoppretting på blandet norsk/teknisk tekst
-    let restored = restore_norwegian_diacritics(
-        "Modell    Storrelse    apne pa prev",
-        "Modell Størrelse åpne på prøv",
-    );
-    assert_eq!(restored, "Modell    Størrelse    åpne på prøv");
-
-    // 5. Live ende-til-ende test på de 5 realistiske testbildene (dersom opprettet i TEMP)
-    let bench_dir = std::env::temp_dir().join("ocr_bench_test");
-    if bench_dir.is_dir() {
-        let mut files: Vec<_> = std::fs::read_dir(&bench_dir)
-            .unwrap()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("png"))
-            .collect();
-        files.sort();
-        for p in files {
-            let out = OcrEngine::recognize_file_with_mode(&p, OcrMode::AutoHybrid)
-                .expect("hybrid ocr live");
-            let name = p.file_name().unwrap().to_string_lossy();
-            println!(
-                "LIVE HYBRID OCR [{}] ({}, {} ms):\n{}\n---",
-                name, out.engine_used, out.elapsed_ms, out.text
-            );
-            assert!(!out.text.is_empty(), "Tom OCR-tekst for {}", name);
-            if name.starts_with("1_norwegian") {
-                assert!(out.text.contains("løser") && out.text.contains("Østlandet") && out.text.contains("blåbær") && out.text.contains("ÆØÅ"));
-            } else if name.starts_with("2_dark_code") {
-                assert!(out.text.contains("fn solve") && out.text.contains("<= 100") && out.text.contains("!= 0") && out.text.contains("-> i64 {"));
-            } else if name.starts_with("3_small_tight") {
-                assert!(out.text.contains("between 1 and 100") && out.text.contains("1 <= A <= 1000") && out.text.contains("else 0."));
-            } else if name.starts_with("4_table") {
-                assert!(out.text.contains("Størrelse") && out.text.contains("7.8 GB") && out.text.contains("48.2 tok/s"));
-            } else if name.starts_with("5_low_contrast") {
-                assert!(out.text.contains("åpne") && out.text.contains("C:\\dev.") && out.text.contains("prøv") && out.text.contains("403"));
-            } else if name.starts_with("6_user_kattis") {
-                assert!(out.text.contains("Sample Input 1") && out.text.contains("Sample Output 1"));
-                assert!(out.text.contains("5 200") && out.text.contains("4 4") && out.text.contains("4 -4"));
-                assert!(out.text.contains("3 1") && out.text.contains("-4 4") && out.text.contains("-4 -4"));
-                let hdr = out.text.lines().find(|l| l.contains("Sample Output 1")).unwrap();
-                let r1 = out.text.lines().find(|l| l.contains("5 200")).unwrap();
-                let c_out = hdr.find("Sample Output 1").unwrap();
-                let c_1 = r1.rfind('1').unwrap();
-                assert!(
-                    c_out >= 20 && (c_1 as isize - c_out as isize).abs() <= 4,
-                    "Kattis '1' (col {}) ikke justert under 'Sample Output 1' (col {})",
-                    c_1,
-                    c_out
-                );
-            } else if name.starts_with("7_sparse_2d_grid") {
-                let glines: Vec<&str> = out.text.lines().collect();
-                assert_eq!(glines.len(), 7, "Forventet 7 rader i spredt 2D-rutenett, fikk:\n{}", out.text);
-                assert!(glines[0].contains("12") && glines[0].contains("45"));
-                assert!(glines[1].trim() == "99" && glines[1].find("99").unwrap() >= 25);
-                assert!(glines[2].is_empty() && glines[3].is_empty());
-                assert!(glines[4].contains("7") && glines[4].contains("-8"));
-                assert!(glines[5].is_empty());
-                assert!(glines[6].contains("-3") && glines[6].contains("100"));
-            } else if name.starts_with("8_norwegian_kattis") {
-                assert!(out.text.contains("Eksempel på inndata 1") && out.text.contains("Eksempel på utdata 1"));
-                assert!(out.text.contains("5 200") && out.text.contains("4 4") && out.text.contains("4 -4"));
-                assert!(out.text.contains("-4 4") && out.text.contains("-4 -4"));
-                let hdr = out.text.lines().find(|l| l.contains("Eksempel på utdata 1")).unwrap();
-                let r1 = out.text.lines().find(|l| l.contains("5 200")).unwrap();
-                let c_out = hdr.find("Eksempel på utdata 1").unwrap();
-                let c_1 = r1.rfind('1').unwrap();
-                assert!(c_out >= 20 && (c_1 as isize - c_out as isize).abs() <= 4);
-            }
-        }
-    }
-}
-
-#[test]
-fn test_ocr_2d_spatial_distance_preservation_and_box_fusion() {
-    use crate::ocr::{
-        fuse_ocr_boxes_2d, reconstruct_2d_spatial_layout, trim_outer_newlines_preserving_indent,
-        OcrBox,
-    };
-
-    let mk = |l: f64, t: f64, r: f64, b: f64, txt: &str| OcrBox {
-        left: l,
-        top: t,
-        right: r,
-        bottom: b,
-        text: txt.to_string(),
-        score: 0.9,
-    };
-
-    // 1. Kattis side-by-side Sample Input 1 / Sample Output 1 + 2D-fusjon mellom WinOCR og RapidOCR
-    let win_boxes = vec![
-        mk(10.5, 7.0, 77.0, 26.5, "Sample"),
-        mk(81.0, 8.5, 131.5, 26.5, "Input"),
-        mk(135.5, 10.5, 144.5, 22.5, "1"),
-        mk(332.5, 7.0, 399.0, 26.5, "Sample"),
-        mk(403.0, 9.0, 465.5, 26.5, "Output"),
-        mk(469.5, 10.5, 478.5, 22.5, "1"),
-        mk(24.5, 74.5, 33.5, 85.5, "5"),
-        mk(43.5, 74.5, 71.5, 85.5, "200"),
-        mk(346.5, 74.5, 355.5, 85.5, "1"),
-        mk(24.5, 98.5, 32.5, 109.5, "4"),
-        mk(44.5, 98.5, 52.0, 109.5, "4"),
-        mk(24.5, 122.5, 32.5, 133.5, "4"),
-        mk(43.5, 122.5, 61.5, 133.5, "—4"), // em-dash skal normaliseres til '-4'
-        mk(24.5, 146.5, 33.5, 157.5, "3"),
-        mk(44.5, 146.5, 52.5, 157.5, "1"),
-        // WinOCR mangler de to nederste radene '-4 4' og '-4 -4'!
-    ];
-    let rapid_boxes = vec![
-        mk(9.4, 6.9, 145.0, 26.9, "Sample Input 1"),
-        mk(331.2, 6.9, 478.8, 27.5, "Sample Output 1"),
-        mk(41.2, 73.1, 73.1, 89.4, "200"),
-        mk(39.4, 120.6, 63.8, 136.9, "-4"),
-        mk(23.1, 168.1, 65.6, 186.2, "-4 4"),
-        mk(22.5, 191.2, 74.4, 210.0, "-4 -4"),
-        // Simulerer at RapidOCR uten CC mangler '5', '1', '4 4', '3 1' -> skal reddes 2D fra WinOCR!
-    ];
-    let win_txt = reconstruct_2d_spatial_layout(&win_boxes);
-    let rap_txt = reconstruct_2d_spatial_layout(&rapid_boxes);
-    let (fused, label) = fuse_ocr_boxes_2d(&win_boxes, &win_txt, &rapid_boxes, &rap_txt);
-    println!("FUSED KATTIS ({}):\n{}\n---", label, fused);
-
-    // Alle tall og rader må være til stede uten duplikater eller tankestrek
-    assert!(fused.contains("Sample Input 1") && fused.contains("Sample Output 1"));
-    assert_eq!(fused.matches("Sample Input 1").count(), 1);
-    assert!(fused.contains("5 200"));
-    assert!(fused.contains("4 4"));
-    assert!(fused.contains("4 -4") && !fused.contains("—4"));
-    assert!(fused.contains("3 1"));
-    assert!(fused.contains("-4 4"));
-    assert!(fused.contains("-4 -4"));
-
-    // Sjekk at horisontal avstand bevares: '1' står rett under 'Sample Output 1' (ikke bare 4 mellomrom!)
-    let header_line = fused.lines().find(|l| l.contains("Sample Output 1")).unwrap();
-    let row1_line = fused.lines().find(|l| l.contains("5 200")).unwrap();
-    let col_out = header_line.find("Sample Output 1").unwrap();
-    let col_one = row1_line.rfind('1').unwrap();
-    assert!(
-        col_out >= 20 && (col_one as isize - col_out as isize).abs() <= 4,
-        "Forventet at '1' (col {}) ligger vertikalt justert under 'Sample Output 1' (col {})",
-        col_one,
-        col_out
-    );
-
-    // 2. Spredt 2D tall-rutenett: bevar BÅDE horisontale kolonner OG flere tomme høyderader!
-    let sparse_boxes = vec![
-        // Rad 0 (y=10..22, cy=16): 12 til venstre, 45 ved x=160
-        mk(10.0, 10.0, 30.0, 22.0, "12"),
-        mk(160.0, 10.0, 180.0, 22.0, "45"),
-        // Rad 1 (y=34..46, cy=40, dy=24 -> 0 tomme linjer): KUN 99 langt til høyre (x=260)
-        mk(260.0, 34.0, 280.0, 46.0, "99"),
-        // Rad 2 (y=106..118, cy=112, dy=72 = 3*24 -> 2 tomme linjer!): 7 (x=80), 8 (x=160)
-        mk(80.0, 106.0, 90.0, 118.0, "7"),
-        mk(160.0, 106.0, 170.0, 118.0, "8"),
-        // Rad 3 (y=154..166, cy=160, dy=48 = 2*24 -> 1 tom linje!): 3 (x=10), 100 (x=250)
-        mk(10.0, 154.0, 20.0, 166.0, "3"),
-        mk(250.0, 154.0, 280.0, 166.0, "100"),
-    ];
-    let grid = reconstruct_2d_spatial_layout(&sparse_boxes);
-    println!("SPARSE 2D GRID:\n{}\n---", grid);
-    let glines: Vec<&str> = grid.lines().collect();
-    // Forventet nøyaktig 7 linjer: rad0, rad1, "", "", rad2, "", rad3
-    assert_eq!(glines.len(), 7, "Forventet 7 linjer inkl. eksakte tomme høyderader, fikk:\n{}", grid);
-    assert!(glines[0].starts_with("12"));
-    assert!(glines[1].trim() == "99" && glines[1].find("99").unwrap() >= 20);
-    assert!(glines[2].is_empty() && glines[3].is_empty(), "Forventet 2 tomme linjer for dy=72");
-    assert!(glines[5].is_empty(), "Forventet 1 tom linje for dy=48");
-    let col_45 = glines[0].find("45").unwrap();
-    let col_8 = glines[4].find('8').unwrap();
-    assert!(
-        (col_45 as isize - col_8 as isize).abs() <= 1,
-        "'45' (col {}) og '8' (col {}) ved x=160 skal stå i samme kolonne!",
-        col_45,
-        col_8
-    );
-
-    // 3. Pyramide / topp-rad som starter til høyre -> innrykk på linje 1 MÅ bevares!
-    let pyr = vec![
-        mk(100.0, 10.0, 110.0, 22.0, "1"),
-        mk(10.0, 34.0, 20.0, 46.0, "2"),
-        mk(190.0, 34.0, 200.0, 46.0, "3"),
-    ];
-    let pyr_txt = trim_outer_newlines_preserving_indent(&reconstruct_2d_spatial_layout(&pyr));
-    let plines: Vec<&str> = pyr_txt.lines().collect();
-    assert_eq!(plines.len(), 2);
-    assert!(
-        plines[0].find('1').unwrap() >= 6,
-        "Innrykk på rad 1 i 2D-rutenett ble strippet! Linje 0: {:?}",
-        plines[0]
-    );
-}
-
-#[test]
-fn test_ocr_math_inequality_le_ge_disambiguation() {
-    use crate::ocr::{
-        fuse_ocr_boxes_2d, reconstruct_2d_spatial_layout, OcrBox, OcrEngine, OcrMode,
-    };
-
-    let mk = |l: f64, t: f64, r: f64, b: f64, text: &str| OcrBox {
-        left: l,
-        top: t,
-        right: r,
-        bottom: b,
-        text: text.to_string(),
-        score: 0.9,
-    };
-
-    // 1. Enhetstest av 2D-fusjon: O->0 og preferanse for piksel-verifisert ≤ / ≥ over < / >
-    let win_boxes = vec![
-        mk(26.0, 22.0, 32.0, 28.0, "•"),
-        mk(44.0, 16.0, 54.0, 30.0, "O"),
-        mk(61.0, 16.0, 74.0, 29.0, "<"),
-        mk(81.0, 16.0, 99.0, 30.0, "N"),
-        mk(106.0, 16.0, 119.0, 29.0, "≤"),
-        mk(126.0, 16.0, 202.0, 30.0, "1000000"),
-    ];
-    let rapid_boxes = vec![
-        mk(44.0, 16.0, 54.0, 30.0, "0"),
-        mk(61.0, 16.0, 74.0, 33.0, "≤"),
-        mk(81.0, 16.0, 99.0, 30.0, "N"),
-        mk(106.0, 16.0, 119.0, 33.0, "<"),
-        mk(125.0, 16.0, 203.0, 31.0, "1 000 000"),
-    ];
-    let win_txt = reconstruct_2d_spatial_layout(&win_boxes);
-    let rap_txt = reconstruct_2d_spatial_layout(&rapid_boxes);
-    let (fused, _) = fuse_ocr_boxes_2d(&win_boxes, &win_txt, &rapid_boxes, &rap_txt);
-    assert_eq!(
-        fused.matches('≤').count(),
-        2,
-        "Begge ≤-symboler skal bevares i 2D-fusjon, fikk: {:?}",
-        fused
-    );
-    assert!(
-        !fused.contains('<') && !fused.contains('O'),
-        "Verken '<' eller feillest 'O' skal gjenstå i fusjonert ulikhet, fikk: {:?}",
-        fused
-    );
-
-    // 2. Live ende-til-ende pikseltest på ekte rendrede bilder (≤, ≥, ⩽, ⩾, strenge < / >, understreket tekst og mørk modus)
-    let tmp_mixed = std::env::temp_dir().join("test_ocr_ineq_mixed.png");
-    let tmp_ul = std::env::temp_dir().join("test_ocr_ineq_underlined.png");
-    let tmp_dark = std::env::temp_dir().join("test_ocr_ineq_dark.png");
-    let py_gen = format!(
-        r#"
-from PIL import Image, ImageDraw, ImageFont
-cambria = r"C:\Windows\Fonts\cambria.ttc"
-segoe = r"C:\Windows\Fonts\segoeui.ttf"
-
-def save(path, lines, fp, idx, sz, dark=False, ul=False):
-    bg = (22, 24, 30) if dark else (255, 255, 255)
-    fg = (232, 236, 242) if dark else (15, 15, 15)
-    im = Image.new("RGB", (540, 40 + 48 * len(lines)), bg)
-    d = ImageDraw.Draw(im)
-    f = ImageFont.truetype(fp, sz, index=idx)
-    y = 20
-    for ln in lines:
-        d.text((24, y), ln, font=f, fill=fg)
-        if ul:
-            bb = d.textbbox((24, y), ln, font=f)
-            d.line([(bb[0], bb[3] + 3), (bb[2], bb[3] + 3)], fill=fg, width=2)
-        y += 48
-    im.save(path)
-
-save(r"{}", ["0 \u2264 a < b \u2264 100", "100 \u2265 x > y \u2265 0"], cambria, 1, 24)
-save(r"{}", ["a < b and c > d"], segoe, 0, 22, ul=True)
-save(r"{}", ["0 \u2264 N \u2264 100", "10 \u2265 K > 0"], cambria, 1, 24, dark=True)
-"#,
-        tmp_mixed.display(),
-        tmp_ul.display(),
-        tmp_dark.display()
-    );
-
-    let gen_ok = std::process::Command::new("python")
-        .arg("-c")
-        .arg(&py_gen)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-
-    if gen_ok && tmp_mixed.exists() {
-        let res_mixed = OcrEngine::recognize_file_with_mode(&tmp_mixed, OcrMode::AutoHybrid)
-            .expect("AutoHybrid OCR på blandet ulikhetsbilde");
-        println!("LIVE INEQ MIXED ({}): {:?}", res_mixed.engine_used, res_mixed.text);
-        assert_eq!(
-            res_mixed.text.matches('≤').count(),
-            2,
-            "Forventet nøyaktig 2 '≤', fikk: {:?}",
-            res_mixed.text
-        );
-        assert_eq!(
-            res_mixed.text.matches('≥').count(),
-            2,
-            "Forventet nøyaktig 2 '≥', fikk: {:?}",
-            res_mixed.text
-        );
-        assert_eq!(
-            res_mixed.text.matches('<').count(),
-            1,
-            "Forventet nøyaktig 1 streng '<', fikk: {:?}",
-            res_mixed.text
-        );
-        assert_eq!(
-            res_mixed.text.matches('>').count(),
-            1,
-            "Forventet nøyaktig 1 streng '>', fikk: {:?}",
-            res_mixed.text
-        );
-
-        let res_ul = OcrEngine::recognize_file_with_mode(&tmp_ul, OcrMode::AutoHybrid)
-            .expect("AutoHybrid OCR på understreket streng ulikhet");
-        println!("LIVE INEQ UNDERLINED ({}): {:?}", res_ul.engine_used, res_ul.text);
-        assert!(
-            !res_ul.text.contains('≤') && !res_ul.text.contains('≥'),
-            "Understreket tekst skal IKKE gi falske ≤/≥! Fikk: {:?}",
-            res_ul.text
-        );
-        assert!(
-            res_ul.text.contains('<') && res_ul.text.contains('>'),
-            "Understreket tekst skal bevare '<' og '>'! Fikk: {:?}",
-            res_ul.text
-        );
-
-        let res_dark = OcrEngine::recognize_file_with_mode(&tmp_dark, OcrMode::AutoHybrid)
-            .expect("AutoHybrid OCR på mørk-modus matte");
-        println!("LIVE INEQ DARK ({}): {:?}", res_dark.engine_used, res_dark.text);
-        assert_eq!(
-            res_dark.text.matches('≤').count(),
-            2,
-            "Forventet 2 '≤' i mørk modus, fikk: {:?}",
-            res_dark.text
-        );
-        assert_eq!(
-            res_dark.text.matches('≥').count(),
-            1,
-            "Forventet 1 '≥' i mørk modus, fikk: {:?}",
-            res_dark.text
-        );
-        assert_eq!(
-            res_dark.text.matches('>').count(),
-            1,
-            "Forventet 1 streng '>' i mørk modus, fikk: {:?}",
-            res_dark.text
-        );
-    }
-
-    let _ = std::fs::remove_file(&tmp_mixed);
-    let _ = std::fs::remove_file(&tmp_ul);
-    let _ = std::fs::remove_file(&tmp_dark);
-}
-
-#[test]
 fn test_latex_math_parser_blocks_and_2d_rendering() {
     use crate::math_render::{
         install_math_fonts, latex_to_unicode, needs_2d_rendering, parse_latex_math,
@@ -2241,90 +1865,6 @@ fn test_python_runner_exception_still_profiles_and_timeout_kills() {
 }
 
 #[test]
-fn test_ocr_math_symbols_series_integrals_roots_fractions_e2e() {
-    use crate::ocr::{OcrEngine, OcrMode};
-
-    // Lag 2 testbilder med Cambria Math (rekke + brøk + integral + rot, samt symbolrekke) via Python+PIL
-    let tmp_dir = std::env::temp_dir();
-    let p_2d = tmp_dir.join(format!("hf_test_math2d_{}.png", std::process::id()));
-    let p_sym = tmp_dir.join(format!("hf_test_mathsym_{}.png", std::process::id()));
-
-    let py_gen = format!(
-        r#"from PIL import Image, ImageDraw, ImageFont
-f_math = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 34, index=1)
-f_big  = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 54, index=1)
-f_sm   = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 20, index=1)
-
-img1 = Image.new('RGB', (960, 260), (255, 255, 255))
-d1 = ImageDraw.Draw(img1)
-d1.text((30, 25), '∀ x ∈ ℝ, ∃ ε > 0 ⇒ |f(x) - L| < ε', fill=0, font=f_math)
-d1.text((30, 95), 'α + β = π, Δx ≈ 0, a ≠ b, x ± 2, 6 ÷ 2 = 3', fill=0, font=f_math)
-d1.text((30, 165), '∂f / ∂x + ∇g = ∞, 0 ≤ N ≤ 1000, A ⊆ B', fill=0, font=f_math)
-img1.save(r'{}')
-
-img2 = Image.new('RGB', (760, 220), (255, 255, 255))
-d2 = ImageDraw.Draw(img2)
-d2.text((78, 22), '∞', fill=0, font=f_sm)
-d2.text((64, 46), '∑', fill=0, font=f_big)
-d2.text((66, 118), 'n=1', fill=0, font=f_sm)
-d2.text((168, 48), '1', fill=0, font=f_math)
-d2.line([(145, 92), (210, 92)], fill=0, width=3)
-d2.text((160, 98), 'n', fill=0, font=f_math)
-d2.text((181, 95), '2', fill=0, font=f_sm)
-d2.text((232, 66), '=', fill=0, font=f_math)
-d2.text((318, 30), '∞', fill=0, font=f_sm)
-d2.text((290, 44), '∫', fill=0, font=f_big)
-d2.text((318, 108), '0', fill=0, font=f_sm)
-d2.line([(395, 86), (402, 82), (410, 110), (422, 56), (522, 56)], fill=0, width=3)
-d2.text((428, 66), 'x + 1', fill=0, font=f_math)
-d2.text((536, 66), 'dx', fill=0, font=f_math)
-img2.save(r'{}')
-"#,
-        p_sym.display(),
-        p_2d.display()
-    );
-
-    let status = std::process::Command::new("python")
-        .arg("-c")
-        .arg(&py_gen)
-        .status();
-    if !status.map(|s| s.success()).unwrap_or(false) {
-        return;
-    }
-
-    let out_2d = OcrEngine::recognize_file_with_mode(&p_2d, OcrMode::MathFormula)
-        .expect("math 2d ocr");
-    let out_sym = OcrEngine::recognize_file_with_mode(&p_sym, OcrMode::MathFormula)
-        .expect("math symbols ocr");
-
-    let _ = std::fs::remove_file(&p_2d);
-    let _ = std::fs::remove_file(&p_sym);
-
-    assert!(
-        out_2d.text.contains("∑_{n=1}^{∞}") && out_2d.text.contains(r"\frac{1}{n^2}"),
-        "Mangler rekke/brøk i 2D Matte-OCR: {:?}",
-        out_2d.text
-    );
-    assert!(
-        out_2d.text.contains("∫_{0}^{∞}") && out_2d.text.contains("√("),
-        "Mangler integral/kvadratrot i 2D Matte-OCR: {:?}",
-        out_2d.text
-    );
-
-    for expected in [
-        "∀", "∈", "ℝ", "∃", "⇒", "α", "β", "π", "Δ", "≈", "≠", "±", "÷", "∂", "∇", "∞", "≤",
-        "⊆",
-    ] {
-        assert!(
-            out_sym.text.contains(expected),
-            "Mangler mattesymbol '{}' i Matte-OCR-utskrift:\n{}",
-            expected,
-            out_sym.text
-        );
-    }
-}
-
-#[test]
 fn test_prompt_box_height_growth_and_scroll_cap() {
     use crate::ui::compute_prompt_box_height;
 
@@ -2353,484 +1893,11 @@ fn test_prompt_box_height_growth_and_scroll_cap() {
     );
 }
 
-#[test]
-fn test_ocr_bullets_as_asterisk_no_hallucinations_and_spaced_numbers() {
-    use crate::ocr::{
-        fuse_ocr_boxes_2d, reconstruct_2d_spatial_layout, OcrBox, OcrEngine, OcrMode,
-    };
-
-    let mk = |l: f64, t: f64, r: f64, b: f64, text: &str| OcrBox {
-        left: l,
-        top: t,
-        right: r,
-        bottom: b,
-        text: text.to_string(),
-        score: 0.9,
-    };
-
-    // 1. Enhetstest: listepunkter (`•`, `●`, `▪`) i 2D-layout og hybrid fusjon blir alltid `* ` (aldri `.0` / `•`)
-    let bullet_boxes = vec![
-        mk(26.0, 22.0, 32.0, 28.0, "•"),
-        mk(44.0, 16.0, 54.0, 30.0, "0"),
-        mk(61.0, 16.0, 74.0, 30.0, "≤"),
-        mk(81.0, 16.0, 99.0, 30.0, "N"),
-        mk(26.0, 52.0, 32.0, 58.0, "●"),
-        mk(44.0, 46.0, 54.0, 60.0, "1"),
-        mk(61.0, 46.0, 74.0, 60.0, "≤"),
-        mk(81.0, 46.0, 99.0, 60.0, "K"),
-    ];
-    let layout = reconstruct_2d_spatial_layout(&bullet_boxes);
-    assert!(
-        layout.contains("* 0 ≤ N") && layout.contains("* 1 ≤ K") && !layout.contains('•'),
-        "Listepunkter skal normaliseres til '* ', fikk:\n{}",
-        layout
-    );
-
-    // 2. Hybrid fusjon: WinOCR '•' oppgraderer feillest RapidOCR '.0' -> '* 0'
-    let win_b = vec![
-        mk(26.0, 22.0, 34.0, 29.0, "•"),
-        mk(44.0, 16.0, 140.0, 30.0, "0 <= N <= 1000000"),
-    ];
-    let rap_b = vec![
-        mk(26.0, 16.0, 54.0, 30.0, ".0"),
-        mk(60.0, 16.0, 74.0, 30.0, "≤"),
-        mk(80.0, 16.0, 96.0, 30.0, "N"),
-        mk(102.0, 16.0, 116.0, 30.0, "≤"),
-        mk(122.0, 16.0, 180.0, 30.0, "1 000 000"),
-    ];
-    let (fused, _) = fuse_ocr_boxes_2d(
-        &win_b,
-        &reconstruct_2d_spatial_layout(&win_b),
-        &rap_b,
-        &reconstruct_2d_spatial_layout(&rap_b),
-    );
-    assert!(
-        fused.contains("* 0 ≤ N ≤") && !fused.contains(".0"),
-        "Feillest '.0' skal oppgraderes til '* 0' i hybrid 2D-fusjon, fikk:\n{}",
-        fused
-    );
-
-    // 3. Live E2E pikseltest: kulepunkter + '1 000 000' + vanlig engelsk prosa + Sample Input '8 4' / '5 200' / '4 -4'
-    let tmp_img = std::env::temp_dir().join("test_ocr_bullets_spaced_nums_e2e.png");
-    let py_gen = format!(
-        r#"
-from PIL import Image, ImageDraw, ImageFont
-f_serif = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 22, index=0)
-f_math = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 22, index=1)
-f_mono = ImageFont.truetype(r'C:\Windows\Fonts\consola.ttf', 19)
-
-img = Image.new('RGB', (760, 390), (255, 255, 255))
-d = ImageDraw.Draw(img)
-d.text((22, 16), 'Limits', fill=(15, 15, 15), font=f_serif)
-# Tegn solide kulepunkter akkurat som i PDF/Kattis
-d.ellipse((42, 63, 50, 71), fill=(15, 15, 15))
-d.text((64, 54), '0 ≤ N ≤ 1 000 000', fill=(15, 15, 15), font=f_math)
-d.ellipse((42, 99, 50, 107), fill=(15, 15, 15))
-d.text((64, 90), '1 ≤ K ≤ 1 000 000', fill=(15, 15, 15), font=f_math)
-
-d.text((22, 136), 'Example explanation', fill=(15, 15, 15), font=f_serif)
-d.text((22, 172), 'one at each of the toll booths at kilometer mark 1 and 2.', fill=(15, 15, 15), font=f_serif)
-d.text((22, 224), 'Sample Input 1', fill=(15, 15, 15), font=f_serif)
-d.text((340, 224), 'Sample Output 1', fill=(15, 15, 15), font=f_serif)
-d.rectangle((22, 260, 310, 368), outline=(210, 214, 220), fill=(248, 249, 252))
-d.rectangle((340, 260, 620, 310), outline=(210, 214, 220), fill=(248, 249, 252))
-d.text((38, 274), '8 4', fill=(20, 20, 20), font=f_mono)
-d.text((38, 304), '5 200', fill=(20, 20, 20), font=f_mono)
-d.text((38, 334), '4 -4', fill=(20, 20, 20), font=f_mono)
-d.text((356, 274), '7', fill=(20, 20, 20), font=f_mono)
-img.save(r'{}')
-"#,
-        tmp_img.display()
-    );
-
-    let ok = std::process::Command::new("python")
-        .arg("-c")
-        .arg(&py_gen)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !ok {
-        return;
-    }
-
-    let out_auto =
-        OcrEngine::recognize_file_with_mode(&tmp_img, OcrMode::AutoHybrid).expect("auto ocr");
-    let out_math =
-        OcrEngine::recognize_file_with_mode(&tmp_img, OcrMode::MathFormula).expect("math ocr");
-    let _ = std::fs::remove_file(&tmp_img);
-
-    for (mode_name, txt) in [("Auto", &out_auto.text), ("MathFormula", &out_math.text)] {
-        assert!(
-            !txt.contains('⇔') && !txt.contains('∞') && !txt.contains('∝') && !txt.contains('Π'),
-            "[{}] Skal IKKE hallusinere mattesymboler (⇔/∞/∝/Π) fra 000 eller prosa:\n{}",
-            mode_name,
-            txt
-        );
-        assert!(
-            txt.contains("* 0") && txt.contains("* 1") && !txt.contains(".0") && !txt.contains(".1"),
-            "[{}] Kulepunkter skal bli '* 0' og '* 1' (ikke '.0'/'.1'):\n{}",
-            mode_name,
-            txt
-        );
-        assert!(
-            txt.contains("8 4") && !txt.contains("84"),
-            "[{}] Mellomrom mellom '8' og '4' skal bevares ('8 4', ikke '84'):\n{}",
-            mode_name,
-            txt
-        );
-        assert!(
-            txt.contains("5 200") && txt.contains("4 -4"),
-            "[{}] Mellomrom mellom tall ('5 200', '4 -4') skal bevares:\n{}",
-            mode_name,
-            txt
-        );
-        assert!(
-            txt.contains("toll booths") && txt.contains("kilometer") && txt.contains("Sample Output 1"),
-            "[{}] Vanlig prosa skal ikke forvrenges:\n{}",
-            mode_name,
-            txt
-        );
-    }
-}
 
 #[test]
-fn test_ocr_matrices_parentheses_and_inline_fractions_e2e() {
-    use crate::ocr::{OcrEngine, OcrMode};
+fn test_math_render_all_greek_and_multivariable_symbols() {
+    use crate::math_render::{lookup_latex_symbol, parse_latex_math};
 
-    let tmp_img = std::env::temp_dir().join("test_ocr_matrix_inline_frac_e2e.png");
-    let py_gen = format!(
-        r#"
-from PIL import Image, ImageDraw, ImageFont
-
-f_text = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 22, index=0)
-f_math = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 22, index=1)
-f_sub  = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 15, index=1)
-f_big  = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 58, index=1)
-f_med  = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 32, index=1)
-f_frac = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 15, index=1)
-
-img = Image.new('RGB', (720, 310), (255, 255, 255))
-d = ImageDraw.Draw(img)
-
-# 1. Matrise med høye firkantparenteser A = [1 2 / 3 4] og rund parentes X = (x_1 x_2 / 0.6 0.4).
-d.text((24, 14), 'Consider the random variable', fill=(15, 15, 15), font=f_text)
-d.text((48, 74), 'X =', fill=(15, 15, 15), font=f_math)
-d.text((88, 52), '(', fill=(15, 15, 15), font=f_big)
-d.text((118, 62), 'x', fill=(15, 15, 15), font=f_math)
-d.text((130, 72), '1', fill=(15, 15, 15), font=f_sub)
-d.text((186, 62), 'x', fill=(15, 15, 15), font=f_math)
-d.text((198, 72), '2', fill=(15, 15, 15), font=f_sub)
-d.text((112, 92), '0.6', fill=(15, 15, 15), font=f_math)
-d.text((180, 92), '0.4', fill=(15, 15, 15), font=f_math)
-d.text((224, 52), ')', fill=(15, 15, 15), font=f_big)
-d.ellipse((248, 92, 252, 96), fill=(15, 15, 15))
-
-# Matrise med høye firkantparenteser B = [1 2 / 3 4]
-d.text((340, 74), 'B =', fill=(15, 15, 15), font=f_math)
-d.text((380, 52), '[', fill=(15, 15, 15), font=f_big)
-d.text((406, 62), '1', fill=(15, 15, 15), font=f_math)
-d.text((446, 62), '2', fill=(15, 15, 15), font=f_math)
-d.text((406, 92), '3', fill=(15, 15, 15), font=f_math)
-d.text((446, 92), '4', fill=(15, 15, 15), font=f_math)
-d.text((470, 52), ']', fill=(15, 15, 15), font=f_big)
-
-# 2. Inline stablede brøker inne i parenteser i vanlig tekstlinje
-d.text((24, 186), 'source with probabilities', fill=(15, 15, 15), font=f_text)
-d.text((274, 178), '(', fill=(15, 15, 15), font=f_med)
-fracs = [('1', '3'), ('1', '5'), ('2', '15')]
-fx = 290
-for idx_f, (num, den) in enumerate(fracs):
-    fw = 16 if len(den) == 1 else 24
-    nx = fx + (fw - (8 if len(num) == 1 else 16)) // 2
-    dx = fx + (fw - (8 if len(den) == 1 else 16)) // 2
-    d.text((nx, 177), num, fill=(15, 15, 15), font=f_frac)
-    d.rectangle((fx, 196, fx + fw, 198), fill=(15, 15, 15))
-    d.text((dx, 200), den, fill=(15, 15, 15), font=f_frac)
-    fx += fw + 3
-    if idx_f + 1 < len(fracs):
-        d.text((fx, 194), ',', fill=(15, 15, 15), font=f_text)
-        fx += 10
-d.text((fx, 178), ')', fill=(15, 15, 15), font=f_med)
-d.text((fx + 14, 186), '. Done.', fill=(15, 15, 15), font=f_text)
-
-img.save(r'{}')
-"#,
-        tmp_img.display()
-    );
-
-    let ok = std::process::Command::new("python")
-        .arg("-c")
-        .arg(&py_gen)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !ok {
-        return;
-    }
-
-    let out =
-        OcrEngine::recognize_file_with_mode(&tmp_img, OcrMode::AutoHybrid).expect("matrix ocr");
-    let _ = std::fs::remove_file(&tmp_img);
-
-    assert!(
-        out.text.contains(r"\begin{pmatrix}")
-            && out.text.contains("0.6")
-            && out.text.contains("0.4"),
-        "Mangler pmatrix for X = (...):\n{}",
-        out.text
-    );
-    assert!(
-        out.text.contains(r"\begin{bmatrix}")
-            && out.text.contains(r"1 & 2 \\ 3 & 4"),
-        "Mangler bmatrix for B = [...]:\n{}",
-        out.text
-    );
-    assert!(
-        out.text.contains(r"\frac{1}{3}")
-            && out.text.contains(r"\frac{1}{5}")
-            && out.text.contains(r"\frac{2}{15}"),
-        "Mangler inline-brøker (1/3, 1/5, 2/15):\n{}",
-        out.text
-    );
-    assert!(
-        out.text.contains("source with probabilities") && out.text.contains("Done."),
-        "Omgivende prosa rundt inline-brøkene skal bevares:\n{}",
-        out.text
-    );
-}
-
-#[test]
-fn test_ocr_inline_scripts_greek_lambda_and_norwegian_aa_e2e() {
-    use crate::ocr::{restore_norwegian_diacritics, OcrEngine, OcrMode};
-
-    // 1. Enhetstest: kontekstuell gjenoppretting av det 1-bokstavs norske ordet `å`
-    //    (rører ALDRI variabelen `A` eller engelsk `a`!)
-    let rapid = "2. Finn egenverdiene $λ_1$ og $λ_2$ til A.\n4. Bruk resultatene til a diagonalisere matrisen pa formen A = $PDP^{-1}$, og bruk dette til a regne ut $A^4$.";
-    let win = "2. Finn egenverdiene og til A.\n4. Bruk resultatene til å diagonalisere matrisen på formen A = PDP-1, og bruk dette til å regne ut A4.";
-    let restored = restore_norwegian_diacritics(rapid, win);
-    assert!(
-        restored.contains("til å diagonalisere")
-            && restored.contains("på formen")
-            && restored.contains("til å regne ut")
-            && restored.contains("til A.")
-            && restored.contains("formen A ="),
-        "Norsk `å` skal gjenopprettes kontekstuelt uten å røre variabelen `A`, fikk:\n{}",
-        restored
-    );
-
-    // 2. Live E2E på egenverdi-oppgave (matrise + A^{-1} + λ_1/λ_2 + PDP^{-1} + A^4 + norsk å/ø)
-    let tmp_img = std::env::temp_dir().join("test_ocr_eigenvalue_norwegian_e2e.png");
-    let py_gen = format!(
-        r#"
-from PIL import Image, ImageDraw, ImageFont
-
-f_sans = ImageFont.truetype(r'C:\Windows\Fonts\segoeui.ttf', 20)
-f_math = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 22, index=1)
-f_scr  = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 15, index=1)
-f_big  = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 56, index=1)
-
-img = Image.new('RGB', (780, 340), (252, 252, 252))
-d = ImageDraw.Draw(img)
-d.text((24, 14), 'Gitt matrisen:', fill=(20, 20, 20), font=f_sans)
-d.text((290, 68), 'A =', fill=(20, 20, 20), font=f_math)
-d.text((332, 46), '(', fill=(20, 20, 20), font=f_big)
-d.text((356, 56), '4', fill=(20, 20, 20), font=f_math)
-d.text((394, 56), '1', fill=(20, 20, 20), font=f_math)
-d.text((356, 86), '2', fill=(20, 20, 20), font=f_math)
-d.text((394, 86), '3', fill=(20, 20, 20), font=f_math)
-d.text((414, 46), ')', fill=(20, 20, 20), font=f_big)
-
-d.text((24, 150), 'Oppgaver:', fill=(20, 20, 20), font=f_sans)
-p1 = '1. Finn determinanten det(A) og inversmatrisen '
-d.text((24, 186), p1, fill=(20, 20, 20), font=f_sans)
-x1 = d.textbbox((24, 186), p1, font=f_sans)[2]
-d.text((x1, 184), 'A', fill=(20, 20, 20), font=f_math)
-x1a = d.textbbox((x1, 184), 'A', font=f_math)[2] + 1
-d.text((x1a, 179), '-1', fill=(20, 20, 20), font=f_scr)
-x1b = d.textbbox((x1a, 179), '-1', font=f_scr)[2] + 1
-d.text((x1b, 186), '.', fill=(20, 20, 20), font=f_sans)
-
-p2 = '2. Finn egenverdiene '
-d.text((24, 222), p2, fill=(20, 20, 20), font=f_sans)
-x2 = d.textbbox((24, 222), p2, font=f_sans)[2]
-d.text((x2, 220), 'λ', fill=(20, 20, 20), font=f_math)
-x2a = d.textbbox((x2, 220), 'λ', font=f_math)[2]
-d.text((x2a, 231), '1', fill=(20, 20, 20), font=f_scr)
-x2b = d.textbbox((x2a, 231), '1', font=f_scr)[2] + 6
-d.text((x2b, 222), 'og ', fill=(20, 20, 20), font=f_sans)
-x2c = d.textbbox((x2b, 222), 'og ', font=f_sans)[2]
-d.text((x2c, 220), 'λ', fill=(20, 20, 20), font=f_math)
-x2d = d.textbbox((x2c, 220), 'λ', font=f_math)[2]
-d.text((x2d, 231), '2', fill=(20, 20, 20), font=f_scr)
-x2e = d.textbbox((x2d, 231), '2', font=f_scr)[2] + 6
-d.text((x2e, 222), 'til A.', fill=(20, 20, 20), font=f_sans)
-
-p3 = '3. Bruk resultatene til å diagonalisere på formen A = PDP'
-d.text((24, 258), p3, fill=(20, 20, 20), font=f_sans)
-x3 = d.textbbox((24, 258), p3, font=f_sans)[2] + 1
-d.text((x3, 252), '-1', fill=(20, 20, 20), font=f_scr)
-x3a = d.textbbox((x3, 252), '-1', font=f_scr)[2] + 1
-p3b = ', og regne ut '
-d.text((x3a, 258), p3b, fill=(20, 20, 20), font=f_sans)
-x3b = d.textbbox((x3a, 258), p3b, font=f_sans)[2]
-d.text((x3b, 256), 'A', fill=(20, 20, 20), font=f_math)
-x3c = d.textbbox((x3b, 256), 'A', font=f_math)[2] + 1
-d.text((x3c, 251), '4', fill=(20, 20, 20), font=f_scr)
-x3d = d.textbbox((x3c, 251), '4', font=f_scr)[2] + 1
-d.text((x3d, 258), '.', fill=(20, 20, 20), font=f_sans)
-
-img.save(r'{}')
-"#,
-        tmp_img.display()
-    );
-
-    let ok = std::process::Command::new("python")
-        .arg("-c")
-        .arg(&py_gen)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !ok {
-        return;
-    }
-
-    let out =
-        OcrEngine::recognize_file_with_mode(&tmp_img, OcrMode::AutoHybrid).expect("eigen ocr");
-    let _ = std::fs::remove_file(&tmp_img);
-
-    assert!(
-        out.text.contains(r"\begin{pmatrix}") && out.text.contains(r"4 & 1 \\ 2 & 3"),
-        "Mangler pmatrix A = (4 1 / 2 3):\n{}",
-        out.text
-    );
-    assert!(
-        out.text.contains("$A^{-1}$") && out.text.contains("$A^4$"),
-        "Mangler hevet skrift A^{{-1}} / A^4:\n{}",
-        out.text
-    );
-    assert!(
-        out.text.contains("λ_1") && out.text.contains("λ_2") && !out.text.contains('入'),
-        "Mangler gresk λ_1 / λ_2 (eller lekket CJK '入'):\n{}",
-        out.text
-    );
-    assert!(
-        out.text.contains("til å diagonalisere") && out.text.contains("på formen"),
-        "Norsk 'å' skal bevares i hybrid 2D-fusjon:\n{}",
-        out.text
-    );
-}
-
-#[test]
-fn test_ocr_double_integral_nested_exponent_and_word_spacing_e2e() {
-    use crate::ocr::{restore_norwegian_diacritics, OcrEngine, OcrMode};
-
-    // 1. Enhetstest: gjenopprett sammenslått norsk ordpar ("Regnut" -> "Regn ut") + norske bokstaver fra WinOCR
-    let fixed = restore_norwegian_diacritics(
-        "Regnut dobbeltintegralet:\n1. Skisser integrasjonsomradet D i xy-planet.\n3. for a finne",
-        "Regn ut dobbeltintegralet:\n1. Skisser integrasjonsområdet D i cy-planet.\n3. for å finne",
-    );
-    assert!(
-        fixed.contains("Regn ut dobbeltintegralet:")
-            && fixed.contains("integrasjonsområdet")
-            && fixed.contains("xy-planet")
-            && fixed.contains("for å finne"),
-        "Ordpar og norske tegn skal gjenopprettes uten å ødelegge 'xy-planet', fikk:\n{}",
-        fixed
-    );
-
-    // 2. Live E2E på dobbeltintegral med grenser og eksponent: I = ∫_0^1 ∫_y^1 e^{x^2} dx dy
-    let tmp_img = std::env::temp_dir().join("test_ocr_double_integral_e2e.png");
-    let py_gen = format!(
-        r#"
-from PIL import Image, ImageDraw, ImageFont
-
-f_sans = ImageFont.truetype(r'C:\Windows\Fonts\segoeui.ttf', 20)
-f_math = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 22, index=1)
-f_lim  = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 14, index=1)
-f_sup  = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 15, index=1)
-f_sup2 = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 11, index=1)
-f_int  = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 48, index=1)
-
-img = Image.new('RGB', (740, 260), (252, 252, 252))
-d = ImageDraw.Draw(img)
-d.text((20, 14), 'Regn ut dobbeltintegralet:', fill=(20, 20, 20), font=f_sans)
-
-# I = ∫_0^1 ∫_y^1 e^{{x^2}} dx dy
-d.text((220, 88), 'I =', fill=(20, 20, 20), font=f_math)
-d.text((262, 68), '∫', fill=(20, 20, 20), font=f_int)
-d.text((284, 70), '1', fill=(20, 20, 20), font=f_lim)
-d.text((280, 114), '0', fill=(20, 20, 20), font=f_lim)
-
-d.text((308, 68), '∫', fill=(20, 20, 20), font=f_int)
-d.text((330, 70), '1', fill=(20, 20, 20), font=f_lim)
-d.text((326, 114), 'y', fill=(20, 20, 20), font=f_lim)
-
-d.text((352, 90), 'e', fill=(20, 20, 20), font=f_math)
-d.text((365, 81), 'x', fill=(20, 20, 20), font=f_sup)
-d.text((374, 75), '2', fill=(20, 20, 20), font=f_sup2)
-d.text((390, 90), 'dx dy', fill=(20, 20, 20), font=f_math)
-
-d.text((20, 168), 'Oppgaver:', fill=(20, 20, 20), font=f_sans)
-d.text((20, 204), '1. Regn ut integralet for å finne verdien av I.', fill=(20, 20, 20), font=f_sans)
-img.save(r'{}')
-"#,
-        tmp_img.display()
-    );
-
-    let ok = std::process::Command::new("python")
-        .arg("-c")
-        .arg(&py_gen)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !ok {
-        return;
-    }
-
-    let out = OcrEngine::recognize_file_with_mode(&tmp_img, OcrMode::AutoHybrid)
-        .expect("double integral ocr");
-    let _ = std::fs::remove_file(&tmp_img);
-
-    assert!(
-        out.text.contains(r"\int_{0}^{1}") && out.text.contains(r"\int_{y}^{1}"),
-        "Mangler begge integraltegn med grenser (0..1 og y..1):\n{}",
-        out.text
-    );
-    assert!(
-        out.text.contains("I =") && out.text.contains("dx") && out.text.contains("dy"),
-        "Mangler venstreside 'I =' eller differensialer 'dx dy':\n{}",
-        out.text
-    );
-    assert!(
-        out.text.contains("for å finne"),
-        "Norsk 'for å finne' skal bevares:\n{}",
-        out.text
-    );
-}
-
-#[test]
-fn test_ocr_multivariable_calculus_triple_contour_stokes_gauss_grad_e2e() {
-    use crate::math_render::parse_latex_math;
-    use crate::ocr::{restore_norwegian_diacritics, OcrEngine, OcrMode};
-
-    // 0. Enhetstest: 3-ords sammenslåing ("Eidet" -> "E i det"), "0og" -> "0 og", "Stokes'teorem" -> "Stokes' teorem",
-    //    "Cer" -> "C er" og "npekende" -> "n pekende"
-    let restored_3w = restore_norwegian_diacritics(
-        "Bruk Stokes'teorem\nder legemet Eidet forste oktanten (x ≥ 0, y ≥ 0, z ≥ 0)\nog Cer kurven, z = 0og planet:\norientert med normalvektoren npekende utover.",
-        "Bruk Stokes' teorem\nder legemet E i det første oktanten (c 2 0, y 2 0, z 2 0)\nog C er kurven, z = 0 og planet:\norientert med normalvektoren n pekende utover.",
-    );
-    assert!(
-        restored_3w.contains("Stokes' teorem")
-            && restored_3w.contains("E i det første oktanten")
-            && restored_3w.contains("(x ≥ 0, y ≥ 0, z ≥ 0)")
-            && restored_3w.contains("og C er kurven")
-            && restored_3w.contains("z = 0 og planet:")
-            && restored_3w.contains("normalvektoren n pekende utover."),
-        "3-ords mellomrom, genitiv-apostrof, 'n pekende' og '0 og' skal gjenopprettes uten å røre matteuttrykk, fikk:\n{}",
-        restored_3w
-    );
-
-    // 0b. Verifiser komplett støtte for ALLE matematiske greske symboler i LaTeX-parser og symboltabell
     let all_greek_cmds = [
         ("alpha", "α"), ("beta", "β"), ("gamma", "γ"), ("delta", "δ"), ("epsilon", "ϵ"),
         ("varepsilon", "ε"), ("zeta", "ζ"), ("eta", "η"), ("theta", "θ"), ("vartheta", "ϑ"),
@@ -2850,21 +1917,13 @@ fn test_ocr_multivariable_calculus_triple_contour_stokes_gauss_grad_e2e() {
     ];
     for (cmd, expected) in all_greek_cmds {
         assert_eq!(
-            crate::math_render::lookup_latex_symbol(cmd),
+            lookup_latex_symbol(cmd),
             Some(expected),
             "Mangler gresk LaTeX-symbol \\{}",
             cmd
         );
     }
-    let ast_flux = parse_latex_math(r"\Phi = \oiint_{S} \vec{F} \cdot d\vec{S}");
-    let dbg_flux = format!("{:?}", ast_flux);
-    assert!(
-        dbg_flux.contains("Φ") && dbg_flux.contains("∯"),
-        "Fluks-ligning skal parse Φ og ∯, fikk: {}",
-        dbg_flux
-    );
 
-    // 1. Verifiser at 2D-matteparseren støtter alle flerdimensjonale operatorer inkl. \iiint, \oint, \oiint, \oiiint
     let ast_gauss =
         parse_latex_math(r"\iiint_{E} (\nabla \cdot \vec{F}) \, dV = \oiint_{\partial E} \vec{F} \cdot d\vec{S}");
     let dbg_gauss = format!("{:?}", ast_gauss);
@@ -2873,149 +1932,58 @@ fn test_ocr_multivariable_calculus_triple_contour_stokes_gauss_grad_e2e() {
         "Matte-parser skal støtte \\iiint, \\oiint, \\nabla og \\partial, fikk: {}",
         dbg_gauss
     );
-    let ast_vol = parse_latex_math(r"\oiiint_{\Omega} \curl \vec{F} \, dV");
-    let dbg_vol = format!("{:?}", ast_vol);
+
+    let ast_flux = parse_latex_math(r"\Phi = \oiint_{S} \vec{F} \cdot d\vec{S}");
+    let dbg_flux = format!("{:?}", ast_flux);
     assert!(
-        dbg_vol.contains("∰") && dbg_vol.contains("curl"),
-        "Matte-parser skal støtte \\oiiint og \\curl, fikk: {}",
-        dbg_vol
+        dbg_flux.contains("Φ") && dbg_flux.contains("∯"),
+        "Fluks-ligning skal parse Φ og ∯, fikk: {}",
+        dbg_flux
+    );
+}
+
+#[test]
+fn test_ocr_strata_modes_thumbnail_and_live_e2e() {
+    use crate::ocr::{trim_outer_newlines_preserving_indent, OcrEngine, OcrMode};
+
+    // 1. Verifiser modus-metadata og innrykk-bevaring
+    assert_eq!(OcrMode::DocumentBeam.beam_size(), 4);
+    assert!(OcrMode::DocumentBeam.document_mode());
+    assert_eq!(OcrMode::DocumentFast.beam_size(), 1);
+    assert!(OcrMode::DocumentFast.document_mode());
+    assert_eq!(OcrMode::SingleLine.beam_size(), 4);
+    assert!(!OcrMode::SingleLine.document_mode());
+    assert_eq!(
+        trim_outer_newlines_preserving_indent("\n\n  Linje 1  \nLinje 2\n\n"),
+        "  Linje 1\nLinje 2"
     );
 
-    // 2. Live E2E OCR-tester for alle hovedformer i flerdimensjonal kalkulus
+    // 2. Lag testbilder (norsk flerlinje-tekst + enkeltlinje gresk) via Python/PIL
     let tmp = std::env::temp_dir();
-    let p_triple = tmp.join("test_mv_triple_e2e.png");
-    let p_gauss = tmp.join("test_mv_gauss_e2e.png");
-    let p_stokes = tmp.join("test_mv_stokes_e2e.png");
-    let p_green = tmp.join("test_mv_green_e2e.png");
-    let p_grad = tmp.join("test_mv_grad_e2e.png");
-    let p_greek = tmp.join("test_mv_greek_e2e.png");
+    let p_doc = tmp.join(format!("test_ocr_strata_doc_{}.png", std::process::id()));
+    let p_line = tmp.join(format!("test_ocr_strata_line_{}.png", std::process::id()));
+    let p_imp = tmp.join(format!("test_ocr_strata_imp_{}.png", std::process::id()));
+    let p_thumb = tmp.join(format!("test_ocr_strata_thumb_{}.raw", std::process::id()));
 
     let py_gen = format!(
         r#"
 from PIL import Image, ImageDraw, ImageFont
 
-f_big = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 60, index=1)
-f_txt = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 30, index=1)
-f_it  = ImageFont.truetype(r'C:\Windows\Fonts\cambriai.ttf', 30)
-f_lim = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 20, index=1)
-f_lim_it = ImageFont.truetype(r'C:\Windows\Fonts\cambriai.ttf', 20)
-f_hd  = ImageFont.truetype(r'C:\Windows\Fonts\segoeui.ttf', 24)
-
-def draw_vec_arrow(draw, x0, x1, y):
-    draw.line([(x0, y), (x1, y)], fill=0, width=2)
-    draw.line([(x1 - 5, y - 3), (x1, y)], fill=0, width=2)
-    draw.line([(x1 - 5, y + 3), (x1, y)], fill=0, width=2)
-
-def draw_frac(draw, cx, mid_y, num_str, den_str, fnt=f_lim):
-    nb = draw.textbbox((0, 0), num_str, font=fnt)
-    db = draw.textbbox((0, 0), den_str, font=fnt)
-    nw, nh = nb[2] - nb[0], nb[3] - nb[1]
-    dw, dh = db[2] - db[0], db[3] - db[1]
-    bw = max(nw, dw) + 10
-    draw.line([(cx - bw // 2, mid_y), (cx + bw // 2, mid_y)], fill=0, width=2)
-    draw.text((cx - nw // 2 - nb[0], mid_y - nh - 5 - nb[1]), num_str, fill=0, font=fnt)
-    draw.text((cx - dw // 2 - db[0], mid_y + 5 - db[1]), den_str, fill=0, font=fnt)
-
-y_op, y_tx = 86, 108
-
-# 1. Iterert trippelintegral
-im1 = Image.new('RGB', (980, 230), 'white')
-d = ImageDraw.Draw(im1)
-d.text((30, 18), 'Regn ut trippelintegralet:', fill=0, font=f_hd)
-d.text((55, y_tx), 'I', fill=0, font=f_it)
-d.text((78, y_tx), '=', fill=0, font=f_txt)
-d.text((112, y_op), '∫', fill=0, font=f_big)
-d.text((146, y_op - 10), '1', fill=0, font=f_lim)
-d.text((140, y_op + 58), '0', fill=0, font=f_lim)
-d.text((178, y_op), '∫', fill=0, font=f_big)
-d.text((212, y_op - 10), '1-x', fill=0, font=f_lim)
-d.text((206, y_op + 58), '0', fill=0, font=f_lim)
-d.text((264, y_op), '∫', fill=0, font=f_big)
-d.text((298, y_op - 10), '1-x-y', fill=0, font=f_lim)
-d.text((292, y_op + 58), '0', fill=0, font=f_lim)
-d.text((375, y_tx), 'f(x, y, z) dz dy dx', fill=0, font=f_it)
+f_txt = ImageFont.truetype(r'C:\Windows\Fonts\segoeui.ttf', 28)
+im1 = Image.new('RGB', (720, 160), 'white')
+d1 = ImageDraw.Draw(im1)
+d1.text((28, 22), 'Finn løsningen på oppgaven:', fill=15, font=f_txt)
+d1.text((28, 86), '1. Regn ut arealet av sirkelen.', fill=15, font=f_txt)
 im1.save(r'{}')
 
-# 2. Gauss' divergensteorem (trippelintegral + lukket flateintegral med ring)
-im2 = Image.new('RGB', (980, 230), 'white')
-d = ImageDraw.Draw(im2)
-d.text((30, 18), 'Gauss divergensteorem:', fill=0, font=f_hd)
-d.text((60, y_op), '∭', fill=0, font=f_big)
-d.text((88, y_op + 66), 'E', fill=0, font=f_lim_it)
-d.text((138, y_tx), '(∇ · F) dV  =', fill=0, font=f_txt)
-d.text((342, y_op), '∯', fill=0, font=f_big)
-d.text((356, y_op + 66), '∂E', fill=0, font=f_lim)
-d.text((406, y_tx), 'F · dS', fill=0, font=f_txt)
+f_math = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 32, index=1)
+im2 = Image.new('RGB', (384, 96), 'white')
+d2 = ImageDraw.Draw(im2)
+d2.text((70, 28), 'α + β = π', fill=15, font=f_math)
 im2.save(r'{}')
-
-# 3. Stokes' teorem (dobbeltintegral + ringet linjeintegral + vektorpiler)
-im3 = Image.new('RGB', (980, 230), 'white')
-d = ImageDraw.Draw(im3)
-d.text((30, 18), 'Stokes teorem:', fill=0, font=f_hd)
-d.text((60, y_op), '∬', fill=0, font=f_big)
-d.text((78, y_op + 66), 'S', fill=0, font=f_lim_it)
-d.text((120, y_tx), '(∇ × F) · dS  =', fill=0, font=f_txt)
-draw_vec_arrow(d, 184, 200, y_tx - 3)
-draw_vec_arrow(d, 253, 270, y_tx - 3)
-d.text((352, y_op), '∮', fill=0, font=f_big)
-d.text((360, y_op + 66), '∂S', fill=0, font=f_lim)
-d.text((402, y_tx), 'F · dr', fill=0, font=f_txt)
-draw_vec_arrow(d, 401, 418, y_tx - 3)
-draw_vec_arrow(d, 456, 470, y_tx + 3)
-im3.save(r'{}')
-
-# 4. Greens teorem (ringet linjeintegral + partielle brøker inni dobbeltintegral)
-im4 = Image.new('RGB', (980, 230), 'white')
-d = ImageDraw.Draw(im4)
-d.text((30, 18), 'Greens teorem:', fill=0, font=f_hd)
-d.text((60, y_op), '∮', fill=0, font=f_big)
-d.text((70, y_op + 66), 'C', fill=0, font=f_lim_it)
-d.text((104, y_tx), '(P dx + Q dy)  =', fill=0, font=f_txt)
-d.text((344, y_op), '∬', fill=0, font=f_big)
-d.text((362, y_op + 66), 'D', fill=0, font=f_lim_it)
-d.text((404, y_op + 4), '(', fill=0, font=f_big)
-draw_frac(d, 446, y_tx + 17, '∂Q', '∂x')
-d.text((476, y_tx), '-', fill=0, font=f_txt)
-draw_frac(d, 514, y_tx + 17, '∂P', '∂y')
-d.text((536, y_op + 4), ')', fill=0, font=f_big)
-d.text((564, y_tx), 'dA', fill=0, font=f_txt)
-im4.save(r'{}')
-
-# 5. Gradient, divergens, curl og Laplace-operator
-im5 = Image.new('RGB', (980, 340), 'white')
-d = ImageDraw.Draw(im5)
-d.text((40, 42), '∇f =', fill=0, font=f_txt)
-d.text((116, 20), '(', fill=0, font=f_big)
-draw_frac(d, 156, 58, '∂f', '∂x')
-d.text((178, 45), ',', fill=0, font=f_txt)
-draw_frac(d, 210, 58, '∂f', '∂y')
-d.text((232, 45), ',', fill=0, font=f_txt)
-draw_frac(d, 264, 58, '∂f', '∂z')
-d.text((284, 20), ')', fill=0, font=f_big)
-d.text((40, 128), 'div F = ∇ · F', fill=0, font=f_txt)
-d.text((40, 194), 'curl F = ∇ × F', fill=0, font=f_txt)
-d.text((40, 260), '∇', fill=0, font=f_txt)
-d.text((62, 250), '2', fill=0, font=f_lim)
-d.text((76, 260), 'f = Δf', fill=0, font=f_txt)
-im5.save(r'{}')
-
-# 6. Alle vanlige greske mattesymboler (små + store) samt Φ = ∯_S F · dS
-im6 = Image.new('RGB', (1080, 260), 'white')
-d = ImageDraw.Draw(im6)
-d.text((30, 24), 'α + β + γ + δ + ε + ζ + η + θ + λ + μ = π', fill=0, font=f_txt)
-d.text((30, 96), 'Γ + Δ + Θ + Λ + Ξ + Π + Σ + Φ + Ψ = Ω', fill=0, font=f_txt)
-d.text((30, 168), 'Φ =', fill=0, font=f_txt)
-d.text((92, 148), '∯', fill=0, font=f_big)
-d.text((112, 212), 'S', fill=0, font=f_lim_it)
-d.text((156, 168), 'F · dS', fill=0, font=f_txt)
-im6.save(r'{}')
 "#,
-        p_triple.display(),
-        p_gauss.display(),
-        p_stokes.display(),
-        p_green.display(),
-        p_grad.display(),
-        p_greek.display()
+        p_doc.display(),
+        p_line.display()
     );
 
     let ok = std::process::Command::new("python")
@@ -3024,101 +1992,57 @@ im6.save(r'{}')
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
-    if !ok {
-        return;
+    assert!(ok, "Kunne ikke generere testbilder med Python/PIL");
+
+    // 3. Test import_image_file + load_thumbnail_raw (uten win_ocr.exe!)
+    let (ow, oh) = OcrEngine::import_image_file(&p_doc, &p_imp, &p_thumb)
+        .expect("import_image_file skal fungere via ocr_strata_server.py");
+    assert_eq!((ow, oh), (720, 160));
+    let (tw, th, rgba) =
+        OcrEngine::load_thumbnail_raw(&p_thumb).expect("load_thumbnail_raw skal lese 80px thumbnail");
+    assert!(tw > 0 && tw <= 80 && th > 0 && th <= 80);
+    assert_eq!(rgba.len(), tw * th * 4);
+
+    // 4. Test varm OCR Strata daemon på alle 3 moduser (DocumentBeam, DocumentFast, SingleLine)
+    let out_beam = OcrEngine::recognize_file_with_mode(&p_doc, OcrMode::DocumentBeam)
+        .expect("OCR Strata DocumentBeam feilet");
+    println!(
+        "OCR Strata DocumentBeam ({}, {} ms):\n{}",
+        out_beam.engine_used, out_beam.elapsed_ms, out_beam.text
+    );
+    assert!(
+        out_beam.engine_used.starts_with("OCR Strata"),
+        "Forventet OCR Strata-motor, fikk: {}",
+        out_beam.engine_used
+    );
+    assert!(
+        out_beam.text.contains("Finn") && out_beam.text.contains("Regn ut"),
+        "Norsk flerlinje-OCR med OCR Strata ga uventet tekst:\n{}",
+        out_beam.text
+    );
+
+    let out_fast = OcrEngine::recognize_file_with_mode(&p_doc, OcrMode::DocumentFast)
+        .expect("OCR Strata DocumentFast feilet");
+    println!(
+        "OCR Strata DocumentFast ({}, {} ms):\n{}",
+        out_fast.engine_used, out_fast.elapsed_ms, out_fast.text
+    );
+    assert!(out_fast.engine_used.contains("greedy"));
+    assert!(!out_fast.text.trim().is_empty());
+
+    let out_single = OcrEngine::recognize_file_with_mode(&p_line, OcrMode::SingleLine)
+        .expect("OCR Strata SingleLine feilet");
+    println!(
+        "OCR Strata SingleLine ({}, {} ms):\n{}",
+        out_single.engine_used, out_single.elapsed_ms, out_single.text
+    );
+    assert!(
+        out_single.text.contains('α') || out_single.text.contains('β') || out_single.text.contains('π'),
+        "Forventet greske symboler fra OCR Strata SingleLine, fikk:\n{}",
+        out_single.text
+    );
+
+    for f in [&p_doc, &p_line, &p_imp, &p_thumb] {
+        let _ = std::fs::remove_file(f);
     }
-
-    let o_triple = OcrEngine::recognize_file_with_mode(&p_triple, OcrMode::AutoHybrid)
-        .expect("triple integral ocr");
-    let o_gauss = OcrEngine::recognize_file_with_mode(&p_gauss, OcrMode::AutoHybrid)
-        .expect("gauss divergence ocr");
-    let o_stokes = OcrEngine::recognize_file_with_mode(&p_stokes, OcrMode::AutoHybrid)
-        .expect("stokes theorem ocr");
-    let o_green = OcrEngine::recognize_file_with_mode(&p_green, OcrMode::AutoHybrid)
-        .expect("greens theorem ocr");
-    let o_grad = OcrEngine::recognize_file_with_mode(&p_grad, OcrMode::AutoHybrid)
-        .expect("gradient/div/curl/laplacian ocr");
-    let o_greek = OcrEngine::recognize_file_with_mode(&p_greek, OcrMode::AutoHybrid)
-        .expect("greek symbols ocr");
-
-    for p in [&p_triple, &p_gauss, &p_stokes, &p_green, &p_grad, &p_greek] {
-        let _ = std::fs::remove_file(p);
-    }
-
-    assert!(
-        o_triple.text.contains(r"\int_{0}^{1}")
-            && o_triple.text.contains(r"\int_{0}^{1-x}")
-            && o_triple.text.contains(r"\int_{0}^{1-x-y}")
-            && o_triple.text.contains("f(x, y, z)")
-            && o_triple.text.contains("dz")
-            && o_triple.text.contains("dy")
-            && o_triple.text.contains("dx"),
-        "Iterert trippelintegral feilet:\n{}",
-        o_triple.text
-    );
-
-    assert!(
-        o_gauss.text.contains(r"\iiint_{E}")
-            && o_gauss.text.contains(r"\nabla \cdot F")
-            && o_gauss.text.contains("dV")
-            && o_gauss.text.contains(r"\oiint_{\partial E}")
-            && o_gauss.text.contains(r"F \cdot dS"),
-        "Gauss' divergensteorem (trippelintegral + lukket flateintegral) feilet:\n{}",
-        o_gauss.text
-    );
-
-    assert!(
-        o_stokes.text.contains(r"\iint_{S}")
-            && o_stokes.text.contains(r"\nabla \times \vec{F}")
-            && o_stokes.text.contains(r"d\vec{S}")
-            && o_stokes.text.contains(r"\oint_{\partial S}")
-            && o_stokes.text.contains(r"\vec{F} \cdot d\vec{r}"),
-        "Stokes' teorem (flateintegral + ringet linjeintegral + vektorpiler) feilet:\n{}",
-        o_stokes.text
-    );
-
-    assert!(
-        o_green.text.contains(r"\oint_{C}")
-            && o_green.text.contains(r"\iint_{D}")
-            && o_green.text.contains(r"\frac{\partial Q}{\partial x}")
-            && o_green.text.contains(r"\frac{\partial P}{\partial y}")
-            && o_green.text.contains("dA"),
-        "Greens teorem (ringet linjeintegral + partielle brøker) feilet:\n{}",
-        o_green.text
-    );
-
-    assert!(
-        o_grad.text.contains(r"\nabla f")
-            && o_grad.text.contains(r"\frac{\partial f}{\partial x}")
-            && o_grad.text.contains(r"\frac{\partial f}{\partial y}")
-            && o_grad.text.contains(r"\frac{\partial f}{\partial z}")
-            && o_grad.text.contains("∇ · F")
-            && o_grad.text.contains("∇ × F")
-            && o_grad.text.contains("Δ"),
-        "Gradient / divergens / curl / Laplace feilet:\n{}",
-        o_grad.text
-    );
-
-    assert!(
-        o_greek.text.contains("α")
-            && o_greek.text.contains("β")
-            && o_greek.text.contains("γ")
-            && o_greek.text.contains("δ")
-            && o_greek.text.contains("θ")
-            && o_greek.text.contains("λ")
-            && o_greek.text.contains("μ")
-            && o_greek.text.contains("π")
-            && o_greek.text.contains("Γ")
-            && o_greek.text.contains("Δ")
-            && o_greek.text.contains("Θ")
-            && o_greek.text.contains("Λ")
-            && o_greek.text.contains("Ξ")
-            && o_greek.text.contains("Φ")
-            && o_greek.text.contains("Ψ")
-            && o_greek.text.contains("Ω")
-            && o_greek.text.contains(r"\Phi")
-            && o_greek.text.contains(r"\oiint_{S}"),
-        "Greske mattesymboler + Φ = ∯_S F · dS feilet:\n{}",
-        o_greek.text
-    );
 }

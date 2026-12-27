@@ -314,7 +314,7 @@ impl HfAssistantApp {
             max_tokens: 800,
             use_context: true,
             enable_ocr_paste: true,
-            ocr_mode: crate::ocr::OcrMode::AutoHybrid,
+            ocr_mode: crate::ocr::OcrMode::DocumentBeam,
             render_math: true,
             auto_evaluate_and_continue: true,
             attached_images: Vec::new(),
@@ -3703,31 +3703,29 @@ impl HfAssistantApp {
             ui.checkbox(
                 &mut self.enable_ocr_paste,
                 egui::RichText::new("Bilde-OCR").color(egui::Color32::WHITE),
+            )
+            .on_hover_text(
+                "Bruk integrert OCR Strata (2D ResNet-CNN + Transformer) for norsk/engelsk tekst, alle 55 greske symboler og 2D-matematikk.",
             );
             if self.enable_ocr_paste {
                 egui::ComboBox::from_id_source("ocr_mode_combo")
                     .selected_text(self.ocr_mode.label())
-                    .width(175.0)
+                    .width(185.0)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(
                             &mut self.ocr_mode,
-                            crate::ocr::OcrMode::AutoHybrid,
-                            "Auto (Hybrid)",
+                            crate::ocr::OcrMode::DocumentBeam,
+                            "OCR Strata (Dokument)",
                         );
                         ui.selectable_value(
                             &mut self.ocr_mode,
-                            crate::ocr::OcrMode::MathFormula,
-                            "Matte & Symboler (∑ ∫ √)",
+                            crate::ocr::OcrMode::DocumentFast,
+                            "OCR Strata (Hurtig)",
                         );
                         ui.selectable_value(
                             &mut self.ocr_mode,
-                            crate::ocr::OcrMode::WinOcrOnly,
-                            "Windows OCR (Rask/Norsk)",
-                        );
-                        ui.selectable_value(
-                            &mut self.ocr_mode,
-                            crate::ocr::OcrMode::RapidOcrOnly,
-                            "RapidOCR (Kode/Matte)",
+                            crate::ocr::OcrMode::SingleLine,
+                            "OCR Strata (Enkeltlinje)",
                         );
                     });
             }
@@ -4177,7 +4175,7 @@ impl HfAssistantApp {
                                             .on_hover_text(
                                                 img.ocr_engine
                                                     .as_deref()
-                                                    .unwrap_or("Hybrid OCR"),
+                                                    .unwrap_or("OCR Strata"),
                                             );
                                     }
                                 });
