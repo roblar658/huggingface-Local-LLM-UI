@@ -1951,6 +1951,93 @@ fn test_math_render_all_greek_and_multivariable_symbols() {
 }
 
 #[test]
+fn test_math_render_unwrapped_matrices_stray_ends_and_bare_integrals() {
+    use crate::math_render::{
+        has_latex_math, parse_latex_math, parse_message_blocks, strip_stray_end_envs, InlineSpan,
+        MathNode, MessageBlock,
+    };
+
+    // 1. Repeterte løse \end{pmatrix}-tagger skal strippes rent
+    let dirty = r"T = \begin{pmatrix} 7 & 4 \\ 0 & d \end{pmatrix} \end{pmatrix} \end{pmatrix} \end{pmatrix} dt";
+    let cleaned = strip_stray_end_envs(dirty);
+    assert_eq!(cleaned, r"T = \begin{pmatrix} 7 & 4 \\ 0 & d \end{pmatrix} dt");
+
+    // 2. Uinnpakket matriselinje med prefiks, suffiks og løse \end{pmatrix} skal bli DisplayMath (ikke rå tekst!)
+    let msg = format!(
+        "[Bilde]:\nGitt matrisefunksjonen:\n\nA(t) = \\begin{{pmatrix}} 2t & e^{{3t}} \\\\ \\cos(t) & \\frac{{1}}{{t+1}} \\end{{pmatrix}}\n\nBeregn det bestemte matriseintegralet fra $t = 0$ til $t = \\pi$:\n\n{}\n\nI = \\int_{{0}}^{{\\pi}} A(t) dt\n\nløs",
+        dirty
+    );
+    assert!(has_latex_math(&msg));
+    let blocks = parse_message_blocks(&msg);
+    let display_blocks: Vec<&str> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            MessageBlock::DisplayMath { raw_latex } => Some(raw_latex.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        display_blocks.len(),
+        3,
+        "Forventet 3 DisplayMath-blokker (matrisefunksjon, uinnpakket T-matrise, og uinnpakket integral), fikk: {:?}",
+        blocks
+    );
+    assert_eq!(
+        display_blocks[0],
+        r"A(t) = \begin{pmatrix} 2t & e^{3t} \\ \cos(t) & \frac{1}{t+1} \end{pmatrix}"
+    );
+    assert_eq!(
+        display_blocks[1],
+        r"T = \begin{pmatrix} 7 & 4 \\ 0 & d \end{pmatrix} dt"
+    );
+    assert_eq!(display_blocks[2], r"I = \int_{0}^{\pi} A(t) dt");
+
+    // 3. Verifiser AST for matrisefunksjonen med brøk, eksponent og trig-funksjon
+    let ast_mat = parse_latex_math(display_blocks[0]);
+    let dbg_mat = format!("{:?}", ast_mat);
+    assert!(
+        dbg_mat.contains("Matrix") && dbg_mat.contains("Frac") && dbg_mat.contains("cos"),
+        "AST for matrisefunksjon skal inneholde Matrix, Frac og cos, fikk: {}",
+        dbg_mat
+    );
+    if let MathNode::Row(items) = &ast_mat {
+        assert!(items.iter().any(|n| matches!(n, MathNode::Matrix { .. })));
+    } else {
+        panic!("Forventet Row med A(t) = Matrix, fikk: {:?}", ast_mat);
+    }
+
+    // 4. Uinnpakket matrise inne i en vanlig norsk prosasetning skal bli InlineMath (ikke hele linjen DisplayMath)
+    let inline_msg =
+        r"Gitt matrisen \begin{pmatrix} 4 & 1 \\ 2 & 3 \end{pmatrix} \end{pmatrix} skal vi finne determinanten.";
+    let inline_blocks = parse_message_blocks(inline_msg);
+    assert_eq!(inline_blocks.len(), 1);
+    match &inline_blocks[0] {
+        MessageBlock::Paragraph(spans) => {
+            assert!(
+                spans.iter().any(|sp| matches!(
+                    sp,
+                    InlineSpan::InlineMath { raw_latex } if raw_latex == r"\begin{pmatrix} 4 & 1 \\ 2 & 3 \end{pmatrix}"
+                )),
+                "Forventet ren InlineMath-matrise i prosasetning, fikk: {:?}",
+                spans
+            );
+        }
+        other => panic!("Forventet Paragraph med InlineMath, fikk: {:?}", other),
+    }
+
+    // 5. Negativ-tester: Windows-stier, kodeblokker og vanlig prosa skal IKKE bli DisplayMath
+    let safe_msg = "Se filen C:\\dev\\int_test\\frac_demo.rs\n\n```latex\nT = \\begin{pmatrix} 1 & 2 \\\\ 3 & 4 \\end{pmatrix}\n```\n\nBruk \\frac{1}{2} liter melk i oppskriften.";
+    let safe_blocks = parse_message_blocks(safe_msg);
+    assert!(
+        !safe_blocks
+            .iter()
+            .any(|b| matches!(b, MessageBlock::DisplayMath { .. })),
+        "Stier, kodeblokker og prosasetninger må ikke feiltolkes som DisplayMath: {:?}",
+        safe_blocks
+    );
+}
+
+#[test]
 fn test_ocr_strata_modes_thumbnail_and_live_e2e() {
     use crate::ocr::{trim_outer_newlines_preserving_indent, OcrEngine, OcrMode};
 

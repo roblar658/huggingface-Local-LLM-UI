@@ -144,7 +144,287 @@ const DISPLAY_ENVS: &[&str] = &[
     "multline*",
     "eqnarray",
     "eqnarray*",
+    "pmatrix",
+    "bmatrix",
+    "Bmatrix",
+    "vmatrix",
+    "Vmatrix",
+    "matrix",
+    "smallmatrix",
+    "cases",
+    "dcases",
+    "array",
 ];
+
+/// Fjerner løse/gjentatte `\end{...}`-tagger uten tilhørende åpen `\begin{...}`
+/// (f.eks. fra OCR-dekoderløkker som `\begin{pmatrix} ... \end{pmatrix} \end{pmatrix} ...`).
+pub fn strip_stray_end_envs(latex: &str) -> String {
+    if !latex.contains(r"\end{") {
+        return latex.to_string();
+    }
+    let mut out = String::with_capacity(latex.len());
+    let mut open_envs: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    let len = latex.len();
+    let mut skipped_any = false;
+
+    while i < len {
+        let rest = &latex[i..];
+        if rest.starts_with(r"\begin{") {
+            if let Some(cb) = rest[7..].find('}') {
+                let name = &rest[7..7 + cb];
+                let tag_len = 7 + cb + 1;
+                open_envs.push(name.to_string());
+                out.push_str(&rest[..tag_len]);
+                i += tag_len;
+                continue;
+            }
+        }
+        if rest.starts_with(r"\end{") {
+            if let Some(cb) = rest[5..].find('}') {
+                let name = &rest[5..5 + cb];
+                let tag_len = 5 + cb + 1;
+                if let Some(pos) = open_envs.iter().rposition(|e| e == name) {
+                    open_envs.truncate(pos);
+                    out.push_str(&rest[..tag_len]);
+                } else {
+                    skipped_any = true;
+                    // Unngå doble mellomrom der en løs `\end{...}` ble fjernet
+                    if out.ends_with(' ') && rest[tag_len..].starts_with(' ') {
+                        out.pop();
+                    }
+                }
+                i += tag_len;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if skipped_any {
+        out.trim().to_string()
+    } else {
+        out
+    }
+}
+
+/// Finner sluttposisjonen (relativt til `s`, som må starte med `\begin{<env_name>}`) rett etter
+/// matchende `\end{<env_name>}` (støtter nøstede miljøer) pluss eventuelle umiddelbart etterfølgende
+/// gjentatte løse `\end{<env_name>}` på samme linje.
+fn find_matching_env_end(s: &str, env_name: &str) -> Option<usize> {
+    let begin_tag = format!(r"\begin{{{}}}", env_name);
+    let end_tag = format!(r"\end{{{}}}", env_name);
+    if !s.starts_with(&begin_tag) {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut pos = begin_tag.len();
+    while pos < s.len() && depth > 0 {
+        let rest = &s[pos..];
+        if rest.starts_with(&begin_tag) {
+            depth += 1;
+            pos += begin_tag.len();
+        } else if rest.starts_with(&end_tag) {
+            depth -= 1;
+            pos += end_tag.len();
+        } else {
+            let ch = rest.chars().next().unwrap();
+            pos += ch.len_utf8();
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    // Sluk eventuelle direkte etterfølgende gjentatte løse `\end{<env_name>}` på samme linje
+    loop {
+        let rest = &s[pos..];
+        let ws_len = rest.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+        if rest[ws_len..].starts_with(&end_tag) {
+            pos += ws_len + end_tag.len();
+        } else {
+            break;
+        }
+    }
+    Some(pos)
+}
+
+fn is_known_math_word(word: &str) -> bool {
+    matches!(
+        word,
+        "sin"
+            | "cos"
+            | "tan"
+            | "cot"
+            | "sec"
+            | "csc"
+            | "arcsin"
+            | "arccos"
+            | "arctan"
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "coth"
+            | "ln"
+            | "log"
+            | "exp"
+            | "lim"
+            | "limsup"
+            | "liminf"
+            | "sup"
+            | "inf"
+            | "max"
+            | "min"
+            | "arg"
+            | "deg"
+            | "det"
+            | "dim"
+            | "gcd"
+            | "hom"
+            | "ker"
+            | "mod"
+            | "grad"
+            | "div"
+            | "curl"
+            | "rot"
+            | "dt"
+            | "dx"
+            | "dy"
+            | "dz"
+            | "du"
+            | "dv"
+            | "dr"
+            | "dS"
+            | "dV"
+            | "dA"
+            | "ds"
+            | "dT"
+    )
+}
+
+/// Returnerer `true` dersom et prefiks eller suffiks på en mattelinje ser ut som matematisk
+/// uttrykk (f.eks. `A(t) =`, `T =`, `dt`, `+ B = 0`, `,`) og IKKE vanlig prosasetning.
+fn is_math_equation_affix(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.contains('$')
+        || trimmed.contains(r"\(")
+        || trimmed.contains(r"\[")
+        || trimmed.contains('`')
+        || trimmed.contains("://")
+        || trimmed.contains(r":\")
+    {
+        return false;
+    }
+    // Tell vanlige prosa-ord (utenfor LaTeX-kommandoer som `\det`, `\vec`)
+    let mut prose_words = 0usize;
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '\\' {
+            i += 1;
+            while i < chars.len() && chars[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            continue;
+        }
+        if chars[i].is_alphabetic() {
+            let start = i;
+            while i < chars.len() && chars[i].is_alphabetic() {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let char_len = i - start;
+            if char_len >= 3 && !is_known_math_word(&word) {
+                prose_words += 1;
+                // Et langt vanlig ord (f.eks. «matrisen», «beregn») tyder på prosa
+                if char_len >= 5 || prose_words >= 2 {
+                    return false;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    prose_words == 0
+}
+
+/// Returnerer `true` dersom strengen inneholder en utvetydig 2D LaTeX-kommando utenfor tekst.
+fn contains_bare_latex_math_cmd(s: &str) -> bool {
+    if !s.contains('\\') {
+        return false;
+    }
+    const PREFIX_CMDS: &[&str] = &[
+        r"\frac{",
+        r"\dfrac{",
+        r"\tfrac{",
+        r"\cfrac{",
+        r"\sqrt{",
+        r"\sqrt[",
+        r"\binom{",
+        r"\vec{",
+        r"\overrightarrow{",
+        r"\hat{",
+        r"\overline{",
+        r"\left(",
+        r"\left[",
+        r"\left|",
+        r"\left\{",
+        r"\left\langle",
+    ];
+    if PREFIX_CMDS.iter().any(|c| s.contains(c)) {
+        return true;
+    }
+    const WORD_CMDS: &[&str] = &[
+        "int", "iint", "iiint", "iiiint", "oint", "oiint", "oiiint", "idotsint", "sum", "prod",
+        "lim",
+    ];
+    let bytes = s.as_bytes();
+    let mut idx = 0usize;
+    while let Some(rel) = s[idx..].find('\\') {
+        let abs = idx + rel;
+        let start = abs + 1;
+        let mut end = start;
+        while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+            end += 1;
+        }
+        if end > start {
+            let cmd = &s[start..end];
+            if WORD_CMDS.contains(&cmd) {
+                let next_ok = end >= bytes.len() || !bytes[end].is_ascii_alphabetic();
+                if next_ok {
+                    return true;
+                }
+            }
+        }
+        idx = end.max(abs + 1);
+    }
+    false
+}
+
+/// Sjekker om en enkelt frittstående linje (uten `$` / `\[`) er en ren uinnpakket LaTeX-ligning,
+/// f.eks. `I = \int_{0}^{\pi} A(t) dt`.
+fn is_standalone_bare_latex_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.starts_with('>')
+        || trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || trimmed.contains('$')
+        || trimmed.contains(r"\(")
+        || trimmed.contains(r"\[")
+        || trimmed.contains('`')
+        || trimmed.contains("://")
+        || trimmed.contains(r":\")
+    {
+        return false;
+    }
+    contains_bare_latex_math_cmd(trimmed) && is_math_equation_affix(trimmed)
+}
 
 /// Splitter en chat-melding i kodeblokker, display-matte (`$$...$$`, `\[...\]`, `\begin{align*}...`),
 /// overskrifter, skillelinjer og tekst-avsnitt med inline-matte (`$...$`, `\(...\)`).
@@ -216,7 +496,7 @@ pub fn parse_message_blocks(input: &str) -> Vec<MessageBlock> {
         if !escaped && rest.starts_with("$$") {
             let inner_start = i + 2;
             if let Some(end_rel) = find_unescaped_substr(&input[inner_start..], "$$") {
-                let raw_latex = input[inner_start..inner_start + end_rel].trim().to_string();
+                let raw_latex = strip_stray_end_envs(input[inner_start..inner_start + end_rel].trim());
                 if !raw_latex.is_empty() {
                     flush_text(&mut text_buf, &mut blocks);
                     blocks.push(MessageBlock::DisplayMath { raw_latex });
@@ -230,7 +510,7 @@ pub fn parse_message_blocks(input: &str) -> Vec<MessageBlock> {
         if rest.starts_with(r"\[") && !escaped {
             let inner_start = i + 2;
             if let Some(end_rel) = find_unescaped_substr(&input[inner_start..], r"\]") {
-                let raw_latex = input[inner_start..inner_start + end_rel].trim().to_string();
+                let raw_latex = strip_stray_end_envs(input[inner_start..inner_start + end_rel].trim());
                 if !raw_latex.is_empty() {
                     flush_text(&mut text_buf, &mut blocks);
                     blocks.push(MessageBlock::DisplayMath { raw_latex });
@@ -241,20 +521,90 @@ pub fn parse_message_blocks(input: &str) -> Vec<MessageBlock> {
         }
 
         // 4. Display math environment: \begin{equation|align|gather...} ... \end{...}
+        //    Matrise-/cases-miljøer blir DisplayMath når de står alene på linjestart (evt. med
+        //    kort mattesuffiks), men forblir inline hvis de står midt i vanlig norsk/engelsk prosa.
         if rest.starts_with(r"\begin{") && !escaped {
             if let Some(close_brace) = rest[7..].find('}') {
                 let env_name = &rest[7..7 + close_brace];
                 if DISPLAY_ENVS.contains(&env_name) {
-                    let end_tag = format!(r"\end{{{}}}", env_name);
-                    if let Some(end_rel) = rest.find(&end_tag) {
-                        let full_end = i + end_rel + end_tag.len();
-                        let raw_latex = input[i..full_end].trim().to_string();
-                        flush_text(&mut text_buf, &mut blocks);
-                        blocks.push(MessageBlock::DisplayMath { raw_latex });
-                        i = full_end;
-                        continue;
+                    let is_pure_display_env = matches!(
+                        env_name,
+                        "equation"
+                            | "equation*"
+                            | "align"
+                            | "align*"
+                            | "aligned"
+                            | "gather"
+                            | "gather*"
+                            | "multline"
+                            | "multline*"
+                            | "eqnarray"
+                            | "eqnarray*"
+                    );
+                    if let Some(end_rel) = find_matching_env_end(rest, env_name) {
+                        let mut full_end = i + end_rel;
+                        let after = &input[full_end..];
+                        let line_tail_len = after.find('\n').unwrap_or(after.len());
+                        let line_tail = &after[..line_tail_len];
+                        let cleaned_tail = strip_stray_end_envs(line_tail);
+                        let tail_is_math = is_math_equation_affix(&cleaned_tail);
+                        if is_pure_display_env || (at_line_start && tail_is_math) {
+                            if !cleaned_tail.trim().is_empty() && tail_is_math {
+                                full_end += line_tail_len;
+                            }
+                            let raw_latex = strip_stray_end_envs(input[i..full_end].trim());
+                            flush_text(&mut text_buf, &mut blocks);
+                            blocks.push(MessageBlock::DisplayMath { raw_latex });
+                            i = full_end;
+                            continue;
+                        }
                     }
                 }
+            }
+        }
+
+        // 4b. Uinnpakket mattelinje ved linjestart med prefiks før `\begin{...}` (f.eks. `A(t) = \begin{pmatrix}...\end{pmatrix}`
+        //     eller `T = \begin{pmatrix}...\end{pmatrix} \end{pmatrix} ... dt`)
+        if at_line_start {
+            let line_len = rest.find('\n').unwrap_or(rest.len());
+            let line_slice = &rest[..line_len];
+            if let Some(begin_rel) = line_slice.find(r"\begin{") {
+                if begin_rel > 0
+                    && !line_slice.contains('$')
+                    && !line_slice.contains(r"\(")
+                    && !line_slice.contains(r"\[")
+                    && !line_slice.contains('`')
+                {
+                    let prefix = &line_slice[..begin_rel];
+                    let from_begin = &rest[begin_rel..];
+                    if let Some(cb) = from_begin[7..].find('}') {
+                        let env_name = &from_begin[7..7 + cb];
+                        if DISPLAY_ENVS.contains(&env_name) && is_math_equation_affix(prefix) {
+                            if let Some(env_end_rel) = find_matching_env_end(from_begin, env_name) {
+                                let abs_env_end = i + begin_rel + env_end_rel;
+                                let after_env = &input[abs_env_end..];
+                                let tail_len = after_env.find('\n').unwrap_or(after_env.len());
+                                let tail_slice = &after_env[..tail_len];
+                                let cleaned_tail = strip_stray_end_envs(tail_slice);
+                                if is_math_equation_affix(&cleaned_tail) {
+                                    let full_end = abs_env_end + tail_len;
+                                    let raw_latex = strip_stray_end_envs(input[i..full_end].trim());
+                                    flush_text(&mut text_buf, &mut blocks);
+                                    blocks.push(MessageBlock::DisplayMath { raw_latex });
+                                    i = full_end;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if is_standalone_bare_latex_line(line_slice) {
+                // 4c. Frittstående uinnpakket LaTeX-ligning (f.eks. `I = \int_{0}^{\pi} A(t) dt`)
+                let raw_latex = strip_stray_end_envs(line_slice.trim());
+                flush_text(&mut text_buf, &mut blocks);
+                blocks.push(MessageBlock::DisplayMath { raw_latex });
+                i += line_len;
+                continue;
             }
         }
 
@@ -462,11 +812,29 @@ pub fn parse_inline_spans(s: &str) -> Vec<InlineSpan> {
             }
         }
 
+        // 1b. Uinnpakket inline LaTeX-miljø (\begin{pmatrix}...\end{pmatrix} midt i en setning)
+        if !escaped && rest.starts_with(r"\begin{") {
+            if let Some(cb) = rest[7..].find('}') {
+                let env_name = &rest[7..7 + cb];
+                if DISPLAY_ENVS.contains(&env_name) {
+                    if let Some(end_rel) = find_matching_env_end(rest, env_name) {
+                        let raw_latex = strip_stray_end_envs(rest[..end_rel].trim());
+                        if !raw_latex.is_empty() {
+                            flush(&mut buf, &mut spans);
+                            spans.push(InlineSpan::InlineMath { raw_latex });
+                            i += end_rel;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
         // 2. Inline math: \( ... \)
         if !escaped && rest.starts_with(r"\(") {
             let inner_start = i + 2;
             if let Some(end_rel) = find_unescaped_substr(&s[inner_start..], r"\)") {
-                let raw_latex = s[inner_start..inner_start + end_rel].trim().to_string();
+                let raw_latex = strip_stray_end_envs(s[inner_start..inner_start + end_rel].trim());
                 if !raw_latex.is_empty() {
                     flush(&mut buf, &mut spans);
                     spans.push(InlineSpan::InlineMath { raw_latex });
@@ -481,7 +849,7 @@ pub fn parse_inline_spans(s: &str) -> Vec<InlineSpan> {
             if let Some((inner, end_pos)) = try_match_inline_dollar(s, i) {
                 flush(&mut buf, &mut spans);
                 spans.push(InlineSpan::InlineMath {
-                    raw_latex: inner.trim().to_string(),
+                    raw_latex: strip_stray_end_envs(inner.trim()),
                 });
                 i = end_pos;
                 continue;
@@ -558,7 +926,7 @@ pub fn has_latex_math(msg: &str) -> bool {
     if msg.contains("$$") || msg.contains(r"\[") || msg.contains(r"\(") || msg.contains(r"\begin{") {
         return true;
     }
-    if msg.contains('$') {
+    if msg.contains('$') || contains_bare_latex_math_cmd(msg) {
         return parse_message_blocks(msg).iter().any(|b| match b {
             MessageBlock::DisplayMath { .. } => true,
             MessageBlock::Paragraph(sp) | MessageBlock::Heading { spans: sp, .. } => sp
@@ -2455,22 +2823,25 @@ fn measure_node_depth(
             let mut laid = Vec::with_capacity(items.len());
 
             for (idx, it) in items.iter().enumerate() {
-                // Subtilt oppreist funksjons-mellomrom (f.eks. `ln |x|`, `sin x`)
+                // Subtilt oppreist funksjons-mellomrom (f.eks. `ln |x|`, `sin x`),
+                // men IKKE før parenteser som i `cos(t)`, `sin(x)`, `det(A)`.
                 if idx > 0 {
                     if let MathNode::Text(prev_t) = &items[idx - 1] {
                         let is_fn = !prev_t.is_empty()
                             && prev_t.chars().all(|c| c.is_ascii_alphabetic());
-                        if is_fn
-                            && matches!(
-                                it,
-                                MathNode::Var(_)
-                                    | MathNode::Number(_)
-                                    | MathNode::Op { .. }
-                                    | MathNode::Frac { .. }
-                                    | MathNode::Sqrt { .. }
-                                    | MathNode::Scripts { .. }
-                            )
-                        {
+                        let next_needs_fn_space = match it {
+                            MathNode::Var(_)
+                            | MathNode::Number(_)
+                            | MathNode::Frac { .. }
+                            | MathNode::Sqrt { .. }
+                            | MathNode::Scripts { .. } => true,
+                            MathNode::Op { text, .. } => !matches!(
+                                text.as_str(),
+                                "(" | "[" | "{" | ")" | "]" | "}" | "," | ";" | ":" | "!" | "′"
+                            ),
+                            _ => false,
+                        };
+                        if is_fn && next_needs_fn_space {
                             x += font_size * 0.14;
                         }
                     }
@@ -2683,15 +3054,26 @@ fn measure_node_depth(
                     },
                 }
             } else {
-                // Side-plasserte hevet/senket skrift (f.eks. x², e^{-x²}, ∫_0^∞, a_{i,j})
+                // Side-plasserte hevet/senket skrift (f.eks. x², e^{-x²}, ∫_0^π, a_{i,j})
                 let is_big = matches!(**base, MathNode::BigOp { .. });
+                let integral_sub_tuck = match &**base {
+                    MathNode::BigOp { symbol, .. } if matches!(symbol.as_str(), "∫" | "∮") => {
+                        font_size * 0.15
+                    }
+                    MathNode::BigOp { symbol, .. }
+                        if matches!(symbol.as_str(), "∬" | "∭" | "⨌" | "∯" | "∰" | "∫⋯∫") =>
+                    {
+                        font_size * 0.08
+                    }
+                    _ => 0.0,
+                };
                 let script_x = m_base.width - if is_big { font_size * 0.06 } else { 0.0 };
 
                 let mut ascent = m_base.ascent;
                 let mut descent = m_base.descent;
                 let mut ink_ascent = m_base.ink_ascent;
                 let mut ink_descent = m_base.ink_descent;
-                let mut script_max_w = 0.0f32;
+                let mut max_right_x = m_base.width;
 
                 let sup_placed = m_sup.map(|p| {
                     let py = if is_big {
@@ -2699,10 +3081,11 @@ fn measure_node_depth(
                     } else {
                         -(m_base.ink_ascent * 0.62).max(font_size * 0.36) - p.ink_descent * 0.35
                     };
+                    let px = script_x + font_size * 0.04;
                     ascent = ascent.max(-py + p.ascent);
                     ink_ascent = ink_ascent.max(-py + p.ink_ascent);
-                    script_max_w = script_max_w.max(p.width);
-                    (Box::new(p), script_x + font_size * 0.04, py)
+                    max_right_x = max_right_x.max(px + p.width);
+                    (Box::new(p), px, py)
                 });
 
                 let sub_placed = m_sub.map(|s| {
@@ -2711,13 +3094,14 @@ fn measure_node_depth(
                     } else {
                         font_size * 0.24 + s.ink_ascent * 0.32
                     };
+                    let sx = (script_x - integral_sub_tuck).max(font_size * 0.12);
                     descent = descent.max(sy + s.descent);
                     ink_descent = ink_descent.max(sy + s.ink_descent);
-                    script_max_w = script_max_w.max(s.width);
-                    (Box::new(s), script_x, sy)
+                    max_right_x = max_right_x.max(sx + s.width);
+                    (Box::new(s), sx, sy)
                 });
 
-                let total_w = script_x + script_max_w + font_size * 0.06;
+                let total_w = max_right_x + font_size * 0.06;
                 Measured {
                     width: total_w,
                     ascent,
@@ -3990,6 +4374,7 @@ fn has_rich_math_or_code_markup(s: &str) -> bool {
         || s.contains("\n- ")
         || s.starts_with("- ")
         || s.contains("\n---")
+        || contains_bare_latex_math_cmd(s)
 }
 
 /// Rendrer en hel chat-melding i egui:

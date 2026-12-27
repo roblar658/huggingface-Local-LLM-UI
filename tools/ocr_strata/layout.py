@@ -132,6 +132,19 @@ def _split_tall_wide_bands(
     return out
 
 
+def _estimate_text_line_height(bands: List[Tuple[int, int]]) -> float:
+    """Estimate normal text-line height robustly even when >=50% of bands are tall 2D math."""
+    heights = [y1 - y0 + 1 for y0, y1 in bands]
+    if not heights:
+        return 24.0
+    sig = sorted(h for h in heights if h >= 8)
+    if not sig:
+        return max(10.0, float(np.median(heights)))
+    low_ref = float(np.percentile(sig, 25))
+    text_like = [h for h in sig if h <= low_ref * 1.45]
+    return max(10.0, float(np.median(text_like or sig)))
+
+
 def _merge_line_bands(
     raw_bands: List[Tuple[int, int]],
     mask: np.ndarray,
@@ -142,16 +155,11 @@ def _merge_line_bands(
         return [], 24.0
 
     img_w = mask.shape[1]
-    heights = [y1 - y0 + 1 for y0, y1 in raw_bands]
-    sig_heights = [h for h in heights if h >= 8]
-    base_h = float(np.median(sig_heights)) if sig_heights else float(np.median(heights))
-    base_h = max(10.0, base_h)
+    base_h = _estimate_text_line_height(raw_bands)
 
     # First separate any wide double-height text lines bridged by 1-2 blurry descender pixels
     clean_bands = _split_tall_wide_bands(raw_bands, mask, base_h)
-    heights2 = [y1 - y0 + 1 for y0, y1 in clean_bands if (y1 - y0 + 1) >= 8]
-    if heights2:
-        base_h = max(10.0, float(np.median(heights2)))
+    base_h = _estimate_text_line_height(clean_bands)
 
     merged: List[Tuple[int, int]] = [clean_bands[0]]
     for y0, y1 in clean_bands[1:]:
@@ -191,7 +199,7 @@ def _merge_line_bands(
         else:
             merged.append((y0, y1))
 
-    return merged, base_h
+    return merged, _estimate_text_line_height(merged)
 
 
 def _split_line_horizontally(
@@ -368,6 +376,18 @@ def segment_document_image(
         return [], norm_pil
 
     line_bands, base_h = _merge_line_bands(raw_bands, mask)
+
+    # Discard tiny edge-clipped text slivers at the very top/bottom border of a snip
+    if len(line_bands) > 1:
+        sliver_h = max(6, int(round(0.32 * base_h)))
+        filtered_bands = [
+            (y0, y1)
+            for (y0, y1) in line_bands
+            if not ((y0 <= 1 or y1 >= img_h - 2) and (y1 - y0 + 1) <= sliver_h)
+        ]
+        if filtered_bands:
+            line_bands = filtered_bands
+            base_h = _estimate_text_line_height(line_bands)
 
     # Determine paragraph gap threshold from vertical gaps between consecutive lines
     inter_gaps = [

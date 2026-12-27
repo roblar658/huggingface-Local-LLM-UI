@@ -154,6 +154,77 @@ def _looks_like_latex_formula(text: str) -> bool:
     return ("\\" in s) or ("^{" in s) or ("_{" in s)
 
 
+def _looks_like_display_env(text: str) -> bool:
+    s = text.strip()
+    if not s or "$" in s:
+        return False
+    return any(
+        tag in s
+        for tag in (
+            r"\begin{pmatrix}",
+            r"\begin{bmatrix}",
+            r"\begin{Bmatrix}",
+            r"\begin{vmatrix}",
+            r"\begin{Vmatrix}",
+            r"\begin{matrix}",
+            r"\begin{cases}",
+            r"\begin{align",
+            r"\begin{equation",
+        )
+    )
+
+
+def _build_decoder_guards(tokenizer: OCRTokenizer) -> Tuple[Dict[int, int], set]:
+    """Build structural LaTeX guards preventing unmatched `\\end{...}` repetition loops."""
+    t2i = tokenizer.token_to_id
+    end_to_begin: Dict[int, int] = {}
+    no_repeat: set = set()
+    structural = {r"\\", "&", r"\frac", r"\sqrt", r"\sum", r"\prod", r"\lim", r"\left", r"\right"}
+    for tok, tid in t2i.items():
+        if tok.startswith(r"\end{"):
+            b_tok = r"\begin{" + tok[5:]
+            if b_tok in t2i:
+                end_to_begin[tid] = t2i[b_tok]
+            no_repeat.add(tid)
+        elif tok.startswith(r"\begin{") or tok in structural:
+            no_repeat.add(tid)
+    return end_to_begin, no_repeat
+
+
+def _sanitize_ocr_latex(text: str) -> str:
+    """Strip unmatched stray `\\end{...}` tags if any slip through decoding."""
+    if r"\end{" not in text:
+        return text
+    out: List[str] = []
+    open_envs: List[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text.startswith(r"\begin{", i):
+            cb = text.find("}", i + 7)
+            if cb != -1:
+                open_envs.append(text[i + 7 : cb])
+                out.append(text[i : cb + 1])
+                i = cb + 1
+                continue
+        if text.startswith(r"\end{", i):
+            cb = text.find("}", i + 5)
+            if cb != -1:
+                name = text[i + 5 : cb]
+                if name in open_envs:
+                    idx = len(open_envs) - 1 - open_envs[::-1].index(name)
+                    del open_envs[idx:]
+                    out.append(text[i : cb + 1])
+                i = cb + 1
+                continue
+        out.append(text[i])
+        i += 1
+    cleaned = "".join(out)
+    while "  " in cleaned:
+        cleaned = cleaned.replace("  ", " ")
+    return cleaned.strip()
+
+
 @torch.no_grad()
 def infer_pil_image(
     model: StratifiedOCRModel,
@@ -186,19 +257,29 @@ def infer_pil_image(
 
     amp_enabled = device.type == "cuda"
     amp_dt = _amp_dtype(device)
+    end_to_begin, no_repeat = _build_decoder_guards(tokenizer)
     with torch.amp.autocast(device_type=device.type, dtype=amp_dt, enabled=amp_enabled):
         if beam_size > 1:
             seq_ids, aux = model.beam_search_decode(
-                tensor, bos_id=tokenizer.bos_id, eos_id=tokenizer.eos_id, beam_size=beam_size
+                tensor,
+                bos_id=tokenizer.bos_id,
+                eos_id=tokenizer.eos_id,
+                beam_size=beam_size,
+                end_to_begin_ids=end_to_begin,
+                no_repeat_ids=no_repeat,
             )
         else:
             ids_t, aux = model.greedy_decode(
-                tensor, bos_id=tokenizer.bos_id, eos_id=tokenizer.eos_id
+                tensor,
+                bos_id=tokenizer.bos_id,
+                eos_id=tokenizer.eos_id,
+                end_to_begin_ids=end_to_begin,
+                no_repeat_ids=no_repeat,
             )
             seq_ids = ids_t[0].cpu().tolist()
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    text = tokenizer.decode(seq_ids, stop_at_eos=True).strip()
+    text = _sanitize_ocr_latex(tokenizer.decode(seq_ids, stop_at_eos=True).strip())
     result: Dict[str, object] = {
         "text": text,
         "mode": "single",
@@ -286,13 +367,18 @@ def infer_document_image(
 
     amp_enabled = device.type == "cuda"
     amp_dt = _amp_dtype(device)
+    end_to_begin, no_repeat = _build_decoder_guards(tokenizer)
     chunk_results: List[Dict[str, object]] = []
 
     if beam_size <= 1:
         batch_t = torch.stack(tensors, dim=0).to(device)
         with torch.amp.autocast(device_type=device.type, dtype=amp_dt, enabled=amp_enabled):
             pred_ids, aux = model.greedy_decode(
-                batch_t, bos_id=tokenizer.bos_id, eos_id=tokenizer.eos_id
+                batch_t,
+                bos_id=tokenizer.bos_id,
+                eos_id=tokenizer.eos_id,
+                end_to_begin_ids=end_to_begin,
+                no_repeat_ids=no_repeat,
             )
         pred_ids_cpu = pred_ids.cpu().tolist()
         dom_preds = (
@@ -301,7 +387,7 @@ def infer_document_image(
             else None
         )
         for i, ch in enumerate(chunks):
-            txt = tokenizer.decode(pred_ids_cpu[i], stop_at_eos=True).strip()
+            txt = _sanitize_ocr_latex(tokenizer.decode(pred_ids_cpu[i], stop_at_eos=True).strip())
             entry: Dict[str, object] = {
                 "line_index": ch.line_index,
                 "paragraph_break_before": ch.paragraph_break_before,
@@ -320,8 +406,10 @@ def infer_document_image(
                     bos_id=tokenizer.bos_id,
                     eos_id=tokenizer.eos_id,
                     beam_size=beam_size,
+                    end_to_begin_ids=end_to_begin,
+                    no_repeat_ids=no_repeat,
                 )
-            txt = tokenizer.decode(seq_ids, stop_at_eos=True).strip()
+            txt = _sanitize_ocr_latex(tokenizer.decode(seq_ids, stop_at_eos=True).strip())
             entry = {
                 "line_index": ch.line_index,
                 "paragraph_break_before": ch.paragraph_break_before,
@@ -342,11 +430,13 @@ def infer_document_image(
         line_chunks = lines_map[l_idx]
         line_text = " ".join(str(c["text"]) for c in line_chunks if str(c["text"]).strip())
         # Wrap standalone centered 2D math formulas in $$...$$ for native 2D rendering in the UI
-        if (
-            len(line_chunks) == 1
-            and bool(line_chunks[0].get("is_display_math"))
-            and line_chunks[0].get("predicted_domain") == "math"
-            and _looks_like_latex_formula(line_text)
+        if len(line_chunks) == 1 and (
+            _looks_like_display_env(line_text)
+            or (
+                bool(line_chunks[0].get("is_display_math"))
+                and line_chunks[0].get("predicted_domain") == "math"
+                and _looks_like_latex_formula(line_text)
+            )
         ):
             line_text = f"$${line_text}$$"
         if l_idx > 0:

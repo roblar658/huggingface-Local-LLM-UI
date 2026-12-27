@@ -226,6 +226,8 @@ class StratifiedOCRModel(nn.Module):
         bos_id: int,
         eos_id: int,
         max_len: Optional[int] = None,
+        end_to_begin_ids: Optional[Dict[int, int]] = None,
+        no_repeat_ids: Optional[set] = None,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         """Fast batched greedy decoding with early stop once all items emit <EOS>."""
         self.eval()
@@ -236,8 +238,21 @@ class StratifiedOCRModel(nn.Module):
         finished = torch.zeros(bsz, dtype=torch.bool, device=images.device)
 
         for _ in range(max_steps - 1):
-            logits = self.decode_step(ys, memory)
-            next_tok = logits[:, -1, :].argmax(dim=-1)
+            step_logits = self.decode_step(ys, memory)[:, -1, :]
+            if end_to_begin_ids or no_repeat_ids:
+                step_logits = step_logits.clone()
+                ys_cpu = ys.cpu().tolist()
+                for b_idx in range(bsz):
+                    if bool(finished[b_idx]):
+                        continue
+                    seq = ys_cpu[b_idx]
+                    if end_to_begin_ids:
+                        for eid, bid in end_to_begin_ids.items():
+                            if seq.count(eid) >= seq.count(bid):
+                                step_logits[b_idx, eid] = -1e9
+                    if no_repeat_ids and len(seq) >= 3 and seq[-1] == seq[-2] and seq[-1] in no_repeat_ids:
+                        step_logits[b_idx, seq[-1]] = -1e9
+            next_tok = step_logits.argmax(dim=-1)
             next_tok = torch.where(finished, torch.full_like(next_tok, self.pad_id), next_tok)
             ys = torch.cat([ys, next_tok.unsqueeze(1)], dim=1)
             finished = finished | next_tok.eq(eos_id)
@@ -254,6 +269,8 @@ class StratifiedOCRModel(nn.Module):
         beam_size: int = 4,
         max_len: Optional[int] = None,
         length_penalty: float = 0.6,
+        end_to_begin_ids: Optional[Dict[int, int]] = None,
+        no_repeat_ids: Optional[set] = None,
     ) -> Tuple[List[int], Dict[str, torch.Tensor]]:
         """Beam search decoding for single-image inference (`image` shape: (1, 1, H, W))."""
         self.eval()
@@ -272,12 +289,21 @@ class StratifiedOCRModel(nn.Module):
             tgt = torch.tensor([b[1] for b in active], dtype=torch.long, device=image.device)
             mem_exp = memory.expand(len(active), -1, -1)
             log_probs = F.log_softmax(self.decode_step(tgt, mem_exp)[:, -1, :], dim=-1)
-            top_vals, top_ids = log_probs.topk(beam_size, dim=-1)
 
             for row_idx, (score, seq, _) in enumerate(active):
+                lp = log_probs[row_idx]
+                if end_to_begin_ids or no_repeat_ids:
+                    lp = lp.clone()
+                    if end_to_begin_ids:
+                        for eid, bid in end_to_begin_ids.items():
+                            if seq.count(eid) >= seq.count(bid):
+                                lp[eid] = -1e9
+                    if no_repeat_ids and len(seq) >= 3 and seq[-1] == seq[-2] and seq[-1] in no_repeat_ids:
+                        lp[seq[-1]] = -1e9
+                top_vals, top_ids = lp.topk(beam_size)
                 for k in range(beam_size):
-                    tok_id = int(top_ids[row_idx, k].item())
-                    new_score = score + float(top_vals[row_idx, k].item())
+                    tok_id = int(top_ids[k].item())
+                    new_score = score + float(top_vals[k].item())
                     candidates.append((new_score, seq + [tok_id], tok_id == eos_id))
 
             def _norm_score(item: Tuple[float, List[int], bool]) -> float:
