@@ -169,8 +169,15 @@ def _merge_line_bands(
         # Never merge two wide normal-height paragraph lines!
         both_wide_text = max(w_prev, w_curr) > 0.42 * img_w and min(ph, ch) >= 0.65 * base_h
 
-        # Case A: Tiny fragment (dot on i/å, vector arrow, fraction bar, limit) close to main line
-        is_tiny_frag = min(ph, ch) <= 0.50 * base_h and gap <= max(4, int(round(0.35 * base_h))) and overlap > 0.10
+        # Case A: Tiny fragment (dot on i/å, vector arrow, fraction bar, limit above/below tall integral) close to main line
+        is_tiny_frag = (
+            (
+                min(ph, ch) <= 0.50 * base_h
+                or (max(ph, ch) >= 1.45 * base_h and min(ph, ch) <= 0.68 * base_h)
+            )
+            and gap <= max(5, int(round(0.38 * base_h)))
+            and overlap > 0.10
+        )
         # Case B: Narrow stacked math expression (fraction numerator/bar/denominator or matrix rows)
         is_tight_math = (
             not both_wide_text
@@ -412,8 +419,19 @@ def segment_document_image(
         eff_target_w = int(round(min(target_chunk_w, line_based_target) / max(scale_for_h, 0.25)))
 
         sub_mask = mask[y0 : y1 + 1, x0 : x1 + 1]
-        if is_display_math and line_w <= int(eff_max_w * 1.25):
-            # Keep single centered display math expressions intact as a single 2D chunk
+        # Keep centered/tall display math equations intact (including wide Stokes/Gauss/4D-integral theorems up to ~640px)
+        # unless separated into distinct side-by-side equations by a huge empty horizontal column gap
+        keep_whole_math = False
+        if is_display_math and line_w <= max(int(eff_max_w * 2.4), 640):
+            col_runs = _find_true_runs(sub_mask.any(axis=0))
+            max_gap = max(
+                (col_runs[i + 1][0] - col_runs[i][1] - 1 for i in range(len(col_runs) - 1)),
+                default=0,
+            )
+            if line_w <= int(eff_max_w * 1.25) or max_gap < max(24, int(round(1.15 * base_h))):
+                keep_whole_math = True
+
+        if keep_whole_math:
             x_spans = [(x0, x1)]
         else:
             x_spans = _split_line_horizontally(

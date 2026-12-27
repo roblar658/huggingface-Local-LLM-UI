@@ -89,8 +89,8 @@ GREEK_NAMES: Dict[str, str] = {
 
 # Comprehensive mathematical Unicode symbols (relations, operators, logic, sets, calculus, geometry)
 MATH_UNICODE_SYMBOLS: Tuple[str, ...] = (
-    # Integrals & big operators
-    "∫", "∬", "∭", "∮", "∑", "∏", "√",
+    # Integrals (single, double, triple, quadruple, closed contour/surface/volume) & big operators
+    "∫", "∬", "∭", "⨌", "∮", "∯", "∰", "⋯", "∑", "∏", "√",
     # Calculus & analysis
     "∂", "∇", "∞", "∝",
     # Arithmetic & binary operators
@@ -114,9 +114,13 @@ LATEX_ATOMIC_TOKENS: Tuple[str, ...] = (
     r"\begin{vmatrix}",
     r"\end{vmatrix}",
     r"\overrightarrow",
+    r"\idotsint",
     r"\partial",
     r"\mathbf",
+    r"\iiiint",
+    r"\oiiint",
     r"\iiint",
+    r"\oiint",
     r"\infty",
     r"\nabla",
     r"\iint",

@@ -210,6 +210,7 @@ DEFAULT_FONT_SIZES: Tuple[int, ...] = (14, 18, 24, 30, 38)
 MATH_SUBCATEGORIES: Tuple[str, ...] = (
     "integral",
     "double_integral",
+    "vector_calculus",
     "matrix",
     "vector",
     "fraction",

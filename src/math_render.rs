@@ -1228,8 +1228,8 @@ impl LatexParser {
                     return Some(MathNode::Var(c.to_string()));
                 }
 
-                // Direkte Unicode store operatorer (`∫`, `∬`, `∭`, `∮`, `∯`, `∰`, `∑`, `∏`, `⋃`, `⋂`)
-                if matches!(c, '∫' | '∬' | '∭' | '∮' | '∯' | '∰' | '∑' | '∏' | '⋃' | '⋂') {
+                // Direkte Unicode store operatorer (`∫`, `∬`, `∭`, `⨌`, `∮`, `∯`, `∰`, `∑`, `∏`, `⋃`, `⋂`)
+                if matches!(c, '∫' | '∬' | '∭' | '⨌' | '∮' | '∯' | '∰' | '∑' | '∏' | '⋃' | '⋂') {
                     return Some(MathNode::BigOp {
                         symbol: c.to_string(),
                         prefer_limits: matches!(c, '∑' | '∏' | '⋃' | '⋂'),
@@ -1338,6 +1338,10 @@ impl LatexParser {
             }),
             "iiint" => Some(MathNode::BigOp {
                 symbol: "∭".to_string(),
+                prefer_limits: false,
+            }),
+            "iiiint" => Some(MathNode::BigOp {
+                symbol: "⨌".to_string(),
                 prefer_limits: false,
             }),
             "oint" => Some(MathNode::BigOp {
@@ -2391,7 +2395,7 @@ fn measure_node_depth(
         }
 
         MathNode::BigOp { symbol, .. } => {
-            let is_integral = matches!(symbol.as_str(), "∫" | "∬" | "∭" | "∮" | "∯" | "∰" | "∫⋯∫");
+            let is_integral = matches!(symbol.as_str(), "∫" | "∬" | "∭" | "⨌" | "∮" | "∯" | "∰" | "∫⋯∫");
             let op_scale = if display_mode {
                 if is_integral { 1.72 } else { 1.58 }
             } else {

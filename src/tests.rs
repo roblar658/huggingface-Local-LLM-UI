@@ -1940,6 +1940,14 @@ fn test_math_render_all_greek_and_multivariable_symbols() {
         "Fluks-ligning skal parse Φ og ∯, fikk: {}",
         dbg_flux
     );
+
+    let ast_quad = parse_latex_math(r"\iiiint_{V} f \, dV + \oiiint_{\Omega} g \, dV");
+    let dbg_quad = format!("{:?}", ast_quad);
+    assert!(
+        dbg_quad.contains("⨌") && dbg_quad.contains("∰"),
+        "Firedobbel- og lukket volumintegral skal parse ⨌ og ∰, fikk: {}",
+        dbg_quad
+    );
 }
 
 #[test]
