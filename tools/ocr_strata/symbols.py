@@ -9,7 +9,7 @@ from typing import Dict, Tuple
 LATIN_UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZÆØÅ"
 LATIN_LOWER = "abcdefghijklmnopqrstuvwxyzæøå"
 DIGITS = "0123456789"
-PUNCTUATION = ".,:;!?+-–=()[]/%'\"•*"
+PUNCTUATION = ".,:;!?+-–=()[]/%'\"•*_"
 
 # All 24 uppercase Greek letters (U+0391..U+03A9 excluding unused U+03A2)
 GREEK_UPPER: Tuple[str, ...] = (
@@ -145,4 +145,5 @@ LATEX_ATOMIC_TOKENS: Tuple[str, ...] = (
     r"\to",
     r"\\",
     r"\|",
+    "[COPY]",
 )

@@ -267,7 +267,15 @@ class OCRStrataRuntime:
             f"beam={beam_size}" if (document_mode and beam_size > 1)
             else ("greedy" if document_mode else f"linje, beam={beam_size}")
         )
-        res["engine"] = f"OCR Strata {v_grid}x{h_grid} ({dev_label}, {mode_label})"
+        n_tables = int(res.get("num_tables", 0) or 0)
+        n_boxes = int(res.get("num_boxes", 0) or 0)
+        struct_parts = []
+        if n_tables > 0:
+            struct_parts.append(f"{n_tables} tabell" if n_tables == 1 else f"{n_tables} tabeller")
+        if n_boxes > 0:
+            struct_parts.append(f"{n_boxes} rute" if n_boxes == 1 else f"{n_boxes} ruter")
+        struct_suffix = f", {', '.join(struct_parts)}" if struct_parts else ""
+        res["engine"] = f"OCR Strata {v_grid}x{h_grid} ({dev_label}, {mode_label}{struct_suffix})"
         res["checkpoint"] = str(self.checkpoint_path)
         return res
 
@@ -332,6 +340,8 @@ def run_daemon_server() -> None:
                     "domain": res.get("predicted_domain", "text"),
                     "num_lines": res.get("num_lines", 0),
                     "num_chunks": res.get("num_chunks", 0),
+                    "num_tables": res.get("num_tables", 0),
+                    "num_boxes": res.get("num_boxes", 0),
                 }
             sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
             sys.stdout.flush()

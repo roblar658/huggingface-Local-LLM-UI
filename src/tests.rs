@@ -2169,6 +2169,108 @@ im2.save(r'{}')
 }
 
 #[test]
+fn test_ocr_strata_iter7_ascii_table_and_renderer() {
+    use crate::math_render::{parse_message_blocks, MessageBlock};
+    use crate::ocr::{OcrEngine, OcrMode};
+
+    // 1. Verifiser at math_render gjenkjenner ASCII-tabeller og ASCII-ruter som egne AsciiBlock-er
+    let sample_msg = "Oversikt:\n\n+-----------+-------+-------+\n| Parameter | Verdi | Enhet |\n+===========+=======+=======+\n| λ         | 532   | nm    |\n+-----------+-------+-------+\n\n+--------------------+\n| Formel: \\frac{1}{2} |\n+--------------------+\n\n$$E = mc^{2}$$";
+    let blocks = parse_message_blocks(sample_msg);
+    let ascii_blocks: Vec<&str> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            MessageBlock::AsciiBlock(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ascii_blocks.len(),
+        2,
+        "Forventet 2 AsciiBlock-er (1 tabell + 1 rute), fikk: {:?}",
+        blocks
+    );
+    assert!(ascii_blocks[0].contains("+===========+"));
+    assert!(ascii_blocks[0].contains("| λ"));
+    assert!(ascii_blocks[1].contains(r"\frac{1}{2}"));
+    assert!(
+        blocks.iter().any(|b| matches!(b, MessageBlock::DisplayMath { raw_latex } if raw_latex == "E = mc^{2}")),
+        "DisplayMath etter ASCII-blokker må fremdeles parses riktig: {:?}",
+        blocks
+    );
+
+    // 2. Generer en ekte 3x3 tabell med greske symboler og overskrift, kjør live OCR Strata Iterasjon 7!
+    let p_tbl = std::env::temp_dir().join(format!(
+        "test_ocr_strata_iter7_tbl_{}.png",
+        std::process::id()
+    ));
+    let py_gen = format!(
+        r#"
+from PIL import Image, ImageDraw, ImageFont
+
+im = Image.new('RGB', (660, 270), (252, 252, 252))
+draw = ImageDraw.Draw(im)
+f_hdr = ImageFont.truetype(r'C:\Windows\Fonts\segoeuib.ttf', 22)
+f_cell = ImageFont.truetype(r'C:\Windows\Fonts\segoeui.ttf', 20)
+f_sym = ImageFont.truetype(r'C:\Windows\Fonts\cambria.ttc', 22, index=1)
+
+draw.text((30, 14), 'Oversikt over målinger:', fill=(18, 18, 18), font=f_hdr)
+
+xs = [30, 230, 420, 620]
+ys = [62, 114, 168, 222]
+for y in ys:
+    draw.line([(xs[0], y), (xs[-1], y)], fill=(150, 150, 150), width=2)
+for x in xs:
+    draw.line([(x, ys[0]), (x, ys[-1])], fill=(150, 150, 150), width=2)
+
+rows = [
+    ['Parameter', 'Verdi', 'Enhet'],
+    ['λ', '532', 'nm'],
+    ['θ', '45', 'deg'],
+]
+for r, row in enumerate(rows):
+    for c, txt in enumerate(row):
+        font = f_hdr if r == 0 else (f_sym if txt in ('λ', 'θ') else f_cell)
+        draw.text((xs[c] + 16, ys[r] + 14), txt, fill=(18, 18, 18), font=font)
+
+im.save(r'{}')
+"#,
+        p_tbl.display()
+    );
+
+    let ok = std::process::Command::new("python")
+        .arg("-c")
+        .arg(&py_gen)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    assert!(ok, "Kunne ikke generere tabell-testbilde med Python/PIL");
+
+    let out = OcrEngine::recognize_file_with_mode(&p_tbl, OcrMode::DocumentBeam)
+        .expect("OCR Strata Iterasjon 7 tabell-OCR feilet");
+    println!(
+        "OCR Strata Iterasjon 7 Tabell ({}, {} ms):\n{}",
+        out.engine_used, out.elapsed_ms, out.text
+    );
+    assert!(
+        out.engine_used.contains("tabell"),
+        "Forventet tabell-deteksjon i engine_used, fikk: {}",
+        out.engine_used
+    );
+    assert!(
+        out.text.contains("+---") && out.text.contains("+===") && out.text.contains('|'),
+        "Forventet ren ASCII-tabell med +---, +=== og |, fikk:\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("532") && out.text.contains("nm"),
+        "Forventet celleinnhold '532' og 'nm' i ASCII-tabellen, fikk:\n{}",
+        out.text
+    );
+
+    let _ = std::fs::remove_file(&p_tbl);
+}
+
+#[test]
 #[ignore]
 fn bench_gemma4_all_regimes() {
     use std::time::Instant;

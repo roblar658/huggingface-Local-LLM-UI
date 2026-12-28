@@ -117,6 +117,7 @@ pub fn install_math_fonts(ctx: &egui::Context) {
 #[derive(Debug, Clone, PartialEq)]
 pub enum MessageBlock {
     CodeBlock { lang: String, code: String },
+    AsciiBlock(String),
     DisplayMath { raw_latex: String },
     Heading { level: u8, spans: Vec<InlineSpan> },
     Rule,
@@ -405,6 +406,65 @@ fn contains_bare_latex_math_cmd(s: &str) -> bool {
     false
 }
 
+fn is_ascii_rule_line(trimmed: &str) -> bool {
+    let b = trimmed.as_bytes();
+    b.len() >= 3
+        && b[0] == b'+'
+        && b[b.len() - 1] == b'+'
+        && b[1..b.len() - 1]
+            .iter()
+            .all(|&c| c == b'-' || c == b'=' || c == b'+')
+        && b[1..b.len() - 1].iter().any(|&c| c == b'-' || c == b'=')
+}
+
+fn is_ascii_row_line(trimmed: &str) -> bool {
+    let b = trimmed.as_bytes();
+    b.len() >= 2 && b[0] == b'|' && b[b.len() - 1] == b'|'
+}
+
+/// Gjenkjenner en ren ASCII-tabell eller ASCII-rute ved linjestart (`+---+---+` / `| ... |` / `+===+===+`),
+/// f.eks. fra OCR Strata Iterasjon 7 eller LLM-svar, slik at den rendres i skarpt fastbredde-skrifttype
+/// med bevart kolonnejustering uten at LaTeX-/Markdown-parseren splitter cellene.
+fn extract_ascii_grid_block(s: &str) -> Option<(usize, String)> {
+    let mut pos = 0usize;
+    let mut saw_first_rule = false;
+    let mut row_count = 0usize;
+    let mut last_closing_rule_end = 0usize;
+
+    for raw_line in s.split_inclusive('\n') {
+        let trimmed = raw_line.trim();
+        if !saw_first_rule {
+            if !is_ascii_rule_line(trimmed) {
+                return None;
+            }
+            saw_first_rule = true;
+            pos += raw_line.len();
+            continue;
+        }
+        if is_ascii_rule_line(trimmed) {
+            pos += raw_line.len();
+            if row_count > 0 {
+                last_closing_rule_end = pos;
+            }
+        } else if is_ascii_row_line(trimmed) {
+            row_count += 1;
+            pos += raw_line.len();
+        } else {
+            break;
+        }
+    }
+
+    if row_count >= 1 && last_closing_rule_end > 0 {
+        let block = s[..last_closing_rule_end]
+            .trim_end_matches('\n')
+            .trim_end_matches('\r')
+            .to_string();
+        Some((last_closing_rule_end, block))
+    } else {
+        None
+    }
+}
+
 /// Sjekker om en enkelt frittstående linje (uten `$` / `\[`) er en ren uinnpakket LaTeX-ligning,
 /// f.eks. `I = \int_{0}^{\pi} A(t) dt`.
 fn is_standalone_bare_latex_line(line: &str) -> bool {
@@ -414,6 +474,8 @@ fn is_standalone_bare_latex_line(line: &str) -> bool {
         || trimmed.starts_with('>')
         || trimmed.starts_with("- ")
         || trimmed.starts_with("* ")
+        || trimmed.starts_with('|')
+        || trimmed.starts_with('+')
         || trimmed.contains('$')
         || trimmed.contains(r"\(")
         || trimmed.contains(r"\[")
@@ -487,6 +549,16 @@ pub fn parse_message_blocks(input: &str) -> Vec<MessageBlock> {
                     blocks.push(MessageBlock::CodeBlock { lang, code });
                     i = len;
                 }
+                continue;
+            }
+        }
+
+        // 1b. Ren ASCII-tabell eller ASCII-rute (+---+---+ / | ... | / +===+===+) ved linjestart
+        if at_line_start && rest.trim_start_matches(' ').starts_with('+') {
+            if let Some((consumed, ascii_block)) = extract_ascii_grid_block(rest) {
+                flush_text(&mut text_buf, &mut blocks);
+                blocks.push(MessageBlock::AsciiBlock(ascii_block));
+                i += consumed;
                 continue;
             }
         }
@@ -667,6 +739,14 @@ fn parse_code_blocks_only(input: &str) -> Vec<MessageBlock> {
                     blocks.push(MessageBlock::CodeBlock { lang, code });
                     i = len;
                 }
+                continue;
+            }
+        }
+        if at_line_start && rest.trim_start_matches(' ').starts_with('+') {
+            if let Some((consumed, ascii_block)) = extract_ascii_grid_block(rest) {
+                flush_raw(&mut text_buf, &mut blocks);
+                blocks.push(MessageBlock::AsciiBlock(ascii_block));
+                i += consumed;
                 continue;
             }
         }
@@ -946,6 +1026,7 @@ pub fn message_to_plain_text(msg: &str) -> String {
     for block in blocks {
         match block {
             MessageBlock::CodeBlock { code, .. } => parts.push(code),
+            MessageBlock::AsciiBlock(txt) => parts.push(txt),
             MessageBlock::DisplayMath { raw_latex } => parts.push(latex_to_unicode(&raw_latex)),
             MessageBlock::Heading { spans, .. } | MessageBlock::Paragraph(spans) => {
                 parts.push(spans_to_plain_text(&spans));
@@ -4361,6 +4442,67 @@ fn math_node_to_styled_unicode(node: &MathNode, style: MathStyle) -> String {
     }
 }
 
+fn render_ascii_block(
+    ui: &mut egui::Ui,
+    text: &str,
+    block_salt: usize,
+    is_streaming: bool,
+) {
+    let avail_w = ui.available_width().max(220.0);
+    let mono_size = (chat_body_font_size(ui) - 1.2).max(12.5);
+    let copy_id = ui.make_persistent_id(("ascii_copy_btn", block_salt));
+    let copied = was_recently_copied(ui.ctx(), copy_id);
+
+    let frame = egui::Frame::none()
+        .fill(Color32::from_rgb(20, 23, 30))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 64, 80)))
+        .rounding(egui::Rounding::same(6.0))
+        .inner_margin(egui::Margin::symmetric(10.0, 8.0));
+
+    frame.show(ui, |ui| {
+        ui.set_max_width(avail_w);
+        ui.horizontal(|ui| {
+            let label = if text.contains("+===") || text.lines().any(|l| l.matches('|').count() >= 3) {
+                "ASCII-tabell"
+            } else {
+                "ASCII-rute"
+            };
+            ui.label(
+                egui::RichText::new(label)
+                    .size(11.0)
+                    .color(Color32::from_rgb(156, 170, 194)),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let btn_txt = if copied { "✓ Kopiert" } else { "Kopier" };
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new(btn_txt).size(11.0))
+                            .frame(true),
+                    )
+                    .clicked()
+                {
+                    copy_with_feedback(ui.ctx(), copy_id, text.to_string());
+                }
+            });
+        });
+        ui.add_space(4.0);
+        egui::ScrollArea::horizontal()
+            .id_source(("ascii_scroll", block_salt))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(text)
+                            .family(FontFamily::Monospace)
+                            .size(mono_size)
+                            .color(Color32::from_rgb(232, 238, 248)),
+                    )
+                    .extend()
+                    .selectable(!is_streaming),
+                );
+            });
+    });
+}
+
 fn has_rich_math_or_code_markup(s: &str) -> bool {
     s.contains('$')
         || s.contains(r"\(")
@@ -4374,6 +4516,8 @@ fn has_rich_math_or_code_markup(s: &str) -> bool {
         || s.contains("\n- ")
         || s.starts_with("- ")
         || s.contains("\n---")
+        || s.contains("+--")
+        || s.contains("+==")
         || contains_bare_latex_math_cmd(s)
 }
 
@@ -4510,8 +4654,8 @@ fn render_chat_message_inner(
     let mut action: Option<ChatRenderAction> = None;
 
     if !render_math {
-        // Vis rå LaTeX, men gi likevel fullbredde kodeblokker med «Kopier kode» + «Kjør Python»-knapp!
-        if msg.contains("```") {
+        // Vis rå LaTeX, men gi likevel fullbredde kodeblokker og justerte ASCII-tabeller/-ruter!
+        if msg.contains("```") || msg.contains("+--") || msg.contains("+==") {
             let blocks = parse_code_blocks_only(msg);
             let last_idx = blocks.len().saturating_sub(1);
             for (b_idx, block) in blocks.into_iter().enumerate() {
@@ -4528,6 +4672,16 @@ fn render_chat_message_inner(
                         ) {
                             action = Some(a);
                         }
+                        ui.add_space(5.0);
+                    }
+                    MessageBlock::AsciiBlock(ascii_txt) => {
+                        ui.add_space(4.0);
+                        render_ascii_block(
+                            ui,
+                            &ascii_txt,
+                            msg_id.wrapping_mul(1009) ^ b_idx,
+                            is_streaming,
+                        );
                         ui.add_space(5.0);
                     }
                     MessageBlock::Paragraph(spans) => {
@@ -4613,6 +4767,17 @@ fn render_chat_message_inner(
                 if let Some(a) = render_code_block(ui, &lang, &code, block_salt, is_streaming) {
                     action = Some(a);
                 }
+                ui.add_space(6.0);
+                if is_last_block {
+                    if let Some(suf) = streaming_suffix {
+                        ui.label(egui::RichText::new(suf).color(Color32::from_rgb(255, 215, 0)));
+                    }
+                }
+            }
+
+            MessageBlock::AsciiBlock(ascii_txt) => {
+                ui.add_space(4.0);
+                render_ascii_block(ui, &ascii_txt, block_salt, is_streaming);
                 ui.add_space(6.0);
                 if is_last_block {
                     if let Some(suf) = streaming_suffix {

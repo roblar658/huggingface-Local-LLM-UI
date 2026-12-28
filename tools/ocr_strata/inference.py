@@ -9,14 +9,20 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 from PIL import Image
 
 from .config import FREE_FONT_FAMILIES, ModelConfig
-from .layout import LayoutChunk, segment_document_image
+from .layout import (
+    DocumentBlock,
+    LayoutChunk,
+    format_ascii_box,
+    format_ascii_table,
+    segment_document_regions,
+)
 from .model import StratifiedOCRModel
 from .tokenizer import OCRTokenizer
 
@@ -50,7 +56,7 @@ def load_checkpoint(
     device: Optional[torch.device] = None,
 ) -> Tuple[StratifiedOCRModel, OCRTokenizer, NormalizationStats, ModelConfig, Dict[str, object]]:
     device = device or get_device()
-    payload = torch.load(checkpoint_path, map_location=device, weights_only=False)
+    payload = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     raw_mcfg = dict(payload["model_config"])
     # Preserve backward compatibility when loading legacy stride_w=8 or 4x96 checkpoints
     raw_mcfg.setdefault("horizontal_stride", 8)
@@ -58,14 +64,18 @@ def load_checkpoint(
     model_cfg = ModelConfig(**raw_mcfg)
     tokenizer = OCRTokenizer(payload["token_to_id"])
     norm_stats = NormalizationStats(**payload["norm_stats"])
+    state_dict = payload["model_state_dict"]
+    del payload
     model = StratifiedOCRModel(
         vocab_size=len(tokenizer),
         pad_id=tokenizer.pad_id,
         config=model_cfg,
-    ).to(device)
-    model.load_state_dict(payload["model_state_dict"])
+    )
+    model.load_state_dict(state_dict)
+    del state_dict
+    model = model.to(device)
     model.eval()
-    return model, tokenizer, norm_stats, model_cfg, payload
+    return model, tokenizer, norm_stats, model_cfg, {}
 
 
 def preprocess_ocr_image(
@@ -312,29 +322,32 @@ def infer_document_image(
     auto_invert: bool = True,
     contrast_stretch: bool = True,
 ) -> Dict[str, object]:
-    """Run full multi-line / mixed text + 2D math document OCR on a screenshot."""
+    """Run full multi-line / mixed text + 2D math + ASCII table + ASCII box OCR on a screenshot."""
     t0 = time.perf_counter()
-    chunks: List[LayoutChunk]
-    chunks, _ = segment_document_image(
+    blocks: List[DocumentBlock]
+    blocks, _ = segment_document_regions(
         pil_image=pil_image,
         target_height=model_cfg.image_height,
         target_width=model_cfg.image_width,
         auto_invert=auto_invert,
         contrast_stretch=contrast_stretch,
     )
-    if not chunks:
+    if not blocks:
         return {
             "text": "",
             "mode": "document",
             "num_lines": 0,
             "num_chunks": 0,
+            "num_tables": 0,
+            "num_boxes": 0,
             "inference_ms": round((time.perf_counter() - t0) * 1000.0, 1),
             "device": str(device),
             "predicted_domain": "text",
         }
 
-    if len(chunks) == 1:
-        ch = chunks[0]
+    # Single plain-line, single-chunk screenshot: delegate cleanly
+    if len(blocks) == 1 and blocks[0].kind == "lines" and len(blocks[0].chunks) == 1:
+        ch = blocks[0].chunks[0]
         res = infer_pil_image(
             model=model,
             tokenizer=tokenizer,
@@ -348,10 +361,56 @@ def infer_document_image(
             contrast_stretch=False,
             upscale_small_text=(not ch.is_display_math_candidate),
         )
+        res["num_tables"] = 0
+        res["num_boxes"] = 0
         return res
 
+    # Flatten all LayoutChunks across lines, tables, and boxes while tracking provenance
+    flat_chunks: List[LayoutChunk] = []
+    block_chunk_refs: Dict[int, List[int]] = {}
+    table_cell_refs: Dict[Tuple[int, int, int], List[int]] = {}
+    num_tables = 0
+    num_boxes = 0
+
+    for b_idx, blk in enumerate(blocks):
+        if blk.kind == "table" and blk.table is not None:
+            num_tables += 1
+            for r_idx, row_cells in enumerate(blk.table.cell_chunks):
+                for c_idx, cell_chs in enumerate(row_cells):
+                    refs: List[int] = []
+                    for ch in cell_chs:
+                        refs.append(len(flat_chunks))
+                        flat_chunks.append(ch)
+                    table_cell_refs[(b_idx, r_idx, c_idx)] = refs
+        elif blk.kind == "box" and blk.box is not None:
+            num_boxes += 1
+            refs = []
+            for ch in blk.box.chunks:
+                refs.append(len(flat_chunks))
+                flat_chunks.append(ch)
+            block_chunk_refs[b_idx] = refs
+        else:
+            refs = []
+            for ch in blk.chunks:
+                refs.append(len(flat_chunks))
+                flat_chunks.append(ch)
+            block_chunk_refs[b_idx] = refs
+
+    if not flat_chunks:
+        return {
+            "text": "",
+            "mode": "document",
+            "num_lines": 0,
+            "num_chunks": 0,
+            "num_tables": num_tables,
+            "num_boxes": num_boxes,
+            "inference_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "device": str(device),
+            "predicted_domain": "text",
+        }
+
     tensors: List[torch.Tensor] = []
-    for ch in chunks:
+    for ch in flat_chunks:
         prep = preprocess_ocr_image(
             pil_image=ch.crop,
             target_height=model_cfg.image_height,
@@ -387,7 +446,7 @@ def infer_document_image(
             if "domain_logits" in aux
             else None
         )
-        for i, ch in enumerate(chunks):
+        for i, ch in enumerate(flat_chunks):
             txt = _sanitize_ocr_latex(tokenizer.decode(pred_ids_cpu[i], stop_at_eos=True).strip())
             entry: Dict[str, object] = {
                 "line_index": ch.line_index,
@@ -399,7 +458,7 @@ def infer_document_image(
                 entry["predicted_domain"] = ID_TO_DOMAIN.get(dom_preds[i], "text")
             chunk_results.append(entry)
     else:
-        for i, ch in enumerate(chunks):
+        for i, ch in enumerate(flat_chunks):
             t_in = tensors[i].unsqueeze(0).to(device)
             with torch.amp.autocast(device_type=device.type, dtype=amp_dt, enabled=amp_enabled):
                 seq_ids, aux = model.beam_search_decode(
@@ -422,31 +481,68 @@ def infer_document_image(
                 entry["predicted_domain"] = ID_TO_DOMAIN.get(dom_id, "text")
             chunk_results.append(entry)
 
-    lines_map: Dict[int, List[Dict[str, object]]] = {}
-    for cr in chunk_results:
-        lines_map.setdefault(int(cr["line_index"]), []).append(cr)
+    def _stitch_refs(indices: Sequence[int], wrap_display_math: bool = False) -> Tuple[str, int]:
+        lmap: Dict[int, List[Dict[str, object]]] = {}
+        for flat_i in indices:
+            cr = chunk_results[flat_i]
+            lmap.setdefault(int(cr["line_index"]), []).append(cr)
+        parts: List[str] = []
+        for idx_pos, l_idx in enumerate(sorted(lmap.keys())):
+            line_chunks = lmap[l_idx]
+            line_text = " ".join(str(c["text"]) for c in line_chunks if str(c["text"]).strip())
+            # Wrap standalone centered 2D math formulas in $$...$$ for native 2D rendering in the UI
+            if wrap_display_math and len(line_chunks) == 1 and (
+                _looks_like_display_env(line_text)
+                or (
+                    bool(line_chunks[0].get("is_display_math"))
+                    and line_chunks[0].get("predicted_domain") == "math"
+                    and _looks_like_latex_formula(line_text)
+                )
+            ):
+                line_text = f"$${line_text}$$"
+            if idx_pos > 0:
+                sep = "\n\n" if bool(line_chunks[0]["paragraph_break_before"]) else "\n"
+                parts.append(sep + line_text)
+            else:
+                parts.append(line_text)
+        return "".join(parts), len(lmap)
 
-    doc_parts: List[str] = []
-    for l_idx in sorted(lines_map.keys()):
-        line_chunks = lines_map[l_idx]
-        line_text = " ".join(str(c["text"]) for c in line_chunks if str(c["text"]).strip())
-        # Wrap standalone centered 2D math formulas in $$...$$ for native 2D rendering in the UI
-        if len(line_chunks) == 1 and (
-            _looks_like_display_env(line_text)
-            or (
-                bool(line_chunks[0].get("is_display_math"))
-                and line_chunks[0].get("predicted_domain") == "math"
-                and _looks_like_latex_formula(line_text)
+    doc_blocks_text: List[str] = []
+    total_lines = 0
+    for b_idx, blk in enumerate(blocks):
+        if blk.kind == "table" and blk.table is not None:
+            grid: List[List[str]] = []
+            for r_idx in range(blk.table.n_rows):
+                row_vals: List[str] = []
+                for c_idx in range(blk.table.n_cols):
+                    cell_txt, _ = _stitch_refs(
+                        table_cell_refs.get((b_idx, r_idx, c_idx), []),
+                        wrap_display_math=False,
+                    )
+                    row_vals.append(cell_txt)
+                grid.append(row_vals)
+            tbl_ascii = format_ascii_table(grid, has_header=blk.table.has_header)
+            if tbl_ascii:
+                doc_blocks_text.append(tbl_ascii)
+                total_lines += blk.table.n_rows
+        elif blk.kind == "box" and blk.box is not None:
+            inner_txt, n_ln = _stitch_refs(
+                block_chunk_refs.get(b_idx, []),
+                wrap_display_math=False,
             )
-        ):
-            line_text = f"$${line_text}$$"
-        if l_idx > 0:
-            sep = "\n\n" if bool(line_chunks[0]["paragraph_break_before"]) else "\n"
-            doc_parts.append(sep + line_text)
+            if inner_txt.strip():
+                doc_blocks_text.append(format_ascii_box(inner_txt))
+                total_lines += max(1, n_ln)
         else:
-            doc_parts.append(line_text)
+            lines_txt, n_ln = _stitch_refs(
+                block_chunk_refs.get(b_idx, []),
+                wrap_display_math=True,
+            )
+            if lines_txt.strip():
+                doc_blocks_text.append(lines_txt)
+                total_lines += n_ln
 
-    full_text = "".join(doc_parts).strip()
+    full_text = "\n\n".join(doc_blocks_text).strip()
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     doms = sorted(
         {str(c["predicted_domain"]) for c in chunk_results if "predicted_domain" in c}
@@ -456,8 +552,10 @@ def infer_document_image(
     return {
         "text": full_text,
         "mode": "document",
-        "num_lines": len(lines_map),
+        "num_lines": total_lines,
         "num_chunks": len(chunk_results),
+        "num_tables": num_tables,
+        "num_boxes": num_boxes,
         "inference_ms": round(elapsed_ms, 1),
         "device": str(device),
         "predicted_domain": dom_summary,

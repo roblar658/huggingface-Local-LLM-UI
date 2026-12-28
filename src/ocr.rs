@@ -12,12 +12,12 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// OCR-modus for den integrerte `ocr_strata_trainer`-modellen (2D ResNet-CNN + Transformer).
+/// OCR-modus for den integrerte `ocr_strata_trainer`-modellen (2D ResNet-CNN + Transformer, Iterasjon 7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OcrMode {
-    /// Flerlinje dokument-OCR (layoutsegmentering + 2D-matematikk + beam search, beam=4) — høyest kvalitet.
+    /// Flerlinje dokument-OCR (linjer, 2D-matematikk, ASCII-tabeller, ASCII-ruter og beam search, beam=4) — høyest kvalitet.
     DocumentBeam,
-    /// Rask flerlinje dokument-OCR (batched greedy dekoding, beam=1 — ~0,3s på GPU).
+    /// Rask flerlinje dokument-OCR (linjer, ASCII-tabeller/-ruter og batched greedy dekoding, beam=1).
     DocumentFast,
     /// Enkeltlinje / enkeltformel direkte til 384×96-modellen uten linjesplitting (beam=4).
     SingleLine,
@@ -319,10 +319,19 @@ impl OcrEngine {
     }
 
     fn execute_python(args: &[&std::ffi::OsStr]) -> Result<std::process::Output> {
+        let mut last_out: Option<std::process::Output> = None;
         for py_bin in Self::python_candidates() {
             if let Ok(out) = Self::new_cmd(&py_bin).args(args).output() {
-                return Ok(out);
+                if out.status.success() {
+                    return Ok(out);
+                }
+                if last_out.is_none() || !out.stderr.is_empty() {
+                    last_out = Some(out);
+                }
             }
+        }
+        if let Some(out) = last_out {
+            return Ok(out);
         }
         Err(anyhow!("Kunne ikke starte Python for OCR Strata"))
     }
