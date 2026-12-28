@@ -283,14 +283,15 @@ class ModelConfig:
     image_width: int = 384
     d_model: int = 256
     nhead: int = 8
-    num_encoder_layers: int = 2
-    num_decoder_layers: int = 3
-    dim_feedforward: int = 512
+    num_encoder_layers: int = 3
+    num_decoder_layers: int = 4
+    dim_feedforward: int = 1024
     dropout: float = 0.1
     max_seq_len: int = 80
     use_aux_heads: bool = True  # Auxiliary heads for domain & style (bold/italic/underline)
     num_fonts: int = len(FREE_FONT_FAMILIES)
-    horizontal_stride: int = 4  # 4 -> 4x96 (384 visual tokens, sharp ll/nn/mm/i separation); 8 -> legacy 6x48
+    horizontal_stride: int = 4  # 4 -> 96 horizontal cols (sharp ll/nn/mm/i separation); 8 -> legacy 48 cols
+    vertical_grid: int = 6      # 6 -> 6x96 (576 tokens, 16px/row for 3x3 matrices & nested fractions); 4 -> legacy 4x96
 
 
 @dataclass
@@ -310,6 +311,8 @@ class TrainConfig:
     num_workers: int = 0  # Windows-safe default; RAM preloading removes disk I/O bottleneck
     preload_to_ram: bool = True
     use_amp: bool = True
+    use_ema: bool = True
+    ema_decay: float = 0.996
     adaptive_strata_reweighting: bool = True
     adaptive_reweight_alpha: float = 0.4
     seed: int = 42

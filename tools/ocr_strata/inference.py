@@ -52,8 +52,9 @@ def load_checkpoint(
     device = device or get_device()
     payload = torch.load(checkpoint_path, map_location=device, weights_only=False)
     raw_mcfg = dict(payload["model_config"])
-    # Preserve backward compatibility when loading legacy stride_w=8 checkpoints
+    # Preserve backward compatibility when loading legacy stride_w=8 or 4x96 checkpoints
     raw_mcfg.setdefault("horizontal_stride", 8)
+    raw_mcfg.setdefault("vertical_grid", 6 if raw_mcfg["horizontal_stride"] == 8 else 4)
     model_cfg = ModelConfig(**raw_mcfg)
     tokenizer = OCRTokenizer(payload["token_to_id"])
     norm_stats = NormalizationStats(**payload["norm_stats"])

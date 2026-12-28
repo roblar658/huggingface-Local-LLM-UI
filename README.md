@@ -1,6 +1,6 @@
 # Hugging Face Local Assistant
 
-En Windows-applikasjon i Rust for utforsking, nedlasting og lokal kjøring av moderne GGUF-språkmodeller — inkludert **Google Gemma 4** (E2B, E4B, 12B, 26B-A4B MoE og 31B), **Gemma 3**, **Qwen 3 / 3.5**, **DeepSeek-R1**, **Llama 3.2/3.1** og **Phi-4** — med en egenutviklet hybrid GPU- og CPU-inferensmotor (19 CUDA Driver API PTX-kjerner med pinned async DMA og AVX2/FMA SIMD), minnekartlegging, Prefix KV-Cache gjenbruk og dynamisk ressursstyring.
+En Windows-applikasjon i Rust for utforsking, nedlasting og lokal kjøring av moderne GGUF-språkmodeller — inkludert **Google Gemma 4** (E2B, E4B, 12B, 26B-A4B MoE og 31B), **Gemma 3**, **Qwen 3 / 3.5**, **DeepSeek-R1**, **Llama 3.2/3.1** og **Phi-4** — med en egenutviklet hybrid GPU- og CPU-inferensmotor (70 CUDA Driver API PTX-kjerner med DP4A `Q8_1`, CUDA Graphs, Parallell Split-FFN, GPU MoE, GPU Top-K hurtigsampling og 4-raders AVX2/FMA/F16C SIMD), minnekartlegging, Prefix KV-Cache gjenbruk og dynamisk ressursstyring.
 
 <img width="959" height="562" alt="image" src="https://github.com/user-attachments/assets/ef508b6a-1fc8-4662-aa68-fac10bbd8838" />
 <img width="959" height="562" alt="image" src="https://github.com/user-attachments/assets/d56d255f-6054-45f5-85de-0c00027449f0" />
@@ -39,11 +39,11 @@ Applikasjonen tilbyr et komplett miljø for å finne, vurdere og kjøre åpne sp
 - **Modellspesifikk tokenizer-oppløsning + innebygd GGUF-fallback**: Leser `general.base_model.0.repo_url` og `general.architecture` direkte fra GGUF-headeren og lagrer hver modells tokenizer separat under `models/tokenizers/`. Ved frakoblet bruk bygges en komplett tokenizer automatisk direkte fra GGUF-filens innebygde ordliste!
 
 ### 4. Egenutviklet GPU- og CPU-inferensmotor
-- **Direkte GPU-akselerasjon via CUDA Driver API (`nvcuda.dll`), Pinned Async DMA og 19 PTX-kjerner**:
-  - 32-lane warp-kooperative, coalesced PTX-kjerner for `Q4_K`, `Q6_K`, `Q5_K`, `Q3_K`, `Q2_K`, `IQ4_XS`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ4_NL`, `MXFP4`, `F16`, `BF16`, `F32` samt fusjonerte `swiglu_f32`, `geglu_f32` og `geglu_split_f32` (for Gemma 4 dense og MoE).
-  - Dedikert ikke-blokkerende CUDA-stream med page-locked pinned host-buffere (`cuMemHostAlloc` + `cuMemcpy*Async`) og skalert GPU-grid (opptil 1024 blokker) for maksimal utskriftshastighet (`tok/s`).
-  - Smart VRAM-allokering (opptil 80 % VRAM med ~1,1 GB sikkerhetsmargin) slik at bl.a. **Gemma 4 E2B** og **Gemma 4 E4B** kjører 100 % på 8 GB GPU, og **Gemma 4 26B-A4B MoE** prioriterer alle 30 attention- og delte MLP-lag i VRAM.
-- **Ekte AVX2 + FMA CPU-kjerner**: Full SIMD-vektorisering for `Q4_K`, `Q6_K`, `Q5_K`, `IQ4_XS`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ4_NL`, `MXFP4`, `RMSNorm` og vektoraddisjon.
+- **Direkte GPU-akselerasjon via CUDA Driver API (`nvcuda.dll`), CUDA Graphs, Pinned Async DMA og 70 PTX-kjerner**:
+  - Super-fusjonerte 32-lane warp-kooperative `__dp4a` `Q8_1`-kjerner (`Q4_0`, `Q4_K`, `Q6_K`, `Q5_K`, `Q5_1`, `Q5_0`, `Q4_1`, `Q8_0`, `MXFP4`, `IQ4_XS`, m.fl.), 1-kall CUDA Graph-avspilling, null-sync GPU MoE, GPU-resident PLE, `CUevent`-overlappet **Parallell Split-FFN** (GPU+CPU samtidig på alle Dense-lag), rad-delt output-hode og 1-rundturs GPU Top-K hurtigsampling.
+  - Dedikert ikke-blokkerende CUDA-stream med page-locked pinned host-buffere (`cuMemHostAlloc` + `cuMemcpy*Async`) og skalert GPU-grid for maksimal utskriftshastighet (`tok/s`).
+  - Smart VRAM-allokering (opptil 80 % VRAM med trygg sikkerhetsmargin) slik at bl.a. **Gemma 4 E2B**, **E4B** og **12B QAT Q4_0** kjører 100 % på 8 GB GPU med CUDA Graphs, og **Gemma 4 26B-A4B MoE** fordeler eksperter jevnt over alle 30 lag med GPU+CPU-overlapp.
+- **Ekte 4-raders AVX2 + FMA + F16C CPU-kjerner og FP16 KV-cache**: Full SIMD-vektorisering for alle kvantiseringsformater, 4-veis/2-veis FP16 GQA-attention, forhåndsberegnet AVX2 RoPE og lat FP16 KV-cache (halvert RAM-forbruk uten OOM på 16 GB RAM).
 - **Prefix KV-Cache Gjenbruk & Gemma 4 KV-Shared Prefill Pruning**:
   - Gjenbruker eksisterende KV-cache på tvers av samtale-turer slik at oppfølgingsspørsmål starter utskrift umiddelbart.
   - På Gemma 4 E2B/E4B (med 20 delte KV-lag) beskjæres ikke-siste tokens før de delte lagene under prefill — over **2x raskere Time-To-First-Token (TTFT)**.
@@ -66,7 +66,7 @@ Applikasjonen tilbyr et komplett miljø for å finne, vurdere og kjøre åpne sp
   - **Integrert OCR Strata (`ocr_strata_trainer`) og bildevedlegg i prompt**:
     - Mulighet for å lime inn flere bilder direkte inn i promptfeltet (via utklippstavle med `Ctrl+V`, skjermklipp via `Win+Shift+S`, dra-og-slipp, eller eksplisitt knapp).
     - Hvert vedlagte bilde vises som et miniatyrbilde (thumbnail) med knapp for fjerning og redigering av utlest OCR-tekst.
-    - Bruker utelukkende den egenutviklede 2D ResNet-CNN + Transformer-modellen (`ocr_strata_trainer`, `best_model.pt`) via varm bakgrunnsprosess med støtte for norsk/engelsk tekst, alle 55 greske symboler og 2D-matematikk (dokumentmodus med beam search, hurtig greedy-modus og enkeltlinje-/formelmodus).
+    - Bruker utelukkende den egenutviklede 2D ResNet-CNN + Transformer-modellen (`ocr_strata_trainer`, Iterasjon 6 `6×96` 8,02M, `best_model.pt`) via varm bakgrunnsprosess med støtte for norsk/engelsk tekst, alle 55 greske symboler og 2D-matematikk (dokumentmodus med beam search, hurtig greedy-modus og enkeltlinje-/formelmodus).
   - **Tilstandsbasert automatisk selvvurdering og fortsettelse (Auto-vurder og fortsett)**:
     - Dersom genereringen treffer token-grensen midt i en setning, fullføres den påbegynte setningen sømløst direkte fra eksisterende token-posisjon.
     - Deretter gjenbrukes eksisterende KV-cache og SSM-tilstand til å raskt vurdere om svaret er fullstendig og godt nok uten å måtte prosessere hele samtalen på nytt. Hvis svaret er ufullstendig, fortsetter modellen automatisk inntil svaret er komplett.

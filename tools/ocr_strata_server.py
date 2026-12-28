@@ -261,11 +261,13 @@ class OCRStrataRuntime:
                 raise
 
         dev_label = "CUDA" if self.device.type == "cuda" else "CPU"
+        v_grid = getattr(self.model_cfg, "vertical_grid", 4)
+        h_grid = self.model_cfg.image_width // max(1, getattr(self.model_cfg, "horizontal_stride", 4))
         mode_label = (
             f"beam={beam_size}" if (document_mode and beam_size > 1)
             else ("greedy" if document_mode else f"linje, beam={beam_size}")
         )
-        res["engine"] = f"OCR Strata ({dev_label}, {mode_label})"
+        res["engine"] = f"OCR Strata {v_grid}x{h_grid} ({dev_label}, {mode_label})"
         res["checkpoint"] = str(self.checkpoint_path)
         return res
 

@@ -104,19 +104,21 @@ class StratifiedOCRModel(nn.Module):
         d = config.d_model
 
         # 2D Visual CNN backbone:
-        #   - horizontal_stride=4 (default): total stride (24, 4) -> 96x384 becomes 4x96 = 384 tokens
-        #     Gives 2x horizontal resolution (4px/column) to sharply resolve narrow glyphs & double
-        #     consonants (ll, nn, mm, ill, i+space) while preserving 4 vertical bands for 2D math/matrices.
-        #   - horizontal_stride=8 (legacy): total stride (16, 8) -> 96x384 becomes 6x48 = 288 tokens.
+        #   - horizontal_stride=4, vertical_grid=6 (default): stride (16, 4) -> 96x384 becomes 6x96 = 576 tokens.
+        #     Gives 2x horizontal resolution (4px/col for ll/nn/mm/i) AND 6 vertical bands (16px/row for 3x3
+        #     matrices, nested matrix fractions, 14px superscripts/subscripts, Greek diacritics & underlines).
+        #   - horizontal_stride=4, vertical_grid=4 (legacy v2-v5): stride (24, 4) -> 4x96 = 384 tokens.
+        #   - horizontal_stride=8 (legacy v1): stride (16, 8) -> 6x48 = 288 tokens.
         if getattr(config, "horizontal_stride", 8) == 4:
+            v_pool = 2 if getattr(config, "vertical_grid", 4) == 6 else 3
             self.cnn = nn.Sequential(
                 nn.Conv2d(1, 32, kernel_size=3, stride=(2, 2), padding=1, bias=False),  # 48 x 192
                 nn.BatchNorm2d(32),
                 nn.GELU(),
                 ResidualBlock2D(32, 64, stride=(2, 2)),                                 # 24 x 96
                 ResidualBlock2D(64, 128, stride=(2, 1)),                                # 12 x 96
-                nn.MaxPool2d(kernel_size=(3, 1), stride=(3, 1)),                        # 4 x 96
-                ResidualBlock2D(128, d, stride=(1, 1)),                                 # 4 x 96
+                nn.MaxPool2d(kernel_size=(v_pool, 1), stride=(v_pool, 1)),              # 6x96 or 4x96
+                ResidualBlock2D(128, d, stride=(1, 1)),                                 # 6x96 or 4x96
             )
             self.pos_2d = PositionalEncoding2D(d, max_h=32, max_w=128)
         else:
@@ -320,3 +322,33 @@ class StratifiedOCRModel(nn.Module):
 
     def num_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
+
+
+class ModelEMA:
+    """Exponential Moving Average of model weights for smoother Transformer OCR generalization."""
+
+    def __init__(self, model: nn.Module, decay: float = 0.996) -> None:
+        self.decay = float(decay)
+        self.num_updates = 0
+        self.shadow: Dict[str, torch.Tensor] = {
+            k: v.detach().clone() for k, v in model.state_dict().items()
+        }
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        self.num_updates += 1
+        d = min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
+        for k, v in model.state_dict().items():
+            src = v.detach()
+            if k not in self.shadow or self.shadow[k].shape != src.shape:
+                self.shadow[k] = src.clone()
+            elif src.is_floating_point():
+                self.shadow[k].mul_(d).add_(src, alpha=1.0 - d)
+            else:
+                self.shadow[k].copy_(src)
+
+    def copy_to(self, model: nn.Module) -> Dict[str, torch.Tensor]:
+        """Swap EMA weights into `model` and return a backup of the raw weights."""
+        backup = {k: v.detach().clone() for k, v in model.state_dict().items()}
+        model.load_state_dict(self.shadow, strict=True)
+        return backup

@@ -169,6 +169,17 @@ type FnCuMemcpyHtoDAsync = unsafe extern "system" fn(u64, *const c_void, usize, 
 type FnCuMemcpyDtoHAsync = unsafe extern "system" fn(*mut c_void, u64, usize, usize) -> i32;
 type FnCuStreamCreate = unsafe extern "system" fn(*mut usize, u32) -> i32;
 type FnCuStreamSynchronize = unsafe extern "system" fn(usize) -> i32;
+type FnCuEventCreate = unsafe extern "system" fn(*mut usize, u32) -> i32;
+type FnCuEventDestroy = unsafe extern "system" fn(usize) -> i32;
+type FnCuEventRecord = unsafe extern "system" fn(usize, usize) -> i32;
+type FnCuEventSynchronize = unsafe extern "system" fn(usize) -> i32;
+type FnCuEventQuery = unsafe extern "system" fn(usize) -> i32;
+type FnCuStreamBeginCapture = unsafe extern "system" fn(usize, u32) -> i32;
+type FnCuStreamEndCapture = unsafe extern "system" fn(usize, *mut usize) -> i32;
+type FnCuGraphInstantiateWithFlags = unsafe extern "system" fn(*mut usize, usize, u64) -> i32;
+type FnCuGraphLaunch = unsafe extern "system" fn(usize, usize) -> i32;
+type FnCuGraphExecDestroy = unsafe extern "system" fn(usize) -> i32;
+type FnCuGraphDestroy = unsafe extern "system" fn(usize) -> i32;
 type FnCuModuleLoadData = unsafe extern "system" fn(*mut usize, *const c_void) -> i32;
 type FnCuModuleGetFunction = unsafe extern "system" fn(*mut usize, usize, *const u8) -> i32;
 type FnCuLaunchKernel = unsafe extern "system" fn(
@@ -186,6 +197,8 @@ type FnCuLaunchKernel = unsafe extern "system" fn(
 ) -> i32;
 
 const CU_MEMHOSTALLOC_WRITECOMBINED: u32 = 4;
+const CU_EVENT_DISABLE_TIMING: u32 = 2;
+const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: u32 = 1;
 
 struct CudaWorkspace {
     d_x: u64,
@@ -207,11 +220,27 @@ struct CudaWorkspace {
     d_v: u64,
     d_attn_out: u64,
     state_cap_bytes: usize,
+    /// Ekstra scratch-buffere for CUDA Graph meta, GPU MoE, GPU PLE, Split-FFN og GPU Logit Top-K!
+    d_decode_meta: u64,    // 16 bytes: [pos, start_t_swa, start_t_full, end_t]
+    d_moe_in: u64,         // state_cap_bytes
+    d_router_in: u64,      // state_cap_bytes
+    d_moe_cur: u64,        // state_cap_bytes
+    d_moe_cpu: u64,        // state_cap_bytes
+    d_q8_moe: u64,         // 256 KB
+    d_q8_exp: u64,         // 512 KB (top_k <= 16 experts Q8_1)
+    d_exp_f32: u64,        // 512 KB (top_k <= 16 experts F32)
+    d_exp_ids: u64,        // 256 bytes
+    d_exp_weights: u64,    // 256 bytes
+    d_ple_all: u64,        // 256 KB (opptil 64 lag * 1024 PLE floats)
+    d_tok_meta: u64,       // 64 KB (recent_tokens + block max + candidates)
+    sync_event: usize,     // CUevent (CU_EVENT_DISABLE_TIMING) for 100 % GPU+CPU overlapp
     /// Page-locked (pinned) host staging buffers for fast DMA without driver bounce-buffer overhead
     h_x_pinned: *mut c_void,
     h_x_cap_bytes: usize,
     h_out_pinned: *mut c_void,
     h_out_cap_bytes: usize,
+    /// Økes hver gang noen scratch-buffer reallokeres (invaliderer CUDA Graphs trygt!)
+    ws_generation: u64,
 }
 
 unsafe impl Send for CudaWorkspace {}
@@ -234,6 +263,17 @@ pub struct CudaEngine {
     cu_memcpy_htod_async: Option<FnCuMemcpyHtoDAsync>,
     cu_memcpy_dtoh_async: Option<FnCuMemcpyDtoHAsync>,
     cu_stream_sync: Option<FnCuStreamSynchronize>,
+    cu_event_record: Option<FnCuEventRecord>,
+    cu_event_sync: Option<FnCuEventSynchronize>,
+    cu_event_query: Option<FnCuEventQuery>,
+    #[allow(dead_code)]
+    cu_event_destroy: Option<FnCuEventDestroy>,
+    cu_stream_begin_capture: Option<FnCuStreamBeginCapture>,
+    cu_stream_end_capture: Option<FnCuStreamEndCapture>,
+    cu_graph_instantiate: Option<FnCuGraphInstantiateWithFlags>,
+    cu_graph_launch: Option<FnCuGraphLaunch>,
+    cu_graph_exec_destroy: Option<FnCuGraphExecDestroy>,
+    cu_graph_destroy: Option<FnCuGraphDestroy>,
     cu_launch_kernel: FnCuLaunchKernel,
     // 16 general batched (M >= 1) GEMV/GEMM kernels
     fn_q4k: usize,
@@ -256,10 +296,10 @@ pub struct CudaEngine {
     fn_swiglu: usize,
     fn_geglu: usize,
     fn_geglu_split: usize,
-    // 10 high-bandwidth M=1 Q8_1 + hardware __dp4a multi-row kernels
+    // 12 high-bandwidth M=1 Q8_1 + hardware __dp4a multi-row kernels (inkl. MXFP4 & IQ4_XS!)
     fn_quantize_q8_1: usize,
     fn_q4_0_q8_1: usize,
-    fn_q4_0_q8_1_1row: usize,
+    fn_q4_0_q8_1_2row: usize,
     fn_q4k_q8_1: usize,
     fn_q5k_q8_1: usize,
     fn_q6k_q8_1: usize,
@@ -267,6 +307,8 @@ pub struct CudaEngine {
     fn_q5_0_q8_1: usize,
     fn_q4_1_q8_1: usize,
     fn_q8_0_q8_1: usize,
+    fn_mxfp4_q8_1: usize,
+    fn_iq4_xs_q8_1: usize,
     // 5 batched M-tiled DP4A prefill GEMM kernels (reads W ONCE per 4 tokens -> 8x-15x faster TTFT!)
     fn_q4_0_q8_1_mm: usize,
     fn_q4k_q8_1_mm: usize,
@@ -280,17 +322,76 @@ pub struct CudaEngine {
     fn_kv_append_f16: usize,
     fn_flash_attn_f16: usize,
     fn_logit_softcap: usize,
-    // 5 super-fused zero-sync kernels (collapses 25 -> 9 launches/layer!)
+    // Super-fused zero-sync kernels + CUDA Graph meta + GPU PLE + GPU MoE + GPU Top-K!
     fn_gemma4_qkv_norm_rope_kv: usize,
+    fn_gemma4_qkv_norm_rope_kv_meta: usize,
+    fn_flash_attn_f16_meta: usize,
     fn_post_norm_add_norm_q8: usize,
+    fn_post_norm_add2_norm_q8: usize,
     fn_q4_0_q8_1_qkv: usize,
+    fn_q4k_q8_1_qkv: usize,
+    fn_q5_1_q8_1_qkv: usize,
     fn_q4_0_q8_1_gate_up_act: usize,
     fn_q4k_q8_1_gate_up_act: usize,
+    fn_q4_0_q8_1_gate_up_act_q8: usize,
+    fn_q4k_q8_1_gate_up_act_q8: usize,
+    fn_q5_1_q8_1_gate_up_act_q8: usize,
+    fn_gemma4_ple_norm_add: usize,
+    fn_gemma4_moe_post_attn_prep: usize,
+    fn_gemma4_moe_router_topk: usize,
+    fn_gemma4_moe_combine_post_norm_q8: usize,
+    fn_moe_gu_q4_0: usize,
+    fn_moe_gu_q5_1: usize,
+    fn_moe_gu_mxfp4: usize,
+    fn_moe_gu_q8_0: usize,
+    fn_moe_gu_q4k: usize,
+    fn_moe_gu_f32: usize,
+    fn_moe_dn_q4_0: usize,
+    fn_moe_dn_q5_1: usize,
+    fn_moe_dn_mxfp4: usize,
+    fn_moe_dn_q8_0: usize,
+    fn_moe_dn_f32: usize,
+    fn_logit_softcap_max: usize,
+    fn_logit_argmax_reduce: usize,
+    fn_logit_filter_candidates: usize,
     workspace: Mutex<CudaWorkspace>,
     pub offloaded_bytes: AtomicUsize,
     pub offloaded_tensors: AtomicUsize,
     /// Dynamisk tak på antall aktive CUDA thread-blocks per kjerne-lansering (styres av ResourceGovernor)
     pub max_grid_x: AtomicU32,
+}
+
+/// Innfanget CUDA Graph (`CUgraphExec`) for hele 1-token GPU-dekodingsløypen (1 driver-kall i stedet for ~450!)
+pub struct CudaGraphExecHandle {
+    graph_exec: usize,
+    engine: Arc<CudaEngine>,
+}
+
+unsafe impl Send for CudaGraphExecHandle {}
+unsafe impl Sync for CudaGraphExecHandle {}
+
+impl Drop for CudaGraphExecHandle {
+    fn drop(&mut self) {
+        if self.graph_exec != 0 {
+            unsafe {
+                let _ = (self.engine.cu_ctx_set_current)(self.engine.ctx);
+                if let Some(destroy) = self.engine.cu_graph_exec_destroy {
+                    let _ = destroy(self.graph_exec);
+                }
+            }
+            self.graph_exec = 0;
+        }
+    }
+}
+
+/// Komprimert GPU-logit-resultat (8 bytes for greedy / <1 KB for sampling i stedet for 1.05 MB PCIe D2H!)
+pub enum GpuFastLogits {
+    Greedy(u32),
+    Candidates {
+        max_logit: f32,
+        candidates: Vec<(u32, f32)>,
+    },
+    Full(Vec<f32>),
 }
 
 unsafe impl Send for CudaEngine {}
@@ -509,6 +610,87 @@ impl CudaKvCacheF16 {
         }
     }
 
+    /// Null-konverterings opplasting fra FP16 (`Vec<u16>`) CPU KV-cache rett til GPU FP16 KV-cache!
+    pub fn sync_from_cpu_f16(&mut self, k_f16: &[u16], v_f16: &[u16]) -> bool {
+        if self.kv_dim == 0 {
+            return false;
+        }
+        let n_tok = k_f16.len() / self.kv_dim;
+        if n_tok == 0 {
+            self.len_tokens = 0;
+            return true;
+        }
+        if !self.ensure_capacity(n_tok) {
+            return false;
+        }
+        let bytes = n_tok * self.kv_dim * 2;
+        unsafe {
+            if !self.engine.ensure_ctx_current() {
+                return false;
+            }
+            if let Some(sync) = self.engine.cu_stream_sync {
+                if self.engine.stream != 0 {
+                    let _ = sync(self.engine.stream);
+                }
+            }
+            let ok = (self.engine.cu_memcpy_htod)(self.d_k, k_f16.as_ptr() as *const c_void, bytes) == 0
+                && (self.engine.cu_memcpy_htod)(self.d_v, v_f16.as_ptr() as *const c_void, bytes) == 0;
+            if ok {
+                if let Some(ctx_sync) = self.engine.cu_ctx_sync {
+                    let _ = ctx_sync();
+                }
+                self.len_tokens = n_tok;
+            }
+            ok
+        }
+    }
+
+    /// Null-konverterings nedlasting av manglende FP16-tokens `[cpu_len..self.len_tokens]` direkte inn i CPU `Vec<u16>`!
+    pub fn download_tail_to_cpu_f16(&self, k_cpu: &mut Vec<u16>, v_cpu: &mut Vec<u16>) -> bool {
+        if self.kv_dim == 0 || self.d_k == 0 || self.d_v == 0 {
+            return true;
+        }
+        let cpu_tokens = k_cpu.len() / self.kv_dim;
+        if self.len_tokens <= cpu_tokens {
+            return true;
+        }
+        let delta_tokens = self.len_tokens - cpu_tokens;
+        let elems = delta_tokens * self.kv_dim;
+        let bytes = elems * 2;
+        let byte_off = (cpu_tokens * self.kv_dim * 2) as u64;
+        let old_len = k_cpu.len();
+        k_cpu.resize(old_len + elems, 0);
+        v_cpu.resize(old_len + elems, 0);
+        unsafe {
+            if !self.engine.ensure_ctx_current() {
+                k_cpu.truncate(old_len);
+                v_cpu.truncate(old_len);
+                return false;
+            }
+            if let Some(sync) = self.engine.cu_stream_sync {
+                if self.engine.stream != 0 {
+                    let _ = sync(self.engine.stream);
+                }
+            }
+            if (self.engine.cu_memcpy_dtoh)(
+                k_cpu[old_len..].as_mut_ptr() as *mut c_void,
+                self.d_k + byte_off,
+                bytes,
+            ) != 0
+                || (self.engine.cu_memcpy_dtoh)(
+                    v_cpu[old_len..].as_mut_ptr() as *mut c_void,
+                    self.d_v + byte_off,
+                    bytes,
+                ) != 0
+            {
+                k_cpu.truncate(old_len);
+                v_cpu.truncate(old_len);
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn clear(&mut self) {
         self.len_tokens = 0;
     }
@@ -701,9 +883,23 @@ impl CudaEngine {
             let cu_module_get_function = load_sym!("cuModuleGetFunction", FnCuModuleGetFunction);
             let cu_launch_kernel = load_sym!("cuLaunchKernel", FnCuLaunchKernel);
 
-            // Valgfrie hurtig-DMA symboler (CUDA stream + pinned host memory)
+            // Valgfrie hurtig-DMA symboler (CUDA stream + pinned host memory + Events + CUDA Graphs)
             let cu_stream_create = load_opt_sym!("cuStreamCreate", FnCuStreamCreate);
             let cu_stream_sync = load_opt_sym!("cuStreamSynchronize", FnCuStreamSynchronize);
+            let cu_event_create = load_opt_sym!("cuEventCreate", FnCuEventCreate);
+            let cu_event_destroy = load_opt_sym!("cuEventDestroy_v2", FnCuEventDestroy);
+            let cu_event_record = load_opt_sym!("cuEventRecord", FnCuEventRecord);
+            let cu_event_sync = load_opt_sym!("cuEventSynchronize", FnCuEventSynchronize);
+            let cu_event_query = load_opt_sym!("cuEventQuery", FnCuEventQuery);
+            let cu_stream_begin_capture =
+                load_opt_sym!("cuStreamBeginCapture_v2", FnCuStreamBeginCapture);
+            let cu_stream_end_capture =
+                load_opt_sym!("cuStreamEndCapture", FnCuStreamEndCapture);
+            let cu_graph_instantiate =
+                load_opt_sym!("cuGraphInstantiateWithFlags", FnCuGraphInstantiateWithFlags);
+            let cu_graph_launch = load_opt_sym!("cuGraphLaunch", FnCuGraphLaunch);
+            let cu_graph_exec_destroy = load_opt_sym!("cuGraphExecDestroy", FnCuGraphExecDestroy);
+            let cu_graph_destroy = load_opt_sym!("cuGraphDestroy", FnCuGraphDestroy);
             let cu_mem_host_alloc = load_opt_sym!("cuMemHostAlloc", FnCuMemHostAlloc);
             let cu_mem_free_host = load_opt_sym!("cuMemFreeHost", FnCuMemFreeHost);
             let cu_memcpy_htod_async = load_opt_sym!("cuMemcpyHtoDAsync_v2", FnCuMemcpyHtoDAsync);
@@ -776,7 +972,7 @@ impl CudaEngine {
 
             let fn_quantize_q8_1 = get_fn(b"quantize_q8_1_f32\0")?;
             let fn_q4_0_q8_1 = get_fn(b"matmul_q4_0_q8_1\0")?;
-            let fn_q4_0_q8_1_1row = get_fn(b"matmul_q4_0_q8_1_1row\0")?;
+            let fn_q4_0_q8_1_2row = get_fn(b"matmul_q4_0_q8_1_2row\0")?;
             let fn_q4k_q8_1 = get_fn(b"matmul_q4k_q8_1\0")?;
             let fn_q5k_q8_1 = get_fn(b"matmul_q5k_q8_1\0")?;
             let fn_q6k_q8_1 = get_fn(b"matmul_q6k_q8_1\0")?;
@@ -784,6 +980,8 @@ impl CudaEngine {
             let fn_q5_0_q8_1 = get_fn(b"matmul_q5_0_q8_1\0")?;
             let fn_q4_1_q8_1 = get_fn(b"matmul_q4_1_q8_1\0")?;
             let fn_q8_0_q8_1 = get_fn(b"matmul_q8_0_q8_1\0")?;
+            let fn_mxfp4_q8_1 = get_fn(b"matmul_mxfp4_q8_1\0")?;
+            let fn_iq4_xs_q8_1 = get_fn(b"matmul_iq4_xs_q8_1\0")?;
 
             let fn_q4_0_q8_1_mm = get_fn(b"matmul_q4_0_q8_1_mm\0")?;
             let fn_q4k_q8_1_mm = get_fn(b"matmul_q4k_q8_1_mm\0")?;
@@ -798,18 +996,45 @@ impl CudaEngine {
             let fn_flash_attn_f16 = get_fn(b"flash_decode_attn_f16\0")?;
             let fn_logit_softcap = get_fn(b"logit_softcap_f32\0")?;
             let fn_gemma4_qkv_norm_rope_kv = get_fn(b"gemma4_qkv_norm_rope_kv_f16\0")?;
+            let fn_gemma4_qkv_norm_rope_kv_meta = get_fn(b"gemma4_qkv_norm_rope_kv_f16_meta\0")?;
+            let fn_flash_attn_f16_meta = get_fn(b"flash_decode_attn_f16_meta\0")?;
             let fn_post_norm_add_norm_q8 = get_fn(b"post_norm_add_rms_norm_q8_1_f32\0")?;
+            let fn_post_norm_add2_norm_q8 = get_fn(b"post_norm_add2_rms_norm_q8_1_f32\0")?;
             let fn_q4_0_q8_1_qkv = get_fn(b"matmul_q4_0_q8_1_qkv\0")?;
+            let fn_q4k_q8_1_qkv = get_fn(b"matmul_q4k_q8_1_qkv\0")?;
+            let fn_q5_1_q8_1_qkv = get_fn(b"matmul_q5_1_q8_1_qkv\0")?;
             let fn_q4_0_q8_1_gate_up_act = get_fn(b"matmul_q4_0_q8_1_gate_up_act\0")?;
             let fn_q4k_q8_1_gate_up_act = get_fn(b"matmul_q4k_q8_1_gate_up_act\0")?;
+            let fn_q4_0_q8_1_gate_up_act_q8 = get_fn(b"matmul_q4_0_q8_1_gate_up_act_q8\0")?;
+            let fn_q4k_q8_1_gate_up_act_q8 = get_fn(b"matmul_q4k_q8_1_gate_up_act_q8\0")?;
+            let fn_q5_1_q8_1_gate_up_act_q8 = get_fn(b"matmul_q5_1_q8_1_gate_up_act_q8\0")?;
+            let fn_gemma4_ple_norm_add = get_fn(b"gemma4_ple_norm_add_f32\0")?;
+            let fn_gemma4_moe_post_attn_prep = get_fn(b"gemma4_moe_post_attn_prep_f32\0")?;
+            let fn_gemma4_moe_router_topk = get_fn(b"gemma4_moe_router_topk_f32\0")?;
+            let fn_gemma4_moe_combine_post_norm_q8 =
+                get_fn(b"gemma4_moe_combine_post_norm_q8\0")?;
+            let fn_moe_gu_q4_0 = get_fn(b"gemma4_moe_gate_up_act_q8_q4_0\0")?;
+            let fn_moe_gu_q5_1 = get_fn(b"gemma4_moe_gate_up_act_q8_q5_1\0")?;
+            let fn_moe_gu_mxfp4 = get_fn(b"gemma4_moe_gate_up_act_q8_mxfp4\0")?;
+            let fn_moe_gu_q8_0 = get_fn(b"gemma4_moe_gate_up_act_q8_q8_0\0")?;
+            let fn_moe_gu_q4k = get_fn(b"gemma4_moe_gate_up_act_q8_q4k\0")?;
+            let fn_moe_gu_f32 = get_fn(b"gemma4_moe_gate_up_act_f32\0")?;
+            let fn_moe_dn_q4_0 = get_fn(b"gemma4_moe_down_acc_q4_0\0")?;
+            let fn_moe_dn_q5_1 = get_fn(b"gemma4_moe_down_acc_q5_1\0")?;
+            let fn_moe_dn_mxfp4 = get_fn(b"gemma4_moe_down_acc_mxfp4\0")?;
+            let fn_moe_dn_q8_0 = get_fn(b"gemma4_moe_down_acc_q8_0\0")?;
+            let fn_moe_dn_f32 = get_fn(b"gemma4_moe_down_acc_f32\0")?;
+            let fn_logit_softcap_max = get_fn(b"logit_softcap_max_f32\0")?;
+            let fn_logit_argmax_reduce = get_fn(b"logit_argmax_reduce_f32\0")?;
+            let fn_logit_filter_candidates = get_fn(b"logit_filter_candidates_f32\0")?;
 
-            // Slank initial arbeidsplass (~22 MB i stedet for 80 MB -> mer VRAM til modellvekter!)
+            // Slank initial arbeidsplass (~25 MB inkl. GPU MoE, PLE, Graph-meta & Top-K -> mer VRAM til vekter!)
             let x_cap_bytes = 4 * 1024 * 1024;
             let out_cap_bytes = 8 * 1024 * 1024;
             let inter1_cap_bytes = 4 * 1024 * 1024;
             let inter2_cap_bytes = 4 * 1024 * 1024;
             let q8_cap_bytes = 1 * 1024 * 1024;
-            let state_cap_bytes = 256 * 1024; // 64k floats per scratch buffer (nok til alle 1-tok tilstander!)
+            let state_cap_bytes = 256 * 1024;
 
             let mut d_x = 0u64;
             let mut d_out = 0u64;
@@ -822,6 +1047,18 @@ impl CudaEngine {
             let mut d_k = 0u64;
             let mut d_v = 0u64;
             let mut d_attn_out = 0u64;
+            let mut d_decode_meta = 0u64;
+            let mut d_moe_in = 0u64;
+            let mut d_router_in = 0u64;
+            let mut d_moe_cur = 0u64;
+            let mut d_moe_cpu = 0u64;
+            let mut d_q8_moe = 0u64;
+            let mut d_q8_exp = 0u64;
+            let mut d_exp_f32 = 0u64;
+            let mut d_exp_ids = 0u64;
+            let mut d_exp_weights = 0u64;
+            let mut d_ple_all = 0u64;
+            let mut d_tok_meta = 0u64;
 
             if cu_mem_alloc(&mut d_x, x_cap_bytes) != 0
                 || cu_mem_alloc(&mut d_out, out_cap_bytes) != 0
@@ -834,11 +1071,36 @@ impl CudaEngine {
                 || cu_mem_alloc(&mut d_k, state_cap_bytes) != 0
                 || cu_mem_alloc(&mut d_v, state_cap_bytes) != 0
                 || cu_mem_alloc(&mut d_attn_out, state_cap_bytes) != 0
+                || cu_mem_alloc(&mut d_decode_meta, 64) != 0
+                || cu_mem_alloc(&mut d_moe_in, state_cap_bytes) != 0
+                || cu_mem_alloc(&mut d_router_in, state_cap_bytes) != 0
+                || cu_mem_alloc(&mut d_moe_cur, state_cap_bytes) != 0
+                || cu_mem_alloc(&mut d_moe_cpu, state_cap_bytes) != 0
+                || cu_mem_alloc(&mut d_q8_moe, 256 * 1024) != 0
+                || cu_mem_alloc(&mut d_q8_exp, 512 * 1024) != 0
+                || cu_mem_alloc(&mut d_exp_f32, 512 * 1024) != 0
+                || cu_mem_alloc(&mut d_exp_ids, 256) != 0
+                || cu_mem_alloc(&mut d_exp_weights, 256) != 0
+                || cu_mem_alloc(&mut d_ple_all, 256 * 1024) != 0
+                || cu_mem_alloc(&mut d_tok_meta, 64 * 1024) != 0
             {
-                for ptr in [d_x, d_out, d_inter1, d_inter2, d_q8, d_state_x, d_norm, d_q, d_k, d_v, d_attn_out] {
-                    if ptr != 0 { let _ = cu_mem_free(ptr); }
+                for ptr in [
+                    d_x, d_out, d_inter1, d_inter2, d_q8, d_state_x, d_norm, d_q, d_k, d_v,
+                    d_attn_out, d_decode_meta, d_moe_in, d_router_in, d_moe_cur, d_moe_cpu,
+                    d_q8_moe, d_q8_exp, d_exp_f32, d_exp_ids, d_exp_weights, d_ple_all, d_tok_meta,
+                ] {
+                    if ptr != 0 {
+                        let _ = cu_mem_free(ptr);
+                    }
                 }
                 return None;
+            }
+
+            let mut sync_event = 0usize;
+            if let Some(ev_create) = cu_event_create {
+                if ev_create(&mut sync_event, CU_EVENT_DISABLE_TIMING) != 0 {
+                    sync_event = 0;
+                }
             }
 
             // Alloker page-locked pinned host-buffere for lynrask PCIe DMA (8 MB inn / 16 MB ut)
@@ -866,13 +1128,17 @@ impl CudaEngine {
                 && cu_memcpy_dtoh_async.is_some()
                 && cu_stream_sync.is_some()
             {
-                "Pinned Async DMA"
+                if cu_stream_begin_capture.is_some() && cu_graph_launch.is_some() {
+                    "Pinned Async DMA + CUDA Graphs"
+                } else {
+                    "Pinned Async DMA"
+                }
             } else {
                 "Standard DMA"
             };
 
             println!(
-                "CUDA Driver API initialisert på '{}' (46 PTX-kjerner: Super-Fused DP4A Q8_1 + GPU Flash-Decode + Gemma 4, {})!",
+                "CUDA Driver API initialisert på '{}' (70 PTX-kjerner: Super-Fused DP4A Q8_1 + GPU MoE + Split-FFN + Top-K, {})!",
                 device_name, dma_mode
             );
 
@@ -893,6 +1159,16 @@ impl CudaEngine {
                 cu_memcpy_htod_async,
                 cu_memcpy_dtoh_async,
                 cu_stream_sync,
+                cu_event_record,
+                cu_event_sync,
+                cu_event_query,
+                cu_event_destroy,
+                cu_stream_begin_capture,
+                cu_stream_end_capture,
+                cu_graph_instantiate,
+                cu_graph_launch,
+                cu_graph_exec_destroy,
+                cu_graph_destroy,
                 cu_launch_kernel,
                 fn_q4k,
                 fn_q6k,
@@ -915,7 +1191,7 @@ impl CudaEngine {
                 fn_geglu_split,
                 fn_quantize_q8_1,
                 fn_q4_0_q8_1,
-                fn_q4_0_q8_1_1row,
+                fn_q4_0_q8_1_2row,
                 fn_q4k_q8_1,
                 fn_q5k_q8_1,
                 fn_q6k_q8_1,
@@ -923,6 +1199,8 @@ impl CudaEngine {
                 fn_q5_0_q8_1,
                 fn_q4_1_q8_1,
                 fn_q8_0_q8_1,
+                fn_mxfp4_q8_1,
+                fn_iq4_xs_q8_1,
                 fn_q4_0_q8_1_mm,
                 fn_q4k_q8_1_mm,
                 fn_q6k_q8_1_mm,
@@ -935,10 +1213,36 @@ impl CudaEngine {
                 fn_flash_attn_f16,
                 fn_logit_softcap,
                 fn_gemma4_qkv_norm_rope_kv,
+                fn_gemma4_qkv_norm_rope_kv_meta,
+                fn_flash_attn_f16_meta,
                 fn_post_norm_add_norm_q8,
+                fn_post_norm_add2_norm_q8,
                 fn_q4_0_q8_1_qkv,
+                fn_q4k_q8_1_qkv,
+                fn_q5_1_q8_1_qkv,
                 fn_q4_0_q8_1_gate_up_act,
                 fn_q4k_q8_1_gate_up_act,
+                fn_q4_0_q8_1_gate_up_act_q8,
+                fn_q4k_q8_1_gate_up_act_q8,
+                fn_q5_1_q8_1_gate_up_act_q8,
+                fn_gemma4_ple_norm_add,
+                fn_gemma4_moe_post_attn_prep,
+                fn_gemma4_moe_router_topk,
+                fn_gemma4_moe_combine_post_norm_q8,
+                fn_moe_gu_q4_0,
+                fn_moe_gu_q5_1,
+                fn_moe_gu_mxfp4,
+                fn_moe_gu_q8_0,
+                fn_moe_gu_q4k,
+                fn_moe_gu_f32,
+                fn_moe_dn_q4_0,
+                fn_moe_dn_q5_1,
+                fn_moe_dn_mxfp4,
+                fn_moe_dn_q8_0,
+                fn_moe_dn_f32,
+                fn_logit_softcap_max,
+                fn_logit_argmax_reduce,
+                fn_logit_filter_candidates,
                 workspace: Mutex::new(CudaWorkspace {
                     d_x,
                     x_cap_bytes,
@@ -957,10 +1261,24 @@ impl CudaEngine {
                     d_v,
                     d_attn_out,
                     state_cap_bytes,
+                    d_decode_meta,
+                    d_moe_in,
+                    d_router_in,
+                    d_moe_cur,
+                    d_moe_cpu,
+                    d_q8_moe,
+                    d_q8_exp,
+                    d_exp_f32,
+                    d_exp_ids,
+                    d_exp_weights,
+                    d_ple_all,
+                    d_tok_meta,
+                    sync_event,
                     h_x_pinned,
                     h_x_cap_bytes,
                     h_out_pinned,
                     h_out_cap_bytes,
+                    ws_generation: 1,
                 }),
                 offloaded_bytes: AtomicUsize::new(0),
                 offloaded_tensors: AtomicUsize::new(0),
@@ -1318,10 +1636,12 @@ impl CudaEngine {
             GgmlDType::Q4K => Some((self.fn_q4k_q8_1, 2)),
             GgmlDType::Q5K => Some((self.fn_q5k_q8_1, 2)),
             GgmlDType::Q6K => Some((self.fn_q6k_q8_1, 1)),
-            GgmlDType::Q5_1 => Some((self.fn_q5_1_q8_1, 2)),
+            GgmlDType::Q5_1 => Some((self.fn_q5_1_q8_1, 4)),
             GgmlDType::Q5_0 => Some((self.fn_q5_0_q8_1, 4)),
             GgmlDType::Q4_1 => Some((self.fn_q4_1_q8_1, 4)),
-            GgmlDType::Q8_0 => Some((self.fn_q8_0_q8_1, 2)),
+            GgmlDType::Q8_0 => Some((self.fn_q8_0_q8_1, 4)),
+            GgmlDType::MXFP4 => Some((self.fn_mxfp4_q8_1, 4)),
+            GgmlDType::IQ4XS => Some((self.fn_iq4_xs_q8_1, 2)),
             _ => None,
         }
     }
@@ -1376,7 +1696,7 @@ impl CudaEngine {
         k: usize,
     ) -> bool {
         let (func, rows_per_warp) = if dtype == GgmlDType::Q4_0 && n <= 4096 && k >= 4096 {
-            (self.fn_q4_0_q8_1_1row, 1u32)
+            (self.fn_q4_0_q8_1_2row, 2u32)
         } else {
             let Some(pair) = self.q8_1_kernel_for_dtype(dtype) else {
                 return false;
@@ -1595,6 +1915,7 @@ impl CudaEngine {
                 let _ = (self.cu_mem_free)(ws.d_q8);
                 ws.d_q8 = new_ptr;
                 ws.q8_cap_bytes = need_q8;
+                ws.ws_generation = ws.ws_generation.wrapping_add(1);
             }
             if self.launch_quantize_q8_1(d_x, ws.d_q8, m, k) {
                 return Some(ws.d_q8);
@@ -1637,6 +1958,7 @@ impl CudaEngine {
             let _ = (self.cu_mem_free)(ws.d_x);
             ws.d_x = new_ptr;
             ws.x_cap_bytes = need_x;
+            ws.ws_generation = ws.ws_generation.wrapping_add(1);
         }
         if need_out > ws.out_cap_bytes {
             if need_out > MAX_WS_BUF || !self.can_safely_alloc_runtime(need_out) {
@@ -1649,6 +1971,7 @@ impl CudaEngine {
             let _ = (self.cu_mem_free)(ws.d_out);
             ws.d_out = new_ptr;
             ws.out_cap_bytes = need_out;
+            ws.ws_generation = ws.ws_generation.wrapping_add(1);
         }
         if need_inter1 > ws.inter1_cap_bytes {
             if need_inter1 > MAX_WS_BUF || !self.can_safely_alloc_runtime(need_inter1) {
@@ -1661,6 +1984,7 @@ impl CudaEngine {
             let _ = (self.cu_mem_free)(ws.d_inter1);
             ws.d_inter1 = new_ptr;
             ws.inter1_cap_bytes = need_inter1;
+            ws.ws_generation = ws.ws_generation.wrapping_add(1);
         }
         if need_inter2 > ws.inter2_cap_bytes {
             if need_inter2 > MAX_WS_BUF || !self.can_safely_alloc_runtime(need_inter2) {
@@ -1673,6 +1997,7 @@ impl CudaEngine {
             let _ = (self.cu_mem_free)(ws.d_inter2);
             ws.d_inter2 = new_ptr;
             ws.inter2_cap_bytes = need_inter2;
+            ws.ws_generation = ws.ws_generation.wrapping_add(1);
         }
         true
     }
@@ -2807,9 +3132,71 @@ impl<'a> Drop for AsyncGpuJob<'a> {
 
 // ============================================================================
 // GPU-RESIDENT ZERO-SYNC DECODE SESSION (0 CPU<->GPU SYNCS MELLOM GPU-LAG!)
+// Støtter: Dense, GPU PLE, Parallel Hybrid Split-FFN, GPU/Hybrid MoE, CUDA Graphs & GPU Top-K!
 // ============================================================================
 
+pub enum Gemma4GpuPleArg<'a> {
+    HostSlice {
+        inp_gate: &'a CudaWeightBuffer,
+        proj: &'a CudaWeightBuffer,
+        post_norm: &'a CudaF32Buffer,
+        ple_slice: &'a [f32],
+        n_ple: usize,
+    },
+    GpuPrecomputed {
+        inp_gate: &'a CudaWeightBuffer,
+        proj: &'a CudaWeightBuffer,
+        post_norm: &'a CudaF32Buffer,
+        layer_idx: usize,
+        n_ple: usize,
+    },
+}
+
+pub struct Gemma4GpuPleSetupArgs<'a> {
+    pub per_layer_model_proj: &'a CudaWeightBuffer,
+    pub per_layer_proj_norm: &'a CudaF32Buffer,
+    pub n_embd: usize,
+    pub n_layers: usize,
+    pub n_ple: usize,
+    pub rms_eps: f32,
+}
+
 pub struct Gemma4GpuLayerArgs<'a> {
+    pub n_embd: usize,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub rope_dim: usize,
+    pub rope_base: f32,
+    pub rms_eps: f32,
+    pub pos: usize,
+    pub is_swa: bool,
+    pub has_kv: bool,
+    pub start_t: usize,
+    pub end_t: usize,
+    pub layer_output_scale: f32,
+    pub attn_norm: &'a CudaF32Buffer,
+    pub attn_qkv: Option<&'a CudaWeightBuffer>,
+    pub attn_q: Option<&'a CudaWeightBuffer>,
+    pub attn_k: Option<&'a CudaWeightBuffer>,
+    pub attn_v: Option<&'a CudaWeightBuffer>,
+    pub attn_q_norm: &'a CudaF32Buffer,
+    pub attn_k_norm: Option<&'a CudaF32Buffer>,
+    pub rope_freqs: Option<&'a CudaF32Buffer>,
+    pub attn_output: &'a CudaWeightBuffer,
+    pub attn_post_norm: &'a CudaF32Buffer,
+    pub ffn_norm: &'a CudaF32Buffer,
+    pub ffn_gate: &'a CudaWeightBuffer,
+    pub ffn_up: &'a CudaWeightBuffer,
+    pub ffn_down: &'a CudaWeightBuffer,
+    pub ffn_inter: usize,
+    pub ffn_post_norm: &'a CudaF32Buffer,
+    pub ple: Option<Gemma4GpuPleArg<'a>>,
+    pub next_attn_norm: Option<&'a CudaF32Buffer>,
+}
+
+/// Argumenter for Parallell Hybrid Split-FFN (GPU Attention + samtidig GPU/CPU Split-FFN per lag!)
+pub struct Gemma4GpuSplitFfnArgs<'a> {
     pub n_embd: usize,
     pub n_heads: usize,
     pub n_kv_heads: usize,
@@ -2833,18 +3220,72 @@ pub struct Gemma4GpuLayerArgs<'a> {
     pub attn_output: &'a CudaWeightBuffer,
     pub attn_post_norm: &'a CudaF32Buffer,
     pub ffn_norm: &'a CudaF32Buffer,
+    /// `Some((gate_gpu, up_gpu, down_gpu, gpu_inter))` eller `None` hvis 100 % av FFN kjører på CPU
+    pub gpu_ffn: Option<(
+        &'a CudaWeightBuffer,
+        &'a CudaWeightBuffer,
+        &'a CudaWeightBuffer,
+        usize,
+    )>,
+    pub ffn_post_norm: &'a CudaF32Buffer,
+    pub ple: Option<Gemma4GpuPleArg<'a>>,
+    pub next_attn_norm: Option<&'a CudaF32Buffer>,
+}
+
+pub enum Gemma4GpuMoeExps<'a> {
+    None,
+    Merged {
+        gate_up: &'a CudaWeightBuffer,
+        down: &'a CudaWeightBuffer,
+    },
+    Separate {
+        gate: &'a CudaWeightBuffer,
+        up: &'a CudaWeightBuffer,
+        down: &'a CudaWeightBuffer,
+    },
+}
+
+pub struct Gemma4GpuMoeLayerArgs<'a> {
+    pub n_embd: usize,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub rope_dim: usize,
+    pub rope_base: f32,
+    pub rms_eps: f32,
+    pub pos: usize,
+    pub is_swa: bool,
+    pub has_kv: bool,
+    pub start_t: usize,
+    pub end_t: usize,
+    pub layer_output_scale: f32,
+    pub attn_norm: &'a CudaF32Buffer,
+    pub attn_qkv: Option<&'a CudaWeightBuffer>,
+    pub attn_q: Option<&'a CudaWeightBuffer>,
+    pub attn_k: Option<&'a CudaWeightBuffer>,
+    pub attn_v: Option<&'a CudaWeightBuffer>,
+    pub attn_q_norm: &'a CudaF32Buffer,
+    pub attn_k_norm: Option<&'a CudaF32Buffer>,
+    pub rope_freqs: Option<&'a CudaF32Buffer>,
+    pub attn_output: &'a CudaWeightBuffer,
+    pub attn_post_norm: &'a CudaF32Buffer,
+    pub ffn_norm: &'a CudaF32Buffer,
     pub ffn_gate: &'a CudaWeightBuffer,
     pub ffn_up: &'a CudaWeightBuffer,
     pub ffn_down: &'a CudaWeightBuffer,
-    pub ffn_inter: usize,
+    pub shared_ffn_inter: usize,
     pub ffn_post_norm: &'a CudaF32Buffer,
-    pub ple: Option<(
-        &'a CudaWeightBuffer,
-        &'a CudaWeightBuffer,
-        &'a CudaF32Buffer,
-        &'a [f32],
-        usize,
-    )>,
+    pub gate_inp: &'a CudaWeightBuffer,
+    pub gate_inp_scale: &'a CudaF32Buffer,
+    pub pre_ffw_norm_2: &'a CudaF32Buffer,
+    pub post_ffw_norm_1: &'a CudaF32Buffer,
+    pub post_ffw_norm_2: &'a CudaF32Buffer,
+    pub down_exps_scale: Option<&'a CudaF32Buffer>,
+    pub exps: Gemma4GpuMoeExps<'a>,
+    pub n_expert: usize,
+    pub top_k: usize,
+    pub n_ff_exp: usize,
+    pub gpu_expert_count: usize,
     pub next_attn_norm: Option<&'a CudaF32Buffer>,
 }
 
@@ -2890,10 +3331,27 @@ pub struct CudaDecodeSession<'a> {
     /// ALDRI overskriver samme pinned host-minne mens tidligere DMA fortsatt står i kø!
     h_x_write_off: usize,
     needs_sync_on_drop: bool,
+    capturing_graph: bool,
 }
 
 impl<'a> Drop for CudaDecodeSession<'a> {
     fn drop(&mut self) {
+        if self.capturing_graph {
+            self.capturing_graph = false;
+            unsafe {
+                if let Some(end_cap) = self.engine.cu_stream_end_capture {
+                    let mut g = 0usize;
+                    let _ = end_cap(self.engine.stream, &mut g);
+                    if g != 0 {
+                        if let Some(destroy_g) = self.engine.cu_graph_destroy {
+                            let _ = destroy_g(g);
+                        }
+                    }
+                }
+            }
+            self.needs_sync_on_drop = false;
+            return;
+        }
         if self.needs_sync_on_drop {
             self.needs_sync_on_drop = false;
             unsafe {
@@ -2908,6 +3366,48 @@ impl<'a> Drop for CudaDecodeSession<'a> {
 }
 
 impl CudaEngine {
+    pub fn workspace_generation(&self) -> u64 {
+        let ws = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
+        ws.ws_generation
+    }
+
+    pub fn supports_cuda_graphs(&self) -> bool {
+        self.stream != 0
+            && self.cu_stream_begin_capture.is_some()
+            && self.cu_stream_end_capture.is_some()
+            && self.cu_graph_instantiate.is_some()
+            && self.cu_graph_launch.is_some()
+            && self.cu_graph_exec_destroy.is_some()
+            && self.cu_graph_destroy.is_some()
+            && self.cu_memcpy_htod_async.is_some()
+            && self.cu_stream_sync.is_some()
+    }
+
+    pub fn supports_moe_gpu_exps(
+        &self,
+        gu_dtype: GgmlDType,
+        down_dtype: GgmlDType,
+        n_ff_exp: usize,
+        n_embd: usize,
+    ) -> bool {
+        let gu_ok = match gu_dtype {
+            GgmlDType::F32 => true,
+            GgmlDType::Q4_0 | GgmlDType::Q5_1 | GgmlDType::MXFP4 | GgmlDType::Q8_0 => {
+                n_ff_exp % 32 == 0 && n_embd % 32 == 0
+            }
+            GgmlDType::Q4K => n_ff_exp % 32 == 0 && n_embd % 256 == 0,
+            _ => false,
+        };
+        let dn_ok = match down_dtype {
+            GgmlDType::F32 => true,
+            GgmlDType::Q4_0 | GgmlDType::Q5_1 | GgmlDType::MXFP4 | GgmlDType::Q8_0 => {
+                n_ff_exp % 32 == 0
+            }
+            _ => false,
+        };
+        gu_ok && dn_ok
+    }
+
     /// Starter en GPU-resident 1-token dekodingsøkt ved å laste opp initielt `x` til `d_state_x` ÉN gang.
     pub fn begin_decode_session<'a>(&'a self, x_init: &[f32]) -> Option<CudaDecodeSession<'a>> {
         let x_bytes = x_init.len() * 4;
@@ -2930,6 +3430,504 @@ impl CudaEngine {
             precomputed_attn_norm: false,
             h_x_write_off: aligned_off,
             needs_sync_on_drop: true,
+            capturing_graph: false,
+        })
+    }
+
+    /// Starter en CUDA Graph Capture-økt (forhåndssikrer alle bufferkapasiteter FØR `cuStreamBeginCapture_v2`!).
+    pub fn begin_graph_capture_session<'a>(
+        &'a self,
+        min_x_bytes: usize,
+        min_out_bytes: usize,
+        min_inter_bytes: usize,
+    ) -> Option<CudaDecodeSession<'a>> {
+        if !self.supports_cuda_graphs() {
+            return None;
+        }
+        let begin_cap = self.cu_stream_begin_capture?;
+        let mut ws = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            if !self.ensure_ctx_current() {
+                return None;
+            }
+            if !self.ensure_ws_capacity(
+                &mut ws,
+                min_x_bytes,
+                min_out_bytes,
+                min_inter_bytes,
+                min_inter_bytes,
+            ) {
+                return None;
+            }
+            if let Some(sync) = self.cu_stream_sync {
+                if sync(self.stream) != 0 {
+                    return None;
+                }
+            }
+            if begin_cap(self.stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) != 0 {
+                return None;
+            }
+        }
+        Some(CudaDecodeSession {
+            engine: self,
+            ws,
+            precomputed_attn_norm: false,
+            h_x_write_off: 0,
+            needs_sync_on_drop: false,
+            capturing_graph: true,
+        })
+    }
+
+    #[inline(always)]
+    unsafe fn upload_graph_inputs_and_launch(
+        &self,
+        ws: &CudaWorkspace,
+        graph: &CudaGraphExecHandle,
+        x_init: &[f32],
+        meta: [i32; 4],
+        tok_ple_row: Option<&[f32]>,
+    ) -> bool {
+        let launch = match self.cu_graph_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let x_bytes = x_init.len() * 4;
+        if x_bytes > ws.state_cap_bytes {
+            return false;
+        }
+        let ple_bytes = tok_ple_row.map(|p| p.len() * 4).unwrap_or(0);
+        if ple_bytes > ws.x_cap_bytes {
+            return false;
+        }
+        let off_meta = (x_bytes + 255) & !255;
+        let off_ple = (off_meta + 256) & !255;
+        let total_staged = off_ple + ple_bytes;
+
+        if let (Some(htod_async), true) = (
+            self.cu_memcpy_htod_async,
+            self.stream != 0 && !ws.h_x_pinned.is_null() && total_staged <= ws.h_x_cap_bytes,
+        ) {
+            let base = ws.h_x_pinned as *mut u8;
+            std::ptr::copy_nonoverlapping(x_init.as_ptr() as *const u8, base, x_bytes);
+            std::ptr::copy_nonoverlapping(meta.as_ptr() as *const u8, base.add(off_meta), 16);
+            if htod_async(ws.d_state_x, base as *const c_void, x_bytes, self.stream) != 0
+                || htod_async(
+                    ws.d_decode_meta,
+                    base.add(off_meta) as *const c_void,
+                    16,
+                    self.stream,
+                ) != 0
+            {
+                return false;
+            }
+            if let Some(ple) = tok_ple_row {
+                std::ptr::copy_nonoverlapping(ple.as_ptr() as *const u8, base.add(off_ple), ple_bytes);
+                if htod_async(
+                    ws.d_x,
+                    base.add(off_ple) as *const c_void,
+                    ple_bytes,
+                    self.stream,
+                ) != 0
+                {
+                    return false;
+                }
+            }
+        } else {
+            if (self.cu_memcpy_htod)(ws.d_state_x, x_init.as_ptr() as *const c_void, x_bytes) != 0
+                || (self.cu_memcpy_htod)(ws.d_decode_meta, meta.as_ptr() as *const c_void, 16) != 0
+            {
+                return false;
+            }
+            if let Some(ple) = tok_ple_row {
+                if (self.cu_memcpy_htod)(ws.d_x, ple.as_ptr() as *const c_void, ple_bytes) != 0 {
+                    return false;
+                }
+            }
+        }
+        launch(graph.graph_exec, self.stream) == 0
+    }
+
+    /// Kjører en innfanget CUDA Graph i 1 driver-kall og henter `d_state_x` (for hybrid prefiks / no-logits!).
+    pub fn replay_graph_for_state_x(
+        &self,
+        graph: &CudaGraphExecHandle,
+        x_init: &[f32],
+        meta: [i32; 4],
+        tok_ple_row: Option<&[f32]>,
+        dst_x: Option<&mut [f32]>,
+    ) -> bool {
+        let ws = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            if !self.ensure_ctx_current() {
+                return false;
+            }
+            if !self.upload_graph_inputs_and_launch(&ws, graph, x_init, meta, tok_ple_row) {
+                return false;
+            }
+            if let Some(dst) = dst_x {
+                self.dtoh_fast(&ws, dst, ws.d_state_x)
+            } else if let Some(sync) = self.cu_stream_sync {
+                sync(self.stream) == 0
+            } else {
+                true
+            }
+        }
+    }
+
+    /// Kjører en innfanget CUDA Graph (inkl. `output_norm + lm_head` -> `d_out`), påfører GPU softcap og returnerer logits!
+    pub fn replay_graph_for_logits(
+        &self,
+        graph: &CudaGraphExecHandle,
+        x_init: &[f32],
+        meta: [i32; 4],
+        tok_ple_row: Option<&[f32]>,
+        vocab_size: usize,
+        softcap: f32,
+    ) -> Option<Vec<f32>> {
+        let ws = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
+        if vocab_size * 4 > ws.out_cap_bytes {
+            return None;
+        }
+        unsafe {
+            if !self.ensure_ctx_current() {
+                return None;
+            }
+            if !self.upload_graph_inputs_and_launch(&ws, graph, x_init, meta, tok_ple_row) {
+                return None;
+            }
+            if softcap > 0.0 {
+                let mut a_l = ws.d_out;
+                let mut a_n = vocab_size as i32;
+                let mut a_c = softcap;
+                let mut params: [*mut c_void; 3] = [
+                    &mut a_l as *mut u64 as *mut c_void,
+                    &mut a_n as *mut i32 as *mut c_void,
+                    &mut a_c as *mut f32 as *mut c_void,
+                ];
+                let grid_x = (((vocab_size as u32) + 255) / 256).min(16384).max(1);
+                if (self.cu_launch_kernel)(
+                    self.fn_logit_softcap,
+                    grid_x,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    self.stream,
+                    params.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                ) != 0
+                {
+                    return None;
+                }
+            }
+            let mut logits = vec![0.0f32; vocab_size];
+            if !self.dtoh_fast(&ws, &mut logits, ws.d_out) {
+                return None;
+            }
+            Some(logits)
+        }
+    }
+
+    /// Kjører innfanget CUDA Graph + GPU Softcap + GPU Repeat Penalty + 8B Greedy / <1KB Candidate Extraction!
+    pub fn replay_graph_for_fast_logits(
+        &self,
+        graph: &CudaGraphExecHandle,
+        x_init: &[f32],
+        meta: [i32; 4],
+        tok_ple_row: Option<&[f32]>,
+        vocab_size: usize,
+        softcap: f32,
+        recent_tokens: &[u32],
+        repeat_penalty: f32,
+        temperature: f32,
+    ) -> Option<GpuFastLogits> {
+        let ws = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
+        if vocab_size * 4 > ws.out_cap_bytes {
+            return None;
+        }
+        unsafe {
+            if !self.ensure_ctx_current() {
+                return None;
+            }
+            if !self.upload_graph_inputs_and_launch(&ws, graph, x_init, meta, tok_ple_row) {
+                return None;
+            }
+            self.postprocess_logits_fast_inner(
+                &ws,
+                vocab_size,
+                softcap,
+                recent_tokens,
+                repeat_penalty,
+                temperature,
+            )
+        }
+    }
+
+    /// Felles GPU-postprosessering på `ws.d_out`: softcap + repeat penalty + argmax/kandidat-filtrering (8B eller <1KB DtoH!).
+    unsafe fn postprocess_logits_fast_inner(
+        &self,
+        ws: &CudaWorkspace,
+        vocab_size: usize,
+        softcap: f32,
+        recent_tokens: &[u32],
+        repeat_penalty: f32,
+        temperature: f32,
+    ) -> Option<GpuFastLogits> {
+        const D_RECENT_OFF: u64 = 0;
+        const D_BMAX_VAL_OFF: u64 = 256;
+        const D_BMAX_IDX_OFF: u64 = 768;
+        const D_OUT_MAX_VAL_OFF: u64 = 1280;
+        const D_OUT_MAX_IDX_OFF: u64 = 1284;
+        const D_CAND_CNT_OFF: u64 = 1288;
+        const D_CAND_PAIRS_OFF: u64 = 1296;
+        const MAX_CANDS: usize = 4096;
+        const FAST_INLINE_CANDS: usize = 256;
+
+        let d_recent = ws.d_tok_meta + D_RECENT_OFF;
+        let d_bmax_val = ws.d_tok_meta + D_BMAX_VAL_OFF;
+        let d_bmax_idx = ws.d_tok_meta + D_BMAX_IDX_OFF;
+        let d_out_max_val = ws.d_tok_meta + D_OUT_MAX_VAL_OFF;
+        let d_out_max_idx = ws.d_tok_meta + D_OUT_MAX_IDX_OFF;
+        let d_cand_cnt = ws.d_tok_meta + D_CAND_CNT_OFF;
+        let d_cand_pairs = ws.d_tok_meta + D_CAND_PAIRS_OFF;
+
+        // Dedupliser de siste 64 unike nylige tokenene på host (maks 256 bytes, ~100 ns!)
+        let mut uniq_recent = [0u32; 64];
+        let mut n_recent = 0usize;
+        if repeat_penalty > 1.001 && !recent_tokens.is_empty() {
+            let start = recent_tokens.len().saturating_sub(64);
+            for &tok in &recent_tokens[start..] {
+                if (tok as usize) < vocab_size && !uniq_recent[..n_recent].contains(&tok) {
+                    uniq_recent[n_recent] = tok;
+                    n_recent += 1;
+                    if n_recent == 64 {
+                        break;
+                    }
+                }
+            }
+            if n_recent > 0 {
+                let bytes = n_recent * 4;
+                if let (Some(htod_async), true) = (
+                    self.cu_memcpy_htod_async,
+                    self.stream != 0 && !ws.h_x_pinned.is_null() && ws.h_x_cap_bytes >= 512,
+                ) {
+                    // Bruk siste 512 bytes av h_x_pinned slik at evt. pågående graph-HtoD ved offset 0 ikke berøres!
+                    let ptr = (ws.h_x_pinned as *mut u8).add(ws.h_x_cap_bytes - 512);
+                    std::ptr::copy_nonoverlapping(uniq_recent.as_ptr() as *const u8, ptr, bytes);
+                    if htod_async(d_recent, ptr as *const c_void, bytes, self.stream) != 0 {
+                        return None;
+                    }
+                } else if (self.cu_memcpy_htod)(
+                    d_recent,
+                    uniq_recent.as_ptr() as *const c_void,
+                    bytes,
+                ) != 0
+                {
+                    return None;
+                }
+            }
+        }
+
+        // Steg 1: Softcap + Repeat Penalty + per-blokk argmax (128 blokker x 256 tråder)
+        let n_blocks = 128i32;
+        let mut a_l = ws.d_out;
+        let mut a_v = vocab_size as i32;
+        let mut a_cap = softcap;
+        let mut a_rec = if n_recent > 0 { d_recent } else { 0u64 };
+        let mut a_nr = n_recent as i32;
+        let mut a_pen = repeat_penalty;
+        let mut a_bmv = d_bmax_val;
+        let mut a_bmi = d_bmax_idx;
+        let mut p1: [*mut c_void; 8] = [
+            &mut a_l as *mut u64 as *mut c_void,
+            &mut a_v as *mut i32 as *mut c_void,
+            &mut a_cap as *mut f32 as *mut c_void,
+            &mut a_rec as *mut u64 as *mut c_void,
+            &mut a_nr as *mut i32 as *mut c_void,
+            &mut a_pen as *mut f32 as *mut c_void,
+            &mut a_bmv as *mut u64 as *mut c_void,
+            &mut a_bmi as *mut u64 as *mut c_void,
+        ];
+        if (self.cu_launch_kernel)(
+            self.fn_logit_softcap_max,
+            n_blocks as u32,
+            1,
+            1,
+            256,
+            1,
+            1,
+            0,
+            self.stream,
+            p1.as_mut_ptr(),
+            std::ptr::null_mut(),
+        ) != 0
+        {
+            return None;
+        }
+
+        // Steg 2a: Reduser 128 blokk-maks til global (max_val, max_idx) og nullstill cand_count
+        let mut a_nb = n_blocks;
+        let mut a_omv = d_out_max_val;
+        let mut a_omi = d_out_max_idx;
+        let mut a_cc = d_cand_cnt;
+        let mut p2a: [*mut c_void; 6] = [
+            &mut a_bmv as *mut u64 as *mut c_void,
+            &mut a_bmi as *mut u64 as *mut c_void,
+            &mut a_nb as *mut i32 as *mut c_void,
+            &mut a_omv as *mut u64 as *mut c_void,
+            &mut a_omi as *mut u64 as *mut c_void,
+            &mut a_cc as *mut u64 as *mut c_void,
+        ];
+        if (self.cu_launch_kernel)(
+            self.fn_logit_argmax_reduce,
+            1,
+            1,
+            1,
+            128,
+            1,
+            1,
+            0,
+            self.stream,
+            p2a.as_mut_ptr(),
+            std::ptr::null_mut(),
+        ) != 0
+        {
+            return None;
+        }
+
+        // Greedy hurtigutgang: kun 8 bytes PCIe DtoH!
+        if temperature <= 1e-5 {
+            let mut hdr = [0u32; 2];
+            if let (Some(dtoh_async), Some(sync), true) = (
+                self.cu_memcpy_dtoh_async,
+                self.cu_stream_sync,
+                self.stream != 0 && !ws.h_out_pinned.is_null() && ws.h_out_cap_bytes >= 16,
+            ) {
+                if dtoh_async(ws.h_out_pinned, d_out_max_val, 8, self.stream) != 0
+                    || sync(self.stream) != 0
+                {
+                    return None;
+                }
+                std::ptr::copy_nonoverlapping(ws.h_out_pinned as *const u8, hdr.as_mut_ptr() as *mut u8, 8);
+            } else {
+                if let Some(sync) = self.cu_stream_sync {
+                    if self.stream != 0 {
+                        let _ = sync(self.stream);
+                    }
+                }
+                if (self.cu_memcpy_dtoh)(hdr.as_mut_ptr() as *mut c_void, d_out_max_val, 8) != 0 {
+                    return None;
+                }
+            }
+            return Some(GpuFastLogits::Greedy(hdr[1]));
+        }
+
+        // Steg 2b: Filtrer alle kandidater >= global_max - 14.0*temp på GPU!
+        let mut a_temp = temperature;
+        let mut a_cpairs = d_cand_pairs;
+        let mut a_mc = MAX_CANDS as i32;
+        let mut p2b: [*mut c_void; 7] = [
+            &mut a_l as *mut u64 as *mut c_void,
+            &mut a_v as *mut i32 as *mut c_void,
+            &mut a_omv as *mut u64 as *mut c_void,
+            &mut a_temp as *mut f32 as *mut c_void,
+            &mut a_cpairs as *mut u64 as *mut c_void,
+            &mut a_cc as *mut u64 as *mut c_void,
+            &mut a_mc as *mut i32 as *mut c_void,
+        ];
+        if (self.cu_launch_kernel)(
+            self.fn_logit_filter_candidates,
+            128,
+            1,
+            1,
+            256,
+            1,
+            1,
+            0,
+            self.stream,
+            p2b.as_mut_ptr(),
+            std::ptr::null_mut(),
+        ) != 0
+        {
+            return None;
+        }
+
+        // Last ned kun 12 bytes header (max_val, max_idx, cand_count) først!
+        const INLINE_BYTES: usize = 16 + FAST_INLINE_CANDS * 8;
+        let mut inline_buf = [0u32; INLINE_BYTES / 4];
+        if let (Some(dtoh_async), Some(sync), true) = (
+            self.cu_memcpy_dtoh_async,
+            self.cu_stream_sync,
+            self.stream != 0 && !ws.h_out_pinned.is_null() && ws.h_out_cap_bytes >= INLINE_BYTES,
+        ) {
+            if dtoh_async(ws.h_out_pinned, d_out_max_val, INLINE_BYTES, self.stream) != 0
+                || sync(self.stream) != 0
+            {
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(
+                ws.h_out_pinned as *const u8,
+                inline_buf.as_mut_ptr() as *mut u8,
+                INLINE_BYTES,
+            );
+        } else {
+            if let Some(sync) = self.cu_stream_sync {
+                if self.stream != 0 {
+                    let _ = sync(self.stream);
+                }
+            }
+            if (self.cu_memcpy_dtoh)(
+                inline_buf.as_mut_ptr() as *mut c_void,
+                d_out_max_val,
+                INLINE_BYTES,
+            ) != 0
+            {
+                return None;
+            }
+        }
+
+        let max_logit = f32::from_bits(inline_buf[0]);
+        let max_idx = inline_buf[1];
+        let cand_cnt = inline_buf[2] as usize;
+        if !max_logit.is_finite() || cand_cnt <= 1 {
+            return Some(GpuFastLogits::Greedy(max_idx));
+        }
+        if cand_cnt > MAX_CANDS {
+            // Sjelden ekstrem-temp fallback: hent hele logit-vektoren (allerede softcapped + penalized!)
+            let mut logits = vec![0.0f32; vocab_size];
+            if !self.dtoh_fast(ws, &mut logits, ws.d_out) {
+                return None;
+            }
+            return Some(GpuFastLogits::Full(logits));
+        }
+
+        let mut candidates: Vec<(u32, f32)> = Vec::with_capacity(cand_cnt);
+        let inline_take = cand_cnt.min(FAST_INLINE_CANDS);
+        for i in 0..inline_take {
+            let id = inline_buf[4 + i * 2];
+            let val = f32::from_bits(inline_buf[4 + i * 2 + 1]);
+            candidates.push((id, val));
+        }
+        if cand_cnt > FAST_INLINE_CANDS {
+            let rem = cand_cnt - FAST_INLINE_CANDS;
+            let mut extra = vec![0u32; rem * 2];
+            if (self.cu_memcpy_dtoh)(
+                extra.as_mut_ptr() as *mut c_void,
+                d_cand_pairs + (FAST_INLINE_CANDS * 8) as u64,
+                rem * 8,
+            ) != 0
+            {
+                return None;
+            }
+            for i in 0..rem {
+                candidates.push((extra[i * 2], f32::from_bits(extra[i * 2 + 1])));
+            }
+        }
+        Some(GpuFastLogits::Candidates {
+            max_logit,
+            candidates,
         })
     }
 }
@@ -3132,6 +4130,7 @@ impl<'a> CudaDecodeSession<'a> {
         head_dim: usize,
         start_t: usize,
         end_t: usize,
+        is_swa: bool,
         scale: f32,
         softcap: f32,
     ) -> bool {
@@ -3147,39 +4146,71 @@ impl<'a> CudaDecodeSession<'a> {
         let mut a_nkv = n_kv_heads as i32;
         let mut a_hd = head_dim as i32;
         let mut a_gqa = gqa_ratio as i32;
-        let mut a_st = start_t as i32;
-        let mut a_et = end_t as i32;
         let mut a_sc = scale;
         let mut a_cap = softcap;
-        let mut params: [*mut c_void; 12] = [
-            &mut a_q as *mut u64 as *mut c_void,
-            &mut a_kc as *mut u64 as *mut c_void,
-            &mut a_vc as *mut u64 as *mut c_void,
-            &mut a_out as *mut u64 as *mut c_void,
-            &mut a_q8 as *mut u64 as *mut c_void,
-            &mut a_nkv as *mut i32 as *mut c_void,
-            &mut a_hd as *mut i32 as *mut c_void,
-            &mut a_gqa as *mut i32 as *mut c_void,
-            &mut a_st as *mut i32 as *mut c_void,
-            &mut a_et as *mut i32 as *mut c_void,
-            &mut a_sc as *mut f32 as *mut c_void,
-            &mut a_cap as *mut f32 as *mut c_void,
-        ];
         // Shared memory: (head_dim + 16 + 8 * head_dim) * 4 bytes
         let smem_bytes = ((9 * head_dim + 16) * 4) as u32;
-        (self.engine.cu_launch_kernel)(
-            self.engine.fn_flash_attn_f16,
-            n_heads as u32,
-            1,
-            1,
-            256,
-            1,
-            1,
-            smem_bytes,
-            self.engine.stream,
-            params.as_mut_ptr(),
-            std::ptr::null_mut(),
-        ) == 0
+        if self.capturing_graph {
+            let mut a_meta = self.ws.d_decode_meta;
+            let mut a_swa = if is_swa { 1i32 } else { 0i32 };
+            let mut params: [*mut c_void; 12] = [
+                &mut a_q as *mut u64 as *mut c_void,
+                &mut a_kc as *mut u64 as *mut c_void,
+                &mut a_vc as *mut u64 as *mut c_void,
+                &mut a_out as *mut u64 as *mut c_void,
+                &mut a_q8 as *mut u64 as *mut c_void,
+                &mut a_nkv as *mut i32 as *mut c_void,
+                &mut a_hd as *mut i32 as *mut c_void,
+                &mut a_gqa as *mut i32 as *mut c_void,
+                &mut a_meta as *mut u64 as *mut c_void,
+                &mut a_swa as *mut i32 as *mut c_void,
+                &mut a_sc as *mut f32 as *mut c_void,
+                &mut a_cap as *mut f32 as *mut c_void,
+            ];
+            (self.engine.cu_launch_kernel)(
+                self.engine.fn_flash_attn_f16_meta,
+                n_heads as u32,
+                1,
+                1,
+                256,
+                1,
+                1,
+                smem_bytes,
+                self.engine.stream,
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) == 0
+        } else {
+            let mut a_st = start_t as i32;
+            let mut a_et = end_t as i32;
+            let mut params: [*mut c_void; 12] = [
+                &mut a_q as *mut u64 as *mut c_void,
+                &mut a_kc as *mut u64 as *mut c_void,
+                &mut a_vc as *mut u64 as *mut c_void,
+                &mut a_out as *mut u64 as *mut c_void,
+                &mut a_q8 as *mut u64 as *mut c_void,
+                &mut a_nkv as *mut i32 as *mut c_void,
+                &mut a_hd as *mut i32 as *mut c_void,
+                &mut a_gqa as *mut i32 as *mut c_void,
+                &mut a_st as *mut i32 as *mut c_void,
+                &mut a_et as *mut i32 as *mut c_void,
+                &mut a_sc as *mut f32 as *mut c_void,
+                &mut a_cap as *mut f32 as *mut c_void,
+            ];
+            (self.engine.cu_launch_kernel)(
+                self.engine.fn_flash_attn_f16,
+                n_heads as u32,
+                1,
+                1,
+                256,
+                1,
+                1,
+                smem_bytes,
+                self.engine.stream,
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) == 0
+        }
     }
 
     #[inline(always)]
@@ -3202,7 +4233,11 @@ impl<'a> CudaDecodeSession<'a> {
     ) -> bool {
         let (has_kv_i, d_kc, d_vc) = match own_kv.as_deref_mut() {
             Some(kv) => {
-                if !kv.ensure_capacity(pos + 1) {
+                if self.capturing_graph {
+                    if pos + 1 > kv.cap_tokens {
+                        return false;
+                    }
+                } else if !kv.ensure_capacity(pos + 1) {
                     return false;
                 }
                 (1i32, kv.d_k, kv.d_v)
@@ -3221,44 +4256,79 @@ impl<'a> CudaDecodeSession<'a> {
         let mut a_nkv = n_kv_heads as i32;
         let mut a_hd = head_dim as i32;
         let mut a_rd = rope_dim as i32;
-        let mut a_pos = pos as i32;
         let mut a_base = rope_base;
         let mut a_eps = eps;
         let mut a_hkv = has_kv_i;
-        let mut params: [*mut c_void; 16] = [
-            &mut a_q as *mut u64 as *mut c_void,
-            &mut a_kin as *mut u64 as *mut c_void,
-            &mut a_vin as *mut u64 as *mut c_void,
-            &mut a_qn as *mut u64 as *mut c_void,
-            &mut a_kn as *mut u64 as *mut c_void,
-            &mut a_ff as *mut u64 as *mut c_void,
-            &mut a_kc as *mut u64 as *mut c_void,
-            &mut a_vc as *mut u64 as *mut c_void,
-            &mut a_nh as *mut i32 as *mut c_void,
-            &mut a_nkv as *mut i32 as *mut c_void,
-            &mut a_hd as *mut i32 as *mut c_void,
-            &mut a_rd as *mut i32 as *mut c_void,
-            &mut a_pos as *mut i32 as *mut c_void,
-            &mut a_base as *mut f32 as *mut c_void,
-            &mut a_eps as *mut f32 as *mut c_void,
-            &mut a_hkv as *mut i32 as *mut c_void,
-        ];
         let grid_x = (n_heads + if has_kv_i != 0 { 2 * n_kv_heads } else { 0 }) as u32;
         let smem_bytes = (head_dim * 4) as u32;
-        let ok = (self.engine.cu_launch_kernel)(
-            self.engine.fn_gemma4_qkv_norm_rope_kv,
-            grid_x,
-            1,
-            1,
-            256,
-            1,
-            1,
-            smem_bytes,
-            self.engine.stream,
-            params.as_mut_ptr(),
-            std::ptr::null_mut(),
-        ) == 0;
-        if ok {
+        let ok = if self.capturing_graph {
+            let mut a_meta = self.ws.d_decode_meta;
+            let mut params: [*mut c_void; 16] = [
+                &mut a_q as *mut u64 as *mut c_void,
+                &mut a_kin as *mut u64 as *mut c_void,
+                &mut a_vin as *mut u64 as *mut c_void,
+                &mut a_qn as *mut u64 as *mut c_void,
+                &mut a_kn as *mut u64 as *mut c_void,
+                &mut a_ff as *mut u64 as *mut c_void,
+                &mut a_kc as *mut u64 as *mut c_void,
+                &mut a_vc as *mut u64 as *mut c_void,
+                &mut a_nh as *mut i32 as *mut c_void,
+                &mut a_nkv as *mut i32 as *mut c_void,
+                &mut a_hd as *mut i32 as *mut c_void,
+                &mut a_rd as *mut i32 as *mut c_void,
+                &mut a_meta as *mut u64 as *mut c_void,
+                &mut a_base as *mut f32 as *mut c_void,
+                &mut a_eps as *mut f32 as *mut c_void,
+                &mut a_hkv as *mut i32 as *mut c_void,
+            ];
+            (self.engine.cu_launch_kernel)(
+                self.engine.fn_gemma4_qkv_norm_rope_kv_meta,
+                grid_x,
+                1,
+                1,
+                256,
+                1,
+                1,
+                smem_bytes,
+                self.engine.stream,
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) == 0
+        } else {
+            let mut a_pos = pos as i32;
+            let mut params: [*mut c_void; 16] = [
+                &mut a_q as *mut u64 as *mut c_void,
+                &mut a_kin as *mut u64 as *mut c_void,
+                &mut a_vin as *mut u64 as *mut c_void,
+                &mut a_qn as *mut u64 as *mut c_void,
+                &mut a_kn as *mut u64 as *mut c_void,
+                &mut a_ff as *mut u64 as *mut c_void,
+                &mut a_kc as *mut u64 as *mut c_void,
+                &mut a_vc as *mut u64 as *mut c_void,
+                &mut a_nh as *mut i32 as *mut c_void,
+                &mut a_nkv as *mut i32 as *mut c_void,
+                &mut a_hd as *mut i32 as *mut c_void,
+                &mut a_rd as *mut i32 as *mut c_void,
+                &mut a_pos as *mut i32 as *mut c_void,
+                &mut a_base as *mut f32 as *mut c_void,
+                &mut a_eps as *mut f32 as *mut c_void,
+                &mut a_hkv as *mut i32 as *mut c_void,
+            ];
+            (self.engine.cu_launch_kernel)(
+                self.engine.fn_gemma4_qkv_norm_rope_kv,
+                grid_x,
+                1,
+                1,
+                256,
+                1,
+                1,
+                smem_bytes,
+                self.engine.stream,
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) == 0
+        };
+        if ok && !self.capturing_graph {
             if let Some(kv) = own_kv {
                 if pos + 1 > kv.len_tokens {
                     kv.len_tokens = pos + 1;
@@ -3266,6 +4336,57 @@ impl<'a> CudaDecodeSession<'a> {
             }
         }
         ok
+    }
+
+    #[inline(always)]
+    unsafe fn launch_post_norm_add2_norm_q8(
+        &self,
+        d_x: u64,
+        d_delta1: u64,
+        d_delta2: u64,
+        d_post_norm_w: u64,
+        res_scale: f32,
+        d_next_norm_w: u64,
+        d_out_norm_f32: u64,
+        d_out_q8: u64,
+        dim: usize,
+        eps: f32,
+    ) -> bool {
+        let mut a_x = d_x;
+        let mut a_d1 = d_delta1;
+        let mut a_d2 = d_delta2;
+        let mut a_pw = d_post_norm_w;
+        let mut a_sc = res_scale;
+        let mut a_nw = d_next_norm_w;
+        let mut a_of = d_out_norm_f32;
+        let mut a_oq = d_out_q8;
+        let mut a_dim = dim as i32;
+        let mut a_eps = eps;
+        let mut params: [*mut c_void; 10] = [
+            &mut a_x as *mut u64 as *mut c_void,
+            &mut a_d1 as *mut u64 as *mut c_void,
+            &mut a_d2 as *mut u64 as *mut c_void,
+            &mut a_pw as *mut u64 as *mut c_void,
+            &mut a_sc as *mut f32 as *mut c_void,
+            &mut a_nw as *mut u64 as *mut c_void,
+            &mut a_of as *mut u64 as *mut c_void,
+            &mut a_oq as *mut u64 as *mut c_void,
+            &mut a_dim as *mut i32 as *mut c_void,
+            &mut a_eps as *mut f32 as *mut c_void,
+        ];
+        (self.engine.cu_launch_kernel)(
+            self.engine.fn_post_norm_add2_norm_q8,
+            1,
+            1,
+            1,
+            256,
+            1,
+            1,
+            0,
+            self.engine.stream,
+            params.as_mut_ptr(),
+            std::ptr::null_mut(),
+        ) == 0
     }
 
     #[inline(always)]
@@ -3317,8 +4438,9 @@ impl<'a> CudaDecodeSession<'a> {
     }
 
     #[inline(always)]
-    unsafe fn launch_q4_0_qkv_fused(
+    unsafe fn launch_qkv_fused(
         &self,
+        dtype: GgmlDType,
         d_wq: u64,
         d_wk: u64,
         d_wv: u64,
@@ -3330,7 +4452,25 @@ impl<'a> CudaDecodeSession<'a> {
         n_k: usize,
         n_v: usize,
         k: usize,
-    ) -> bool {
+    ) -> Option<bool> {
+        let (func, rows_per_blk) = match dtype {
+            GgmlDType::Q4_0
+                if n_q % 4 == 0 && n_k % 4 == 0 && n_v % 4 == 0 && k % 32 == 0 =>
+            {
+                (self.engine.fn_q4_0_q8_1_qkv, 16u32)
+            }
+            GgmlDType::Q5_1
+                if n_q % 4 == 0 && n_k % 4 == 0 && n_v % 4 == 0 && k % 32 == 0 =>
+            {
+                (self.engine.fn_q5_1_q8_1_qkv, 16u32)
+            }
+            GgmlDType::Q4K
+                if n_q % 2 == 0 && n_k % 2 == 0 && n_v % 2 == 0 && k % 256 == 0 =>
+            {
+                (self.engine.fn_q4k_q8_1_qkv, 8u32)
+            }
+            _ => return None,
+        };
         let mut a_wq = d_wq;
         let mut a_wk = d_wk;
         let mut a_wv = d_wv;
@@ -3356,22 +4496,84 @@ impl<'a> CudaDecodeSession<'a> {
             &mut a_k as *mut i32 as *mut c_void,
         ];
         let total_n = (n_q + n_k + n_v) as u32;
-        let needed_blocks = (total_n + 15) / 16;
+        let needed_blocks = (total_n + rows_per_blk - 1) / rows_per_blk;
         let cap = self.engine.max_grid_x.load(Ordering::Relaxed).max(8);
         let grid_x = needed_blocks.min(cap).max(1);
-        (self.engine.cu_launch_kernel)(
-            self.engine.fn_q4_0_q8_1_qkv,
-            grid_x,
-            1,
-            1,
-            128,
-            1,
-            1,
-            0,
-            self.engine.stream,
-            params.as_mut_ptr(),
-            std::ptr::null_mut(),
-        ) == 0
+        Some(
+            (self.engine.cu_launch_kernel)(
+                func,
+                grid_x,
+                1,
+                1,
+                128,
+                1,
+                1,
+                0,
+                self.engine.stream,
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) == 0,
+        )
+    }
+
+    /// Super-fusjonert Gate+Up+GeGLU/SwiGLU -> direkte Q8_1 i `d_out_q8` (eliminerer 1 launch + 5.8 MB global trafik/tok!).
+    /// MERK: `d_out_q8` MÅ IKKE overlappe `d_q8_in` (bruk `ws.d_inter1` som `d_out_q8`)!
+    #[inline(always)]
+    unsafe fn launch_gate_up_act_q8_fused(
+        &self,
+        gate: &CudaWeightBuffer,
+        up: &CudaWeightBuffer,
+        d_q8_in: u64,
+        d_out_q8: u64,
+        n: usize,
+        k: usize,
+        use_gelu: bool,
+    ) -> Option<bool> {
+        if gate.dtype != up.dtype || n % 32 != 0 || k % gate.dtype.block_size() != 0 {
+            return None;
+        }
+        let func = match gate.dtype {
+            GgmlDType::Q4_0 => self.engine.fn_q4_0_q8_1_gate_up_act_q8,
+            GgmlDType::Q4K => self.engine.fn_q4k_q8_1_gate_up_act_q8,
+            GgmlDType::Q5_1 => self.engine.fn_q5_1_q8_1_gate_up_act_q8,
+            _ => return None,
+        };
+        let mut a_wg = gate.d_ptr;
+        let mut a_wu = up.d_ptr;
+        let mut a_x = d_q8_in;
+        let mut a_of = 0u64;
+        let mut a_oq = d_out_q8;
+        let mut a_n = n as i32;
+        let mut a_k = k as i32;
+        let mut a_g = if use_gelu { 1i32 } else { 0i32 };
+        let mut params: [*mut c_void; 8] = [
+            &mut a_wg as *mut u64 as *mut c_void,
+            &mut a_wu as *mut u64 as *mut c_void,
+            &mut a_x as *mut u64 as *mut c_void,
+            &mut a_of as *mut u64 as *mut c_void,
+            &mut a_oq as *mut u64 as *mut c_void,
+            &mut a_n as *mut i32 as *mut c_void,
+            &mut a_k as *mut i32 as *mut c_void,
+            &mut a_g as *mut i32 as *mut c_void,
+        ];
+        let n_q8_blks = (n / 32) as u32;
+        let cap = self.engine.max_grid_x.load(Ordering::Relaxed).max(8);
+        let grid_x = n_q8_blks.min(cap).max(1);
+        Some(
+            (self.engine.cu_launch_kernel)(
+                func,
+                grid_x,
+                1,
+                1,
+                256,
+                1,
+                1,
+                0,
+                self.engine.stream,
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) == 0,
+        )
     }
 
     #[inline(always)]
@@ -3429,6 +4631,215 @@ impl<'a> CudaDecodeSession<'a> {
         )
     }
 
+    /// Felles super-fusjonert FFN-kjøring: `ffn_gate + ffn_up + GeGLU/SwiGLU + Q8_1 -> ffn_down` -> `d_out`.
+    #[inline(always)]
+    unsafe fn launch_ffn_block_to_out(
+        &self,
+        ffn_gate: &CudaWeightBuffer,
+        ffn_up: &CudaWeightBuffer,
+        ffn_down: &CudaWeightBuffer,
+        d_in_f32: u64,
+        d_in_q8: Option<u64>,
+        d_out: u64,
+        n_embd: usize,
+        ffn_inter: usize,
+        use_gelu: bool,
+    ) -> bool {
+        let down_uses_q8 = ffn_inter % 32 == 0
+            && ffn_inter % ffn_down.dtype.block_size() == 0
+            && self.engine.q8_1_kernel_for_dtype(ffn_down.dtype).is_some()
+            && (ffn_inter / 32) * 40 <= self.ws.inter1_cap_bytes;
+
+        if down_uses_q8 {
+            if let Some(dq8) = d_in_q8 {
+                if let Some(ok) = self.launch_gate_up_act_q8_fused(
+                    ffn_gate,
+                    ffn_up,
+                    dq8,
+                    self.ws.d_inter1,
+                    ffn_inter,
+                    n_embd,
+                    use_gelu,
+                ) {
+                    if !ok {
+                        return false;
+                    }
+                    return self.engine.launch_matmul_q8_1_ptr(
+                        ffn_down.d_ptr,
+                        ffn_down.dtype,
+                        self.ws.d_inter1,
+                        d_out,
+                        n_embd,
+                        ffn_inter,
+                    );
+                }
+            }
+        }
+
+        let fused_gu_res = d_in_q8.and_then(|dq8| {
+            self.launch_gate_up_act_fused(
+                ffn_gate,
+                ffn_up,
+                dq8,
+                self.ws.d_inter1,
+                ffn_inter,
+                n_embd,
+                use_gelu,
+            )
+        });
+        if let Some(ok) = fused_gu_res {
+            if !ok {
+                return false;
+            }
+        } else if !self.engine.launch_matmul_1tok_smart(
+            ffn_gate.d_ptr,
+            ffn_gate.dtype,
+            d_in_f32,
+            d_in_q8,
+            self.ws.d_inter1,
+            ffn_inter,
+            n_embd,
+        ) || !self.engine.launch_matmul_1tok_smart(
+            ffn_up.d_ptr,
+            ffn_up.dtype,
+            d_in_f32,
+            d_in_q8,
+            self.ws.d_inter2,
+            ffn_inter,
+            n_embd,
+        ) || !self.launch_act_gated(self.ws.d_inter1, self.ws.d_inter2, ffn_inter, use_gelu)
+        {
+            return false;
+        }
+        let d_q8_dn = self
+            .engine
+            .maybe_quantize_q8_for_1tok(&self.ws, self.ws.d_inter1, 1, ffn_inter);
+        self.engine.launch_matmul_1tok_smart(
+            ffn_down.d_ptr,
+            ffn_down.dtype,
+            self.ws.d_inter1,
+            d_q8_dn,
+            d_out,
+            n_embd,
+            ffn_inter,
+        )
+    }
+
+    /// Beregner ALL Gemma 4 PLE (`per_layer_model_proj` + RMSNorm + add `tok_ple_row`) 100 % på GPU
+    /// inn i `ws.d_ple_all`! Hvis `tok_ple_row` er `Some`, lastes den opp asynkront til `ws.d_x` først
+    /// (i CUDA Graph capture-modus lastes `tok_ple_row` opp til `ws.d_x` FØR `cuGraphLaunch`!).
+    pub fn prepare_gemma4_ple_gpu(
+        &mut self,
+        args: &Gemma4GpuPleSetupArgs<'_>,
+        tok_ple_row: Option<&[f32]>,
+    ) -> bool {
+        let total_ple = args.n_layers * args.n_ple;
+        let ple_bytes = total_ple * 4;
+        if total_ple == 0 || ple_bytes > 256 * 1024 || ple_bytes > self.ws.x_cap_bytes {
+            return false;
+        }
+        unsafe {
+            if !self.capturing_graph {
+                if !self
+                    .engine
+                    .ensure_ws_capacity(&mut self.ws, ple_bytes, 0, ple_bytes, 0)
+                {
+                    return false;
+                }
+                if let Some(row) = tok_ple_row {
+                    if row.len() < total_ple || !self.htod_staged_async(self.ws.d_x, &row[..total_ple])
+                    {
+                        return false;
+                    }
+                }
+            } else if ple_bytes > self.ws.inter1_cap_bytes {
+                return false;
+            }
+
+            let d_q8_emb = self
+                .engine
+                .maybe_quantize_q8_for_1tok(&self.ws, self.ws.d_state_x, 1, args.n_embd);
+            if !self.engine.launch_matmul_1tok_smart(
+                args.per_layer_model_proj.d_ptr,
+                args.per_layer_model_proj.dtype,
+                self.ws.d_state_x,
+                d_q8_emb,
+                self.ws.d_inter1,
+                total_ple,
+                args.n_embd,
+            ) {
+                return false;
+            }
+
+            let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+            let tok_ple_scale = (args.n_ple as f32).sqrt() * inv_sqrt2;
+            let proj_eps = args.rms_eps * (args.n_embd as f32);
+
+            let mut a_pr = self.ws.d_inter1;
+            let mut a_tp = self.ws.d_x;
+            let mut a_nw = args.per_layer_proj_norm.d_ptr;
+            let mut a_out = self.ws.d_ple_all;
+            let mut a_nple = args.n_ple as i32;
+            let mut a_eps = proj_eps;
+            let mut a_is2 = inv_sqrt2;
+            let mut a_tsc = tok_ple_scale;
+            let mut params: [*mut c_void; 8] = [
+                &mut a_pr as *mut u64 as *mut c_void,
+                &mut a_tp as *mut u64 as *mut c_void,
+                &mut a_nw as *mut u64 as *mut c_void,
+                &mut a_out as *mut u64 as *mut c_void,
+                &mut a_nple as *mut i32 as *mut c_void,
+                &mut a_eps as *mut f32 as *mut c_void,
+                &mut a_is2 as *mut f32 as *mut c_void,
+                &mut a_tsc as *mut f32 as *mut c_void,
+            ];
+            (self.engine.cu_launch_kernel)(
+                self.engine.fn_gemma4_ple_norm_add,
+                args.n_layers as u32,
+                1,
+                1,
+                256,
+                1,
+                1,
+                0,
+                self.engine.stream,
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) == 0
+        }
+    }
+
+    /// Avslutter CUDA Graph-innfanging og instansierer en kjørbar `CudaGraphExecHandle`.
+    pub fn end_graph_capture(
+        mut self,
+        engine_arc: &Arc<CudaEngine>,
+    ) -> Option<CudaGraphExecHandle> {
+        if !self.capturing_graph {
+            return None;
+        }
+        self.capturing_graph = false;
+        self.needs_sync_on_drop = false;
+        let end_cap = self.engine.cu_stream_end_capture?;
+        let instantiate = self.engine.cu_graph_instantiate?;
+        let destroy_g = self.engine.cu_graph_destroy?;
+        unsafe {
+            let mut graph = 0usize;
+            if end_cap(self.engine.stream, &mut graph) != 0 || graph == 0 {
+                return None;
+            }
+            let mut graph_exec = 0usize;
+            let rc = instantiate(&mut graph_exec, graph, 0);
+            let _ = destroy_g(graph);
+            if rc != 0 || graph_exec == 0 {
+                return None;
+            }
+            Some(CudaGraphExecHandle {
+                graph_exec,
+                engine: engine_arc.clone(),
+            })
+        }
+    }
+
     #[inline(always)]
     unsafe fn launch_act_gated(&self, d_gate: u64, d_up: u64, n: usize, use_gelu: bool) -> bool {
         let mut a_g = d_gate;
@@ -3460,7 +4871,363 @@ impl<'a> CudaDecodeSession<'a> {
         ) == 0
     }
 
+    /// Felles Gemma 4 Attention-blokk (norm -> fusjonert QKV -> norm+RoPE+FP16 KV -> Flash-Decode -> attn_output -> `ws.d_out`).
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_gemma4_attn_to_out(
+        &mut self,
+        n_embd: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        rope_base: f32,
+        rms_eps: f32,
+        pos: usize,
+        is_swa: bool,
+        has_kv: bool,
+        start_t: usize,
+        end_t: usize,
+        attn_norm: &CudaF32Buffer,
+        attn_qkv: Option<&CudaWeightBuffer>,
+        attn_q: Option<&CudaWeightBuffer>,
+        attn_k: Option<&CudaWeightBuffer>,
+        attn_v: Option<&CudaWeightBuffer>,
+        attn_q_norm: &CudaF32Buffer,
+        attn_k_norm: Option<&CudaF32Buffer>,
+        rope_freqs: Option<&CudaF32Buffer>,
+        attn_output: &CudaWeightBuffer,
+        own_kv: Option<&mut CudaKvCacheF16>,
+        shared_kv: Option<&CudaKvCacheF16>,
+    ) -> bool {
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv_heads * head_dim;
+        let can_q8_embd = n_embd % 32 == 0 && (n_embd / 32) * 40 <= self.ws.q8_cap_bytes;
+        let d_q8_ptr = if can_q8_embd { self.ws.d_q8 } else { 0 };
+
+        // 1. Attention RMSNorm + Q8_1 (hopp over hvis forrige lag allerede fusjonerte den!)
+        if !self.precomputed_attn_norm {
+            if !self.launch_post_norm_add_norm_q8(
+                self.ws.d_state_x,
+                0,
+                0,
+                1.0,
+                attn_norm.d_ptr,
+                self.ws.d_norm,
+                d_q8_ptr,
+                n_embd,
+                rms_eps,
+            ) {
+                return false;
+            }
+        }
+        self.precomputed_attn_norm = false;
+        let d_q8 = if can_q8_embd { Some(self.ws.d_q8) } else { None };
+
+        // 2. Q, K, V projeksjoner (fusjonert 1-launch Q+K+V for Q4_0 / Q4_K / Q5_1!)
+        let (d_q_ptr, d_k_ptr, d_v_ptr, v_equals_k) = if let Some(wqkv) = attn_qkv {
+            let total_qkv = q_dim + 2 * kv_dim;
+            if !self.engine.launch_matmul_1tok_smart(
+                wqkv.d_ptr,
+                wqkv.dtype,
+                self.ws.d_norm,
+                d_q8,
+                self.ws.d_q,
+                total_qkv,
+                n_embd,
+            ) {
+                return false;
+            }
+            (
+                self.ws.d_q,
+                self.ws.d_q + (q_dim * 4) as u64,
+                self.ws.d_q + ((q_dim + kv_dim) * 4) as u64,
+                false,
+            )
+        } else {
+            let Some(wq) = attn_q else { return false };
+            let fused_qkv_ok = if let (Some(dq8), true) = (d_q8, has_kv) {
+                if let Some(wk) = attn_k {
+                    if wk.dtype == wq.dtype {
+                        if let Some(wv) = attn_v {
+                            if wv.dtype == wq.dtype {
+                                self.launch_qkv_fused(
+                                    wq.dtype,
+                                    wq.d_ptr,
+                                    wk.d_ptr,
+                                    wv.d_ptr,
+                                    dq8,
+                                    self.ws.d_q,
+                                    self.ws.d_k,
+                                    self.ws.d_v,
+                                    q_dim,
+                                    kv_dim,
+                                    kv_dim,
+                                    n_embd,
+                                )
+                                .map(|ok| (ok, (self.ws.d_q, self.ws.d_k, self.ws.d_v, false)))
+                            } else {
+                                None
+                            }
+                        } else {
+                            // Alternative Attention V = K: fusjoner Q + K i 1 launch!
+                            self.launch_qkv_fused(
+                                wq.dtype,
+                                wq.d_ptr,
+                                wk.d_ptr,
+                                0,
+                                dq8,
+                                self.ws.d_q,
+                                self.ws.d_k,
+                                0,
+                                q_dim,
+                                kv_dim,
+                                0,
+                                n_embd,
+                            )
+                            .map(|ok| (ok, (self.ws.d_q, self.ws.d_k, 0u64, true)))
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    return false;
+                }
+            } else {
+                None
+            };
+
+            if let Some((ok, ptrs)) = fused_qkv_ok {
+                if !ok {
+                    return false;
+                }
+                ptrs
+            } else {
+                if !self.engine.launch_matmul_1tok_smart(
+                    wq.d_ptr,
+                    wq.dtype,
+                    self.ws.d_norm,
+                    d_q8,
+                    self.ws.d_q,
+                    q_dim,
+                    n_embd,
+                ) {
+                    return false;
+                }
+                if has_kv {
+                    let Some(wk) = attn_k else { return false };
+                    if !self.engine.launch_matmul_1tok_smart(
+                        wk.d_ptr,
+                        wk.dtype,
+                        self.ws.d_norm,
+                        d_q8,
+                        self.ws.d_k,
+                        kv_dim,
+                        n_embd,
+                    ) {
+                        return false;
+                    }
+                    if let Some(wv) = attn_v {
+                        if !self.engine.launch_matmul_1tok_smart(
+                            wv.d_ptr,
+                            wv.dtype,
+                            self.ws.d_norm,
+                            d_q8,
+                            self.ws.d_v,
+                            kv_dim,
+                            n_embd,
+                        ) {
+                            return false;
+                        }
+                        (self.ws.d_q, self.ws.d_k, self.ws.d_v, false)
+                    } else {
+                        (self.ws.d_q, self.ws.d_k, 0u64, true)
+                    }
+                } else {
+                    (self.ws.d_q, 0, 0, false)
+                }
+            }
+        };
+
+        // 3+4. SUPER-FUSJONERT Q-norm+RoPE + K-norm+RoPE+FP16-KV + V-uvektet-norm+FP16-KV (6 kjerner -> 1!)
+        let d_ff = rope_freqs.map(|f| f.d_ptr).unwrap_or(0);
+        let d_kn = attn_k_norm.map(|k| k.d_ptr).unwrap_or(0);
+        let ao_uses_q8 = q_dim % 32 == 0
+            && head_dim % 32 == 0
+            && (q_dim / 32) * 40 <= self.ws.q8_cap_bytes
+            && self.engine.q8_1_kernel_for_dtype(attn_output.dtype).is_some();
+        let d_ao_q8_ptr = if ao_uses_q8 { self.ws.d_q8 } else { 0 };
+
+        if has_kv {
+            let Some(kv_mut) = own_kv else { return false };
+            let v_in_ptr = if v_equals_k { 0 } else { d_v_ptr };
+            if !self.launch_gemma4_qkv_norm_rope_kv(
+                d_q_ptr,
+                d_k_ptr,
+                v_in_ptr,
+                attn_q_norm.d_ptr,
+                d_kn,
+                d_ff,
+                Some(kv_mut),
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                rope_dim,
+                pos,
+                rope_base,
+                rms_eps,
+            ) || !self.launch_flash_attn(
+                d_q_ptr,
+                kv_mut,
+                self.ws.d_attn_out,
+                d_ao_q8_ptr,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                start_t,
+                end_t,
+                is_swa,
+                1.0,
+                0.0,
+            ) {
+                return false;
+            }
+        } else {
+            let Some(kv_ref) = shared_kv else { return false };
+            if !self.launch_gemma4_qkv_norm_rope_kv(
+                d_q_ptr,
+                0,
+                0,
+                attn_q_norm.d_ptr,
+                0,
+                d_ff,
+                None,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                rope_dim,
+                pos,
+                rope_base,
+                rms_eps,
+            ) || !self.launch_flash_attn(
+                d_q_ptr,
+                kv_ref,
+                self.ws.d_attn_out,
+                d_ao_q8_ptr,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                start_t,
+                end_t,
+                is_swa,
+                1.0,
+                0.0,
+            ) {
+                return false;
+            }
+        }
+
+        // 5. Attention output projeksjon -> `ws.d_out`
+        let d_q8_ao = if ao_uses_q8 {
+            Some(self.ws.d_q8)
+        } else {
+            self.engine
+                .maybe_quantize_q8_for_1tok(&self.ws, self.ws.d_attn_out, 1, q_dim)
+        };
+        self.engine.launch_matmul_1tok_smart(
+            attn_output.d_ptr,
+            attn_output.dtype,
+            self.ws.d_attn_out,
+            d_q8_ao,
+            self.ws.d_out,
+            n_embd,
+            q_dim,
+        )
+    }
+
+    /// Felles Gemma 4 PLE-hale (etter at FFN-residual allerede er lagt til `d_state_x`).
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_gemma4_ple_tail(
+        &mut self,
+        ple: &Gemma4GpuPleArg<'_>,
+        n_embd: usize,
+        rms_eps: f32,
+        layer_output_scale: f32,
+        next_attn_norm: Option<&CudaF32Buffer>,
+        d_q8_ptr: u64,
+    ) -> bool {
+        let (ple_in, ple_proj, ple_post_norm, d_ple_slice, n_ple) = match ple {
+            Gemma4GpuPleArg::HostSlice {
+                inp_gate,
+                proj,
+                post_norm,
+                ple_slice,
+                n_ple,
+            } => {
+                if self.capturing_graph
+                    || !self.htod_staged_async(self.ws.d_inter2, &ple_slice[..*n_ple])
+                {
+                    return false;
+                }
+                (*inp_gate, *proj, *post_norm, self.ws.d_inter2, *n_ple)
+            }
+            Gemma4GpuPleArg::GpuPrecomputed {
+                inp_gate,
+                proj,
+                post_norm,
+                layer_idx,
+                n_ple,
+            } => {
+                let d_slice = self.ws.d_ple_all + ((*layer_idx) * (*n_ple) * 4) as u64;
+                (*inp_gate, *proj, *post_norm, d_slice, *n_ple)
+            }
+        };
+
+        let d_q8_ple_in = self
+            .engine
+            .maybe_quantize_q8_for_1tok(&self.ws, self.ws.d_state_x, 1, n_embd);
+        if !self.engine.launch_matmul_1tok_smart(
+            ple_in.d_ptr,
+            ple_in.dtype,
+            self.ws.d_state_x,
+            d_q8_ple_in,
+            self.ws.d_inter1,
+            n_ple,
+            n_embd,
+        ) || !self.launch_act_gated(self.ws.d_inter1, d_ple_slice, n_ple, true)
+        {
+            return false;
+        }
+        let d_q8_ple_pr = self
+            .engine
+            .maybe_quantize_q8_for_1tok(&self.ws, self.ws.d_inter1, 1, n_ple);
+        let next_an = next_attn_norm.map(|n| n.d_ptr).unwrap_or(0);
+        if !self.engine.launch_matmul_1tok_smart(
+            ple_proj.d_ptr,
+            ple_proj.dtype,
+            self.ws.d_inter1,
+            d_q8_ple_pr,
+            self.ws.d_out,
+            n_embd,
+            n_ple,
+        ) || !self.launch_post_norm_add_norm_q8(
+            self.ws.d_state_x,
+            self.ws.d_out,
+            ple_post_norm.d_ptr,
+            layer_output_scale,
+            next_an,
+            if next_an != 0 { self.ws.d_norm } else { 0 },
+            if next_an != 0 { d_q8_ptr } else { 0 },
+            n_embd,
+            rms_eps,
+        ) {
+            return false;
+        }
+        self.precomputed_attn_norm = next_an != 0;
+        true
+    }
+
     /// Kjører ETT komplett Gemma 4 Dense-lag (Attention + KV-cache + FFN + PLE) 100 % i VRAM med 0 CPU-syncs!
+    /// Fullt kompatibel med både vanlig zero-sync dekoding OG CUDA Graph Capture!
     pub fn run_gemma4_dense_layer(
         &mut self,
         args: &Gemma4GpuLayerArgs<'_>,
@@ -3475,249 +5242,56 @@ impl<'a> CudaDecodeSession<'a> {
         }
         let inter_bytes = args.ffn_inter * 4;
         unsafe {
-            if !self
-                .engine
-                .ensure_ws_capacity(&mut self.ws, 0, args.n_embd * 4, inter_bytes, inter_bytes)
-            {
+            if self.capturing_graph {
+                if args.n_embd * 4 > self.ws.out_cap_bytes
+                    || inter_bytes > self.ws.inter1_cap_bytes
+                    || inter_bytes > self.ws.inter2_cap_bytes
+                {
+                    return false;
+                }
+            } else if !self.engine.ensure_ws_capacity(
+                &mut self.ws,
+                0,
+                args.n_embd * 4,
+                inter_bytes,
+                inter_bytes,
+            ) {
                 return false;
             }
 
-            // 1. Attention RMSNorm + Q8_1 (hopp over hvis forrige lag allerede fusjonerte den!)
+            if !self.run_gemma4_attn_to_out(
+                args.n_embd,
+                args.n_heads,
+                args.n_kv_heads,
+                args.head_dim,
+                args.rope_dim,
+                args.rope_base,
+                args.rms_eps,
+                args.pos,
+                args.is_swa,
+                args.has_kv,
+                args.start_t,
+                args.end_t,
+                args.attn_norm,
+                args.attn_qkv,
+                args.attn_q,
+                args.attn_k,
+                args.attn_v,
+                args.attn_q_norm,
+                args.attn_k_norm,
+                args.rope_freqs,
+                args.attn_output,
+                own_kv,
+                shared_kv,
+            ) {
+                return false;
+            }
+
             let can_q8_embd = args.n_embd % 32 == 0 && (args.n_embd / 32) * 40 <= self.ws.q8_cap_bytes;
             let d_q8_ptr = if can_q8_embd { self.ws.d_q8 } else { 0 };
-            if !self.precomputed_attn_norm {
-                if !self.launch_post_norm_add_norm_q8(
-                    self.ws.d_state_x,
-                    0,
-                    0,
-                    1.0,
-                    args.attn_norm.d_ptr,
-                    self.ws.d_norm,
-                    d_q8_ptr,
-                    args.n_embd,
-                    args.rms_eps,
-                ) {
-                    return false;
-                }
-            }
-            self.precomputed_attn_norm = false;
-            let d_q8 = if can_q8_embd { Some(self.ws.d_q8) } else { None };
 
-            // 2. Q, K, V projeksjoner (fusjonert 1-launch Q+K+V for Q4_0!)
-            let (d_q_ptr, d_k_ptr, d_v_ptr, v_equals_k) = if let Some(wqkv) = args.attn_qkv {
-                let total_qkv = q_dim + 2 * kv_dim;
-                if !self.engine.launch_matmul_1tok_smart(
-                    wqkv.d_ptr,
-                    wqkv.dtype,
-                    self.ws.d_norm,
-                    d_q8,
-                    self.ws.d_q,
-                    total_qkv,
-                    args.n_embd,
-                ) {
-                    return false;
-                }
-                (
-                    self.ws.d_q,
-                    self.ws.d_q + (q_dim * 4) as u64,
-                    self.ws.d_q + ((q_dim + kv_dim) * 4) as u64,
-                    false,
-                )
-            } else {
-                let Some(wq) = args.attn_q else { return false };
-                let fused_qkv_ok = if let Some(dq8) = d_q8 {
-                    if wq.dtype == GgmlDType::Q4_0 && q_dim % 4 == 0 && kv_dim % 4 == 0 && args.n_embd % 32 == 0 {
-                        if args.has_kv {
-                            if let Some(wk) = args.attn_k {
-                                if wk.dtype == GgmlDType::Q4_0 {
-                                    if let Some(wv) = args.attn_v {
-                                        if wv.dtype == GgmlDType::Q4_0 {
-                                            Some((
-                                                self.launch_q4_0_qkv_fused(
-                                                    wq.d_ptr, wk.d_ptr, wv.d_ptr, dq8,
-                                                    self.ws.d_q, self.ws.d_k, self.ws.d_v,
-                                                    q_dim, kv_dim, kv_dim, args.n_embd,
-                                                ),
-                                                (self.ws.d_q, self.ws.d_k, self.ws.d_v, false),
-                                            ))
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        // Alternative Attention V = K: fusjoner Q + K i 1 launch!
-                                        Some((
-                                            self.launch_q4_0_qkv_fused(
-                                                wq.d_ptr, wk.d_ptr, 0, dq8,
-                                                self.ws.d_q, self.ws.d_k, 0,
-                                                q_dim, kv_dim, 0, args.n_embd,
-                                            ),
-                                            (self.ws.d_q, self.ws.d_k, 0u64, true),
-                                        ))
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                return false;
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                if let Some((ok, ptrs)) = fused_qkv_ok {
-                    if !ok {
-                        return false;
-                    }
-                    ptrs
-                } else {
-                    if !self.engine.launch_matmul_1tok_smart(
-                        wq.d_ptr,
-                        wq.dtype,
-                        self.ws.d_norm,
-                        d_q8,
-                        self.ws.d_q,
-                        q_dim,
-                        args.n_embd,
-                    ) {
-                        return false;
-                    }
-                    if args.has_kv {
-                        let Some(wk) = args.attn_k else { return false };
-                        if !self.engine.launch_matmul_1tok_smart(
-                            wk.d_ptr,
-                            wk.dtype,
-                            self.ws.d_norm,
-                            d_q8,
-                            self.ws.d_k,
-                            kv_dim,
-                            args.n_embd,
-                        ) {
-                            return false;
-                        }
-                        if let Some(wv) = args.attn_v {
-                            if !self.engine.launch_matmul_1tok_smart(
-                                wv.d_ptr,
-                                wv.dtype,
-                                self.ws.d_norm,
-                                d_q8,
-                                self.ws.d_v,
-                                kv_dim,
-                                args.n_embd,
-                            ) {
-                                return false;
-                            }
-                            (self.ws.d_q, self.ws.d_k, self.ws.d_v, false)
-                        } else {
-                            (self.ws.d_q, self.ws.d_k, 0u64, true)
-                        }
-                    } else {
-                        (self.ws.d_q, 0, 0, false)
-                    }
-                }
-            };
-
-            // 3+4. SUPER-FUSJONERT Q-norm+RoPE + K-norm+RoPE+FP16-KV + V-uvektet-norm+FP16-KV (6 kjerner -> 1!)
-            let d_ff = args.rope_freqs.map(|f| f.d_ptr).unwrap_or(0);
-            let d_kn = args.attn_k_norm.map(|k| k.d_ptr).unwrap_or(0);
-            let ao_uses_q8 = q_dim % 32 == 0
-                && args.head_dim % 32 == 0
-                && (q_dim / 32) * 40 <= self.ws.q8_cap_bytes
-                && self.engine.q8_1_kernel_for_dtype(args.attn_output.dtype).is_some();
-            let d_ao_q8_ptr = if ao_uses_q8 { self.ws.d_q8 } else { 0 };
-
-            if args.has_kv {
-                let Some(kv_mut) = own_kv else { return false };
-                let v_in_ptr = if v_equals_k { 0 } else { d_v_ptr };
-                if !self.launch_gemma4_qkv_norm_rope_kv(
-                    d_q_ptr,
-                    d_k_ptr,
-                    v_in_ptr,
-                    args.attn_q_norm.d_ptr,
-                    d_kn,
-                    d_ff,
-                    Some(kv_mut),
-                    args.n_heads,
-                    args.n_kv_heads,
-                    args.head_dim,
-                    args.rope_dim,
-                    args.pos,
-                    args.rope_base,
-                    args.rms_eps,
-                ) {
-                    return false;
-                }
-                // 5. Flash-Decode Attention + direkte Q8_1-kvantisering i 1 kjerne (2 kjerner -> 1!)
-                if !self.launch_flash_attn(
-                    d_q_ptr,
-                    kv_mut,
-                    self.ws.d_attn_out,
-                    d_ao_q8_ptr,
-                    args.n_heads,
-                    args.n_kv_heads,
-                    args.head_dim,
-                    args.start_t,
-                    args.end_t,
-                    1.0,
-                    0.0,
-                ) {
-                    return false;
-                }
-            } else {
-                let Some(kv_ref) = shared_kv else { return false };
-                if !self.launch_gemma4_qkv_norm_rope_kv(
-                    d_q_ptr,
-                    0,
-                    0,
-                    args.attn_q_norm.d_ptr,
-                    0,
-                    d_ff,
-                    None,
-                    args.n_heads,
-                    args.n_kv_heads,
-                    args.head_dim,
-                    args.rope_dim,
-                    args.pos,
-                    args.rope_base,
-                    args.rms_eps,
-                ) || !self.launch_flash_attn(
-                    d_q_ptr,
-                    kv_ref,
-                    self.ws.d_attn_out,
-                    d_ao_q8_ptr,
-                    args.n_heads,
-                    args.n_kv_heads,
-                    args.head_dim,
-                    args.start_t,
-                    args.end_t,
-                    1.0,
-                    0.0,
-                ) {
-                    return false;
-                }
-            }
-
-            // 6. Attention output projeksjon -> SUPER-FUSJONERT post_norm + residual + ffn_norm + Q8_1 (4 kjerner -> 1!)
-            let d_q8_ao = if ao_uses_q8 {
-                Some(self.ws.d_q8)
-            } else {
-                self.engine
-                    .maybe_quantize_q8_for_1tok(&self.ws, self.ws.d_attn_out, 1, q_dim)
-            };
-            if !self.engine.launch_matmul_1tok_smart(
-                args.attn_output.d_ptr,
-                args.attn_output.dtype,
-                self.ws.d_attn_out,
-                d_q8_ao,
-                self.ws.d_out,
-                args.n_embd,
-                q_dim,
-            ) || !self.launch_post_norm_add_norm_q8(
+            // 6. Post-attention norm + residual + ffn_norm + Q8_1
+            if !self.launch_post_norm_add_norm_q8(
                 self.ws.d_state_x,
                 self.ws.d_out,
                 args.attn_post_norm.d_ptr,
@@ -3731,60 +5305,23 @@ impl<'a> CudaDecodeSession<'a> {
                 return false;
             }
 
-            // 7. FFN Gate + Up + GeGLU (fusjonert 3 -> 1 launch for Q4_0 / Q4_K!) -> Q8_1 -> Down
+            // 7. Super-fusjonert FFN (gate_up_act_q8 -> down i 2 launches!)
             let d_q8_ffn = if can_q8_embd { Some(self.ws.d_q8) } else { None };
-            let fused_gu_res = d_q8_ffn.and_then(|dq8| {
-                self.launch_gate_up_act_fused(
-                    args.ffn_gate,
-                    args.ffn_up,
-                    dq8,
-                    self.ws.d_inter1,
-                    args.ffn_inter,
-                    args.n_embd,
-                    true,
-                )
-            });
-            if let Some(ok) = fused_gu_res {
-                if !ok {
-                    return false;
-                }
-            } else if !self.engine.launch_matmul_1tok_smart(
-                args.ffn_gate.d_ptr,
-                args.ffn_gate.dtype,
+            if !self.launch_ffn_block_to_out(
+                args.ffn_gate,
+                args.ffn_up,
+                args.ffn_down,
                 self.ws.d_norm,
                 d_q8_ffn,
-                self.ws.d_inter1,
-                args.ffn_inter,
-                args.n_embd,
-            ) || !self.engine.launch_matmul_1tok_smart(
-                args.ffn_up.d_ptr,
-                args.ffn_up.dtype,
-                self.ws.d_norm,
-                d_q8_ffn,
-                self.ws.d_inter2,
-                args.ffn_inter,
-                args.n_embd,
-            ) || !self.launch_act_gated(self.ws.d_inter1, self.ws.d_inter2, args.ffn_inter, true)
-            {
-                return false;
-            }
-            let d_q8_dn = self
-                .engine
-                .maybe_quantize_q8_for_1tok(&self.ws, self.ws.d_inter1, 1, args.ffn_inter);
-            if !self.engine.launch_matmul_1tok_smart(
-                args.ffn_down.d_ptr,
-                args.ffn_down.dtype,
-                self.ws.d_inter1,
-                d_q8_dn,
                 self.ws.d_out,
                 args.n_embd,
                 args.ffn_inter,
+                true,
             ) {
                 return false;
             }
 
-            if let Some((ple_in, ple_proj, ple_post_norm, ple_slice, n_ple)) = args.ple {
-                // FFN post_norm + residual(1.0) i 1 launch, deretter PLE, og til slutt fusjonert ple_post_norm + scale + neste attn_norm!
+            if let Some(ref ple_arg) = args.ple {
                 if !self.launch_post_norm_add_norm_q8(
                     self.ws.d_state_x,
                     self.ws.d_out,
@@ -3795,53 +5332,18 @@ impl<'a> CudaDecodeSession<'a> {
                     0,
                     args.n_embd,
                     args.rms_eps,
-                ) || !self.htod_staged_async(self.ws.d_inter2, &ple_slice[..n_ple])
-                {
-                    return false;
-                }
-                let d_q8_ple_in = self
-                    .engine
-                    .maybe_quantize_q8_for_1tok(&self.ws, self.ws.d_state_x, 1, args.n_embd);
-                if !self.engine.launch_matmul_1tok_smart(
-                    ple_in.d_ptr,
-                    ple_in.dtype,
-                    self.ws.d_state_x,
-                    d_q8_ple_in,
-                    self.ws.d_inter1,
-                    n_ple,
-                    args.n_embd,
-                ) || !self.launch_act_gated(self.ws.d_inter1, self.ws.d_inter2, n_ple, true)
-                {
-                    return false;
-                }
-                let d_q8_ple_pr = self
-                    .engine
-                    .maybe_quantize_q8_for_1tok(&self.ws, self.ws.d_inter1, 1, n_ple);
-                let next_an = args.next_attn_norm.map(|n| n.d_ptr).unwrap_or(0);
-                if !self.engine.launch_matmul_1tok_smart(
-                    ple_proj.d_ptr,
-                    ple_proj.dtype,
-                    self.ws.d_inter1,
-                    d_q8_ple_pr,
-                    self.ws.d_out,
-                    args.n_embd,
-                    n_ple,
-                ) || !self.launch_post_norm_add_norm_q8(
-                    self.ws.d_state_x,
-                    self.ws.d_out,
-                    ple_post_norm.d_ptr,
-                    args.layer_output_scale,
-                    next_an,
-                    if next_an != 0 { self.ws.d_norm } else { 0 },
-                    if next_an != 0 { d_q8_ptr } else { 0 },
-                    args.n_embd,
-                    args.rms_eps,
                 ) {
                     return false;
                 }
-                self.precomputed_attn_norm = next_an != 0;
+                self.run_gemma4_ple_tail(
+                    ple_arg,
+                    args.n_embd,
+                    args.rms_eps,
+                    args.layer_output_scale,
+                    args.next_attn_norm,
+                    d_q8_ptr,
+                )
             } else {
-                // SUPER-FUSJONERT ffn_post_norm + residual*layer_scale + neste lag attn_norm + Q8_1 (4 kjerner -> 1!)
                 let next_an = args.next_attn_norm.map(|n| n.d_ptr).unwrap_or(0);
                 if !self.launch_post_norm_add_norm_q8(
                     self.ws.d_state_x,
@@ -3857,7 +5359,881 @@ impl<'a> CudaDecodeSession<'a> {
                     return false;
                 }
                 self.precomputed_attn_norm = next_an != 0;
+                true
             }
+        }
+    }
+
+    /// Kjører ETT Gemma 4 Dense-lag med **PARALLELL HYBRID SPLIT-FFN**:
+    /// - Attention + FP16 KV-cache kjøres 100 % på GPU.
+    /// - `ffn_in` (~15 KB) lastes ned asynkront + `CUevent` registreres.
+    /// - GPU-FFN (`0..gpu_inter`) køes UMIDDELBART før `cuEventSynchronize`.
+    /// - CPU-FFN (`gpu_inter..ffn_inter`) kjører 100 % PARALLELT på alle fysiske CPU-kjerner mens GPU regner!
+    /// - `cpu_out` (~15 KB) lastes opp asynkront og kombineres på GPU via `post_norm_add2_rms_norm_q8_1_f32`!
+    pub fn run_gemma4_dense_split_ffn_layer<F>(
+        &mut self,
+        args: &Gemma4GpuSplitFfnArgs<'_>,
+        own_kv: Option<&mut CudaKvCacheF16>,
+        shared_kv: Option<&CudaKvCacheF16>,
+        ffn_in_host: &mut [f32],
+        cpu_out_host: &mut [f32],
+        cpu_ffn_fn: F,
+    ) -> bool
+    where
+        F: FnOnce(&[f32], &mut [f32]) -> bool,
+    {
+        if self.capturing_graph || ffn_in_host.len() < args.n_embd || cpu_out_host.len() < args.n_embd
+        {
+            return false;
+        }
+        let q_dim = args.n_heads * args.head_dim;
+        let kv_dim = args.n_kv_heads * args.head_dim;
+        let need_state = (q_dim.max(args.n_embd).max(q_dim + 2 * kv_dim)) * 4;
+        if need_state > self.ws.state_cap_bytes {
+            return false;
+        }
+        let gpu_inter = args.gpu_ffn.map(|g| g.3).unwrap_or(0);
+        let inter_bytes = gpu_inter * 4;
+        unsafe {
+            if !self.engine.ensure_ws_capacity(
+                &mut self.ws,
+                0,
+                args.n_embd * 4,
+                inter_bytes,
+                inter_bytes,
+            ) {
+                return false;
+            }
+
+            if !self.run_gemma4_attn_to_out(
+                args.n_embd,
+                args.n_heads,
+                args.n_kv_heads,
+                args.head_dim,
+                args.rope_dim,
+                args.rope_base,
+                args.rms_eps,
+                args.pos,
+                false,
+                args.has_kv,
+                args.start_t,
+                args.end_t,
+                args.attn_norm,
+                args.attn_qkv,
+                args.attn_q,
+                args.attn_k,
+                args.attn_v,
+                args.attn_q_norm,
+                args.attn_k_norm,
+                args.rope_freqs,
+                args.attn_output,
+                own_kv,
+                shared_kv,
+            ) {
+                return false;
+            }
+
+            let can_q8_embd = args.n_embd % 32 == 0 && (args.n_embd / 32) * 40 <= self.ws.q8_cap_bytes;
+            let d_q8_ptr = if can_q8_embd { self.ws.d_q8 } else { 0 };
+
+            // Post-attention norm + residual + ffn_norm -> `d_norm` (f32) og `d_q8` (Q8_1)
+            if !self.launch_post_norm_add_norm_q8(
+                self.ws.d_state_x,
+                self.ws.d_out,
+                args.attn_post_norm.d_ptr,
+                1.0,
+                args.ffn_norm.d_ptr,
+                self.ws.d_norm,
+                d_q8_ptr,
+                args.n_embd,
+                args.rms_eps,
+            ) {
+                return false;
+            }
+
+            let embd_bytes = args.n_embd * 4;
+            let has_event_overlap = self.ws.sync_event != 0
+                && self.engine.stream != 0
+                && !self.ws.h_out_pinned.is_null()
+                && embd_bytes <= self.ws.h_out_cap_bytes
+                && self.engine.cu_memcpy_dtoh_async.is_some()
+                && self.engine.cu_event_record.is_some()
+                && self.engine.cu_event_sync.is_some();
+
+            if has_event_overlap {
+                // 1. Kø 15 KB async D2H av `d_norm` + event FØR GPU-FFN starter!
+                if (self.engine.cu_memcpy_dtoh_async.unwrap())(
+                    self.ws.h_out_pinned,
+                    self.ws.d_norm,
+                    embd_bytes,
+                    self.engine.stream,
+                ) != 0
+                    || (self.engine.cu_event_record.unwrap())(
+                        self.ws.sync_event,
+                        self.engine.stream,
+                    ) != 0
+                {
+                    return false;
+                }
+                // 2. Kø GPU-FFN UMIDDELBART på samme strøm (begynner å kjøre på GPU mens CPU venter/kjører!)
+                if let Some((g_gpu, u_gpu, d_gpu, g_inter)) = args.gpu_ffn {
+                    let d_q8_ffn = if can_q8_embd { Some(self.ws.d_q8) } else { None };
+                    if !self.launch_ffn_block_to_out(
+                        g_gpu,
+                        u_gpu,
+                        d_gpu,
+                        self.ws.d_norm,
+                        d_q8_ffn,
+                        self.ws.d_out,
+                        args.n_embd,
+                        g_inter,
+                        true,
+                    ) {
+                        return false;
+                    }
+                }
+                // 3. Flush WDDM-kø + vent KUN på at 15 KB `ffn_in`-D2H er klar (GPU-FFN kjører samtidig!)
+                if let Some(ev_q) = self.engine.cu_event_query {
+                    let _ = ev_q(self.ws.sync_event);
+                }
+                if (self.engine.cu_event_sync.unwrap())(self.ws.sync_event) != 0 {
+                    return false;
+                }
+                std::ptr::copy_nonoverlapping(
+                    self.ws.h_out_pinned as *const u8,
+                    ffn_in_host.as_mut_ptr() as *mut u8,
+                    embd_bytes,
+                );
+            } else {
+                // Fallback uten CUevent: last ned først, kø GPU-FFN, kjør CPU-FFN samtidig!
+                if !self
+                    .engine
+                    .dtoh_fast(&self.ws, &mut ffn_in_host[..args.n_embd], self.ws.d_norm)
+                {
+                    return false;
+                }
+                if let Some((g_gpu, u_gpu, d_gpu, g_inter)) = args.gpu_ffn {
+                    let d_q8_ffn = if can_q8_embd { Some(self.ws.d_q8) } else { None };
+                    if !self.launch_ffn_block_to_out(
+                        g_gpu,
+                        u_gpu,
+                        d_gpu,
+                        self.ws.d_norm,
+                        d_q8_ffn,
+                        self.ws.d_out,
+                        args.n_embd,
+                        g_inter,
+                        true,
+                    ) {
+                        return false;
+                    }
+                }
+            }
+
+            // 4. Kjør CPU-halvdelen av FFN 100 % parallelt mens GPU fullfører sin FFN-del!
+            if !cpu_ffn_fn(&ffn_in_host[..args.n_embd], &mut cpu_out_host[..args.n_embd]) {
+                return false;
+            }
+
+            // 5. Last opp 15 KB `cpu_out` asynkront til `d_moe_cpu` og kombiner på GPU!
+            if !self.htod_staged_async(self.ws.d_moe_cpu, &cpu_out_host[..args.n_embd]) {
+                return false;
+            }
+
+            let has_gpu_ffn = args.gpu_ffn.is_some();
+            if let Some(ref ple_arg) = args.ple {
+                let ok_comb = if has_gpu_ffn {
+                    self.launch_post_norm_add2_norm_q8(
+                        self.ws.d_state_x,
+                        self.ws.d_out,
+                        self.ws.d_moe_cpu,
+                        args.ffn_post_norm.d_ptr,
+                        1.0,
+                        0,
+                        0,
+                        0,
+                        args.n_embd,
+                        args.rms_eps,
+                    )
+                } else {
+                    self.launch_post_norm_add_norm_q8(
+                        self.ws.d_state_x,
+                        self.ws.d_moe_cpu,
+                        args.ffn_post_norm.d_ptr,
+                        1.0,
+                        0,
+                        0,
+                        0,
+                        args.n_embd,
+                        args.rms_eps,
+                    )
+                };
+                if !ok_comb {
+                    return false;
+                }
+                self.run_gemma4_ple_tail(
+                    ple_arg,
+                    args.n_embd,
+                    args.rms_eps,
+                    args.layer_output_scale,
+                    args.next_attn_norm,
+                    d_q8_ptr,
+                )
+            } else {
+                let next_an = args.next_attn_norm.map(|n| n.d_ptr).unwrap_or(0);
+                let ok_comb = if has_gpu_ffn {
+                    self.launch_post_norm_add2_norm_q8(
+                        self.ws.d_state_x,
+                        self.ws.d_out,
+                        self.ws.d_moe_cpu,
+                        args.ffn_post_norm.d_ptr,
+                        args.layer_output_scale,
+                        next_an,
+                        if next_an != 0 { self.ws.d_norm } else { 0 },
+                        if next_an != 0 { d_q8_ptr } else { 0 },
+                        args.n_embd,
+                        args.rms_eps,
+                    )
+                } else {
+                    self.launch_post_norm_add_norm_q8(
+                        self.ws.d_state_x,
+                        self.ws.d_moe_cpu,
+                        args.ffn_post_norm.d_ptr,
+                        args.layer_output_scale,
+                        next_an,
+                        if next_an != 0 { self.ws.d_norm } else { 0 },
+                        if next_an != 0 { d_q8_ptr } else { 0 },
+                        args.n_embd,
+                        args.rms_eps,
+                    )
+                };
+                if !ok_comb {
+                    return false;
+                }
+                self.precomputed_attn_norm = next_an != 0;
+                true
+            }
+        }
+    }
+
+    /// Kjører indirekte indekserte GPU MoE-eksperter (`gate+up+GeGLU` + `down_acc`) i kun **2 kernel-lanseringer**
+    /// for ALLE top-K eksperter samtidig! Hopper automatisk over `exp_id >= gpu_expert_count` i Hybrid-modus!
+    unsafe fn launch_gemma4_moe_exps_gpu(
+        &self,
+        exps: &Gemma4GpuMoeExps<'_>,
+        n_embd: usize,
+        n_ff_exp: usize,
+        top_k: usize,
+        gpu_expert_count: usize,
+    ) -> bool {
+        let (d_wg, d_wu, gu_dtype, d_wd, dn_dtype) = match exps {
+            Gemma4GpuMoeExps::None => return true,
+            Gemma4GpuMoeExps::Merged { gate_up, down } => {
+                (gate_up.d_ptr, 0u64, gate_up.dtype, down.d_ptr, down.dtype)
+            }
+            Gemma4GpuMoeExps::Separate { gate, up, down } => {
+                if gate.dtype != up.dtype {
+                    return false;
+                }
+                (gate.d_ptr, up.d_ptr, gate.dtype, down.d_ptr, down.dtype)
+            }
+        };
+        if gpu_expert_count == 0 {
+            return true;
+        }
+        let need_exp_q8 = top_k * (n_ff_exp / 32) * 40;
+        let need_exp_f32 = top_k * n_ff_exp * 4;
+        if need_exp_q8 > 512 * 1024 || need_exp_f32 > 512 * 1024 {
+            return false;
+        }
+
+        let dn_is_f32 = dn_dtype == GgmlDType::F32;
+        let cap = self.engine.max_grid_x.load(Ordering::Relaxed).max(8);
+
+        // Steg 1: Batched Gate+Up+GeGLU (gridDim.y = top_k!)
+        if gu_dtype == GgmlDType::F32 {
+            let mut a_wg = d_wg;
+            let mut a_wu = d_wu;
+            let mut a_x = self.ws.d_moe_in;
+            let mut a_ids = self.ws.d_exp_ids;
+            let mut a_of = self.ws.d_exp_f32;
+            let mut a_nff = n_ff_exp as i32;
+            let mut a_k = n_embd as i32;
+            let mut a_gec = gpu_expert_count as i32;
+            let mut params: [*mut c_void; 8] = [
+                &mut a_wg as *mut u64 as *mut c_void,
+                &mut a_wu as *mut u64 as *mut c_void,
+                &mut a_x as *mut u64 as *mut c_void,
+                &mut a_ids as *mut u64 as *mut c_void,
+                &mut a_of as *mut u64 as *mut c_void,
+                &mut a_nff as *mut i32 as *mut c_void,
+                &mut a_k as *mut i32 as *mut c_void,
+                &mut a_gec as *mut i32 as *mut c_void,
+            ];
+            let grid_x = (((n_ff_exp as u32) + 3) / 4).min(cap).max(1);
+            if (self.engine.cu_launch_kernel)(
+                self.engine.fn_moe_gu_f32,
+                grid_x,
+                top_k as u32,
+                1,
+                128,
+                1,
+                1,
+                0,
+                self.engine.stream,
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) != 0
+            {
+                return false;
+            }
+            if !dn_is_f32 {
+                if n_ff_exp % 32 != 0
+                    || !self
+                        .engine
+                        .launch_quantize_q8_1(self.ws.d_exp_f32, self.ws.d_q8_exp, top_k, n_ff_exp)
+                {
+                    return false;
+                }
+            }
+        } else {
+            let gu_fn = match gu_dtype {
+                GgmlDType::Q4_0 => self.engine.fn_moe_gu_q4_0,
+                GgmlDType::Q5_1 => self.engine.fn_moe_gu_q5_1,
+                GgmlDType::MXFP4 => self.engine.fn_moe_gu_mxfp4,
+                GgmlDType::Q8_0 => self.engine.fn_moe_gu_q8_0,
+                GgmlDType::Q4K => self.engine.fn_moe_gu_q4k,
+                _ => return false,
+            };
+            if n_ff_exp % 32 != 0 || n_embd % gu_dtype.block_size() != 0 {
+                return false;
+            }
+            let mut a_wg = d_wg;
+            let mut a_wu = d_wu;
+            let mut a_x = self.ws.d_q8_moe;
+            let mut a_ids = self.ws.d_exp_ids;
+            let mut a_of = if dn_is_f32 { self.ws.d_exp_f32 } else { 0u64 };
+            let mut a_oq = if dn_is_f32 { 0u64 } else { self.ws.d_q8_exp };
+            let mut a_nff = n_ff_exp as i32;
+            let mut a_k = n_embd as i32;
+            let mut a_gec = gpu_expert_count as i32;
+            let mut params: [*mut c_void; 9] = [
+                &mut a_wg as *mut u64 as *mut c_void,
+                &mut a_wu as *mut u64 as *mut c_void,
+                &mut a_x as *mut u64 as *mut c_void,
+                &mut a_ids as *mut u64 as *mut c_void,
+                &mut a_of as *mut u64 as *mut c_void,
+                &mut a_oq as *mut u64 as *mut c_void,
+                &mut a_nff as *mut i32 as *mut c_void,
+                &mut a_k as *mut i32 as *mut c_void,
+                &mut a_gec as *mut i32 as *mut c_void,
+            ];
+            let grid_x = ((n_ff_exp / 32) as u32).min(cap).max(1);
+            if (self.engine.cu_launch_kernel)(
+                gu_fn,
+                grid_x,
+                top_k as u32,
+                1,
+                256,
+                1,
+                1,
+                0,
+                self.engine.stream,
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) != 0
+            {
+                return false;
+            }
+        }
+
+        // Steg 2: Batched Down + Weighted Accumulate -> `ws.d_moe_cur` (1 launch for alle top-K eksperter!)
+        let (dn_fn, d_h_in) = match dn_dtype {
+            GgmlDType::Q4_0 => (self.engine.fn_moe_dn_q4_0, self.ws.d_q8_exp),
+            GgmlDType::Q5_1 => (self.engine.fn_moe_dn_q5_1, self.ws.d_q8_exp),
+            GgmlDType::MXFP4 => (self.engine.fn_moe_dn_mxfp4, self.ws.d_q8_exp),
+            GgmlDType::Q8_0 => (self.engine.fn_moe_dn_q8_0, self.ws.d_q8_exp),
+            GgmlDType::F32 => (self.engine.fn_moe_dn_f32, self.ws.d_exp_f32),
+            _ => return false,
+        };
+        if !dn_is_f32 && n_ff_exp % 32 != 0 {
+            return false;
+        }
+        let mut a_wd = d_wd;
+        let mut a_h = d_h_in;
+        let mut a_ids = self.ws.d_exp_ids;
+        let mut a_w = self.ws.d_exp_weights;
+        let mut a_out = self.ws.d_moe_cur;
+        let mut a_n = n_embd as i32;
+        let mut a_k = n_ff_exp as i32;
+        let mut a_tk = top_k as i32;
+        let mut a_gec = gpu_expert_count as i32;
+        let mut params: [*mut c_void; 9] = [
+            &mut a_wd as *mut u64 as *mut c_void,
+            &mut a_h as *mut u64 as *mut c_void,
+            &mut a_ids as *mut u64 as *mut c_void,
+            &mut a_w as *mut u64 as *mut c_void,
+            &mut a_out as *mut u64 as *mut c_void,
+            &mut a_n as *mut i32 as *mut c_void,
+            &mut a_k as *mut i32 as *mut c_void,
+            &mut a_tk as *mut i32 as *mut c_void,
+            &mut a_gec as *mut i32 as *mut c_void,
+        ];
+        let grid_x = (((n_embd as u32) + 3) / 4).min(cap).max(1);
+        (self.engine.cu_launch_kernel)(
+            dn_fn,
+            grid_x,
+            1,
+            1,
+            128,
+            1,
+            1,
+            0,
+            self.engine.stream,
+            params.as_mut_ptr(),
+            std::ptr::null_mut(),
+        ) == 0
+    }
+
+    /// Kjører ETT komplett Gemma 4 MoE-lag (26B-A4B) inne i `CudaDecodeSession`:
+    /// - Full GPU (`gpu_expert_count >= n_expert`): 100 % null-sync VRAM + CUDA Graph-kompatibel!
+    /// - Hybrid (`gpu_expert_count < n_expert`): GPU Attention + GPU Router + GPU Shared MLP + GPU-eksperter
+    ///   100 % OVERLAPPET i parallell med CPU-eksperter via `CUevent` (~22 KB PCIe/lag i stedet for 7 syncs)!
+    pub fn run_gemma4_moe_layer<F>(
+        &mut self,
+        args: &Gemma4GpuMoeLayerArgs<'_>,
+        own_kv: Option<&mut CudaKvCacheF16>,
+        shared_kv: Option<&CudaKvCacheF16>,
+        moe_in_host: &mut [f32],
+        cpu_moe_out_host: &mut [f32],
+        cpu_experts_fn: Option<F>,
+    ) -> bool
+    where
+        F: FnOnce(&[f32], &[(usize, f32)], &mut [f32]) -> bool,
+    {
+        if args.n_expert > 512 || args.top_k > 16 || args.top_k == 0 {
+            return false;
+        }
+        let is_full_gpu_exps =
+            args.gpu_expert_count >= args.n_expert && !matches!(args.exps, Gemma4GpuMoeExps::None);
+        if self.capturing_graph && !is_full_gpu_exps {
+            return false;
+        }
+        let q_dim = args.n_heads * args.head_dim;
+        let kv_dim = args.n_kv_heads * args.head_dim;
+        let need_state = (q_dim.max(args.n_embd).max(q_dim + 2 * kv_dim)) * 4;
+        if need_state > self.ws.state_cap_bytes {
+            return false;
+        }
+        let inter_bytes = args.shared_ffn_inter.max(args.n_expert) * 4;
+        unsafe {
+            if self.capturing_graph {
+                if args.n_embd * 4 > self.ws.out_cap_bytes
+                    || inter_bytes > self.ws.inter1_cap_bytes
+                    || inter_bytes > self.ws.inter2_cap_bytes
+                {
+                    return false;
+                }
+            } else if !self.engine.ensure_ws_capacity(
+                &mut self.ws,
+                0,
+                args.n_embd * 4,
+                inter_bytes,
+                inter_bytes,
+            ) {
+                return false;
+            }
+
+            // 1. Attention + KV-cache + Flash-Decode + O-proj -> `ws.d_out`
+            if !self.run_gemma4_attn_to_out(
+                args.n_embd,
+                args.n_heads,
+                args.n_kv_heads,
+                args.head_dim,
+                args.rope_dim,
+                args.rope_base,
+                args.rms_eps,
+                args.pos,
+                args.is_swa,
+                args.has_kv,
+                args.start_t,
+                args.end_t,
+                args.attn_norm,
+                args.attn_qkv,
+                args.attn_q,
+                args.attn_k,
+                args.attn_v,
+                args.attn_q_norm,
+                args.attn_k_norm,
+                args.rope_freqs,
+                args.attn_output,
+                own_kv,
+                shared_kv,
+            ) {
+                return false;
+            }
+
+            let can_q8_embd = args.n_embd % 32 == 0
+                && (args.n_embd / 32) * 40 <= self.ws.q8_cap_bytes
+                && (args.n_embd / 32) * 40 <= 256 * 1024;
+            let d_q8_mlp = if can_q8_embd { self.ws.d_q8 } else { 0 };
+            let d_q8_moe = if can_q8_embd { self.ws.d_q8_moe } else { 0 };
+
+            // 2. Super-fusjonert Attention post_norm + residual + 3 MoE-innganger (`mlp_in`, `moe_in`, `router_in`) + Q8_1!
+            {
+                let mut a_x = self.ws.d_state_x;
+                let mut a_ap = self.ws.d_out;
+                let mut a_apn = args.attn_post_norm.d_ptr;
+                let mut a_fn = args.ffn_norm.d_ptr;
+                let mut a_pf2 = args.pre_ffw_norm_2.d_ptr;
+                let mut a_gis = args.gate_inp_scale.d_ptr;
+                let mut a_omlp = self.ws.d_norm;
+                let mut a_omlpq = d_q8_mlp;
+                let mut a_omoe = self.ws.d_moe_in;
+                let mut a_omoeq = d_q8_moe;
+                let mut a_or = self.ws.d_router_in;
+                let mut a_dim = args.n_embd as i32;
+                let mut a_eps = args.rms_eps;
+                let mut params: [*mut c_void; 13] = [
+                    &mut a_x as *mut u64 as *mut c_void,
+                    &mut a_ap as *mut u64 as *mut c_void,
+                    &mut a_apn as *mut u64 as *mut c_void,
+                    &mut a_fn as *mut u64 as *mut c_void,
+                    &mut a_pf2 as *mut u64 as *mut c_void,
+                    &mut a_gis as *mut u64 as *mut c_void,
+                    &mut a_omlp as *mut u64 as *mut c_void,
+                    &mut a_omlpq as *mut u64 as *mut c_void,
+                    &mut a_omoe as *mut u64 as *mut c_void,
+                    &mut a_omoeq as *mut u64 as *mut c_void,
+                    &mut a_or as *mut u64 as *mut c_void,
+                    &mut a_dim as *mut i32 as *mut c_void,
+                    &mut a_eps as *mut f32 as *mut c_void,
+                ];
+                if (self.engine.cu_launch_kernel)(
+                    self.engine.fn_gemma4_moe_post_attn_prep,
+                    1,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    self.engine.stream,
+                    params.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                ) != 0
+                {
+                    return false;
+                }
+            }
+
+            // 3. GPU Router (`gate_inp`) -> `ws.d_inter2`, deretter GPU Softmax + Top-K + Down-Scale -> `d_exp_ids` / `d_exp_weights`!
+            let d_q8_router = if args.n_embd % 32 == 0
+                && self.engine.q8_1_kernel_for_dtype(args.gate_inp.dtype).is_some()
+                && (args.n_embd / 32) * 40 <= 512 * 1024
+                && self
+                    .engine
+                    .launch_quantize_q8_1(self.ws.d_router_in, self.ws.d_q8_exp, 1, args.n_embd)
+            {
+                Some(self.ws.d_q8_exp)
+            } else {
+                None
+            };
+            if !self.engine.launch_matmul_1tok_smart(
+                args.gate_inp.d_ptr,
+                args.gate_inp.dtype,
+                self.ws.d_router_in,
+                d_q8_router,
+                self.ws.d_inter2,
+                args.n_expert,
+                args.n_embd,
+            ) {
+                return false;
+            }
+            {
+                let mut a_rl = self.ws.d_inter2;
+                let mut a_ds = args.down_exps_scale.map(|b| b.d_ptr).unwrap_or(0u64);
+                let mut a_ids = self.ws.d_exp_ids;
+                let mut a_w = self.ws.d_exp_weights;
+                let mut a_ne = args.n_expert as i32;
+                let mut a_tk = args.top_k as i32;
+                let mut params: [*mut c_void; 6] = [
+                    &mut a_rl as *mut u64 as *mut c_void,
+                    &mut a_ds as *mut u64 as *mut c_void,
+                    &mut a_ids as *mut u64 as *mut c_void,
+                    &mut a_w as *mut u64 as *mut c_void,
+                    &mut a_ne as *mut i32 as *mut c_void,
+                    &mut a_tk as *mut i32 as *mut c_void,
+                ];
+                if (self.engine.cu_launch_kernel)(
+                    self.engine.fn_gemma4_moe_router_topk,
+                    1,
+                    1,
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    self.engine.stream,
+                    params.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                ) != 0
+                {
+                    return false;
+                }
+            }
+
+            let d_q8_mlp_opt = if can_q8_embd { Some(self.ws.d_q8) } else { None };
+            let mut d_moe_gpu_ptr = 0u64;
+            let mut d_moe_cpu_ptr = 0u64;
+
+            if is_full_gpu_exps {
+                // --- FULL GPU ZERO-SYNC MoE (0 PCIe-kopier, CUDA Graph-klar!) ---
+                if !self.launch_ffn_block_to_out(
+                    args.ffn_gate,
+                    args.ffn_up,
+                    args.ffn_down,
+                    self.ws.d_norm,
+                    d_q8_mlp_opt,
+                    self.ws.d_out,
+                    args.n_embd,
+                    args.shared_ffn_inter,
+                    true,
+                ) || !self.launch_gemma4_moe_exps_gpu(
+                    &args.exps,
+                    args.n_embd,
+                    args.n_ff_exp,
+                    args.top_k,
+                    args.gpu_expert_count,
+                ) {
+                    return false;
+                }
+                d_moe_gpu_ptr = self.ws.d_moe_cur;
+            } else {
+                // --- HYBRID EVENT-OVERLAPPET MoE (GPU Shared+GPU-eksperter || CPU-eksperter samtidig!) ---
+                let Some(cpu_fn) = cpu_experts_fn else {
+                    return false;
+                };
+                if moe_in_host.len() < args.n_embd || cpu_moe_out_host.len() < args.n_embd {
+                    return false;
+                }
+                let embd_bytes = args.n_embd * 4;
+                let tk_bytes = args.top_k * 4;
+                let off_ids = (embd_bytes + 63) & !63;
+                let off_w = (off_ids + tk_bytes + 63) & !63;
+                let total_d2h = off_w + tk_bytes;
+
+                let has_event_overlap = self.ws.sync_event != 0
+                    && self.engine.stream != 0
+                    && !self.ws.h_out_pinned.is_null()
+                    && total_d2h <= self.ws.h_out_cap_bytes
+                    && self.engine.cu_memcpy_dtoh_async.is_some()
+                    && self.engine.cu_event_record.is_some()
+                    && self.engine.cu_event_sync.is_some();
+
+                let mut exp_ids = [0i32; 16];
+                let mut exp_weights = [0.0f32; 16];
+
+                if has_event_overlap {
+                    let dtoh = self.engine.cu_memcpy_dtoh_async.unwrap();
+                    let p_base = self.ws.h_out_pinned as *mut u8;
+                    if dtoh(p_base as *mut c_void, self.ws.d_moe_in, embd_bytes, self.engine.stream) != 0
+                        || dtoh(
+                            p_base.add(off_ids) as *mut c_void,
+                            self.ws.d_exp_ids,
+                            tk_bytes,
+                            self.engine.stream,
+                        ) != 0
+                        || dtoh(
+                            p_base.add(off_w) as *mut c_void,
+                            self.ws.d_exp_weights,
+                            tk_bytes,
+                            self.engine.stream,
+                        ) != 0
+                        || (self.engine.cu_event_record.unwrap())(
+                            self.ws.sync_event,
+                            self.engine.stream,
+                        ) != 0
+                    {
+                        return false;
+                    }
+
+                    // Kø GPU Shared MLP + evt. GPU-eksperter UMIDDELBART før vi synker eventet!
+                    if !self.launch_ffn_block_to_out(
+                        args.ffn_gate,
+                        args.ffn_up,
+                        args.ffn_down,
+                        self.ws.d_norm,
+                        d_q8_mlp_opt,
+                        self.ws.d_out,
+                        args.n_embd,
+                        args.shared_ffn_inter,
+                        true,
+                    ) {
+                        return false;
+                    }
+                    if args.gpu_expert_count > 0 && !matches!(args.exps, Gemma4GpuMoeExps::None) {
+                        if !self.launch_gemma4_moe_exps_gpu(
+                            &args.exps,
+                            args.n_embd,
+                            args.n_ff_exp,
+                            args.top_k,
+                            args.gpu_expert_count,
+                        ) {
+                            return false;
+                        }
+                        d_moe_gpu_ptr = self.ws.d_moe_cur;
+                    }
+
+                    // Flush WDDM + vent kun på 11 KB D2H (GPU kjører Shared MLP + GPU-eksperter nå!)
+                    if let Some(ev_q) = self.engine.cu_event_query {
+                        let _ = ev_q(self.ws.sync_event);
+                    }
+                    if (self.engine.cu_event_sync.unwrap())(self.ws.sync_event) != 0 {
+                        return false;
+                    }
+                    std::ptr::copy_nonoverlapping(
+                        p_base,
+                        moe_in_host.as_mut_ptr() as *mut u8,
+                        embd_bytes,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        p_base.add(off_ids),
+                        exp_ids.as_mut_ptr() as *mut u8,
+                        tk_bytes,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        p_base.add(off_w),
+                        exp_weights.as_mut_ptr() as *mut u8,
+                        tk_bytes,
+                    );
+                } else {
+                    if let Some(sync) = self.engine.cu_stream_sync {
+                        if self.engine.stream != 0 && sync(self.engine.stream) != 0 {
+                            return false;
+                        }
+                    }
+                    if (self.engine.cu_memcpy_dtoh)(
+                        moe_in_host.as_mut_ptr() as *mut c_void,
+                        self.ws.d_moe_in,
+                        embd_bytes,
+                    ) != 0
+                        || (self.engine.cu_memcpy_dtoh)(
+                            exp_ids.as_mut_ptr() as *mut c_void,
+                            self.ws.d_exp_ids,
+                            tk_bytes,
+                        ) != 0
+                        || (self.engine.cu_memcpy_dtoh)(
+                            exp_weights.as_mut_ptr() as *mut c_void,
+                            self.ws.d_exp_weights,
+                            tk_bytes,
+                        ) != 0
+                    {
+                        return false;
+                    }
+                    if !self.launch_ffn_block_to_out(
+                        args.ffn_gate,
+                        args.ffn_up,
+                        args.ffn_down,
+                        self.ws.d_norm,
+                        d_q8_mlp_opt,
+                        self.ws.d_out,
+                        args.n_embd,
+                        args.shared_ffn_inter,
+                        true,
+                    ) {
+                        return false;
+                    }
+                    if args.gpu_expert_count > 0 && !matches!(args.exps, Gemma4GpuMoeExps::None) {
+                        if !self.launch_gemma4_moe_exps_gpu(
+                            &args.exps,
+                            args.n_embd,
+                            args.n_ff_exp,
+                            args.top_k,
+                            args.gpu_expert_count,
+                        ) {
+                            return false;
+                        }
+                        d_moe_gpu_ptr = self.ws.d_moe_cur;
+                    }
+                }
+
+                // Filtrer CPU-bosatte eksperter og kjør dem 100 % parallelt med GPU!
+                let mut cpu_sel: Vec<(usize, f32)> = Vec::with_capacity(args.top_k);
+                let gpu_cnt = if d_moe_gpu_ptr != 0 {
+                    args.gpu_expert_count
+                } else {
+                    0
+                };
+                for k in 0..args.top_k {
+                    let eid = exp_ids[k];
+                    if eid >= 0 && (eid as usize) >= gpu_cnt {
+                        cpu_sel.push((eid as usize, exp_weights[k]));
+                    }
+                }
+                if !cpu_sel.is_empty() {
+                    cpu_moe_out_host[..args.n_embd].fill(0.0);
+                    if !cpu_fn(
+                        &moe_in_host[..args.n_embd],
+                        &cpu_sel,
+                        &mut cpu_moe_out_host[..args.n_embd],
+                    ) {
+                        return false;
+                    }
+                    if !self.htod_staged_async(self.ws.d_moe_cpu, &cpu_moe_out_host[..args.n_embd]) {
+                        return false;
+                    }
+                    d_moe_cpu_ptr = self.ws.d_moe_cpu;
+                }
+            }
+
+            // 4. Super-fusjonert MoE combine + 3x RMSNorm + residual * scale + neste lag attn_norm + Q8_1!
+            let next_an = args.next_attn_norm.map(|n| n.d_ptr).unwrap_or(0);
+            let mut a_x = self.ws.d_state_x;
+            let mut a_mlp = self.ws.d_out;
+            let mut a_mg = d_moe_gpu_ptr;
+            let mut a_mc = d_moe_cpu_ptr;
+            let mut a_p1 = args.post_ffw_norm_1.d_ptr;
+            let mut a_p2 = args.post_ffw_norm_2.d_ptr;
+            let mut a_fpn = args.ffn_post_norm.d_ptr;
+            let mut a_sc = args.layer_output_scale;
+            let mut a_nan = next_an;
+            let mut a_of = if next_an != 0 { self.ws.d_norm } else { 0 };
+            let mut a_oq = if next_an != 0 { d_q8_mlp } else { 0 };
+            let mut a_dim = args.n_embd as i32;
+            let mut a_eps = args.rms_eps;
+            let mut params: [*mut c_void; 13] = [
+                &mut a_x as *mut u64 as *mut c_void,
+                &mut a_mlp as *mut u64 as *mut c_void,
+                &mut a_mg as *mut u64 as *mut c_void,
+                &mut a_mc as *mut u64 as *mut c_void,
+                &mut a_p1 as *mut u64 as *mut c_void,
+                &mut a_p2 as *mut u64 as *mut c_void,
+                &mut a_fpn as *mut u64 as *mut c_void,
+                &mut a_sc as *mut f32 as *mut c_void,
+                &mut a_nan as *mut u64 as *mut c_void,
+                &mut a_of as *mut u64 as *mut c_void,
+                &mut a_oq as *mut u64 as *mut c_void,
+                &mut a_dim as *mut i32 as *mut c_void,
+                &mut a_eps as *mut f32 as *mut c_void,
+            ];
+            if (self.engine.cu_launch_kernel)(
+                self.engine.fn_gemma4_moe_combine_post_norm_q8,
+                1,
+                1,
+                1,
+                256,
+                1,
+                1,
+                0,
+                self.engine.stream,
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) != 0
+            {
+                return false;
+            }
+            self.precomputed_attn_norm = next_an != 0;
             true
         }
     }
@@ -3901,15 +6277,12 @@ impl<'a> CudaDecodeSession<'a> {
             }
             self.precomputed_attn_norm = false;
             let d_q8 = if can_q8_embd { Some(self.ws.d_q8) } else { None };
-            if let (Some(dq8), true) = (
+            let fused_std_qkv = if let (Some(dq8), true) = (
                 d_q8,
-                args.attn_q.dtype == GgmlDType::Q4_0
-                    && args.attn_k.dtype == GgmlDType::Q4_0
-                    && args.attn_v.dtype == GgmlDType::Q4_0
-                    && q_dim % 4 == 0
-                    && kv_dim % 4 == 0,
+                args.attn_q.dtype == args.attn_k.dtype && args.attn_q.dtype == args.attn_v.dtype,
             ) {
-                if !self.launch_q4_0_qkv_fused(
+                self.launch_qkv_fused(
+                    args.attn_q.dtype,
                     args.attn_q.d_ptr,
                     args.attn_k.d_ptr,
                     args.attn_v.d_ptr,
@@ -3921,7 +6294,12 @@ impl<'a> CudaDecodeSession<'a> {
                     kv_dim,
                     kv_dim,
                     args.n_embd,
-                ) {
+                )
+            } else {
+                None
+            };
+            if let Some(ok) = fused_std_qkv {
+                if !ok {
                     return false;
                 }
             } else if !self.engine.launch_matmul_1tok_smart(
@@ -4028,6 +6406,7 @@ impl<'a> CudaDecodeSession<'a> {
                     args.head_dim,
                     args.start_t,
                     args.end_t,
+                    false,
                     args.attn_scale,
                     args.attn_softcap,
                 )
@@ -4063,59 +6442,22 @@ impl<'a> CudaDecodeSession<'a> {
                 return false;
             }
             let d_q8_ffn = if can_q8_embd { Some(self.ws.d_q8) } else { None };
-            let fused_gu_res = d_q8_ffn.and_then(|dq8| {
-                self.launch_gate_up_act_fused(
-                    args.ffn_gate,
-                    args.ffn_up,
-                    dq8,
-                    self.ws.d_inter1,
-                    args.ffn_inter,
-                    args.n_embd,
-                    args.use_geglu,
-                )
-            });
-            if let Some(ok) = fused_gu_res {
-                if !ok {
-                    return false;
-                }
-            } else if !self.engine.launch_matmul_1tok_smart(
-                args.ffn_gate.d_ptr,
-                args.ffn_gate.dtype,
+            if !self.launch_ffn_block_to_out(
+                args.ffn_gate,
+                args.ffn_up,
+                args.ffn_down,
                 self.ws.d_norm,
                 d_q8_ffn,
-                self.ws.d_inter1,
-                args.ffn_inter,
+                self.ws.d_out,
                 args.n_embd,
-            ) || !self.engine.launch_matmul_1tok_smart(
-                args.ffn_up.d_ptr,
-                args.ffn_up.dtype,
-                self.ws.d_norm,
-                d_q8_ffn,
-                self.ws.d_inter2,
-                args.ffn_inter,
-                args.n_embd,
-            ) || !self.launch_act_gated(
-                self.ws.d_inter1,
-                self.ws.d_inter2,
                 args.ffn_inter,
                 args.use_geglu,
             ) {
                 return false;
             }
-            let d_q8_dn = self
-                .engine
-                .maybe_quantize_q8_for_1tok(&self.ws, self.ws.d_inter1, 1, args.ffn_inter);
             let d_fpn = args.ffn_post_norm.map(|p| p.d_ptr).unwrap_or(0);
             let next_an = args.next_attn_norm.map(|n| n.d_ptr).unwrap_or(0);
-            if !self.engine.launch_matmul_1tok_smart(
-                args.ffn_down.d_ptr,
-                args.ffn_down.dtype,
-                self.ws.d_inter1,
-                d_q8_dn,
-                self.ws.d_out,
-                args.n_embd,
-                args.ffn_inter,
-            ) || !self.launch_post_norm_add_norm_q8(
+            if !self.launch_post_norm_add_norm_q8(
                 self.ws.d_state_x,
                 self.ws.d_out,
                 d_fpn,
@@ -4141,24 +6483,26 @@ impl<'a> CudaDecodeSession<'a> {
         ok
     }
 
-    /// Kjører avsluttende RMSNorm + Output-head matmul (262k vokab) + GPU Logit Softcapping
-    /// i ÉN samlet strøm og returnerer ferdige logits!
-    pub fn finish_logits(
+    /// Kjører kun `output_norm` + `output.weight` -> `ws.d_out` (for CUDA Graph Capture!).
+    pub fn launch_output_head_raw(
         &mut self,
         output_norm: &CudaF32Buffer,
         output_w: &CudaWeightBuffer,
         n_embd: usize,
         vocab_size: usize,
         rms_eps: f32,
-        softcap: f32,
-    ) -> Option<Vec<f32>> {
+    ) -> bool {
         let out_bytes = vocab_size * 4;
         unsafe {
-            if !self
+            if self.capturing_graph {
+                if out_bytes > self.ws.out_cap_bytes {
+                    return false;
+                }
+            } else if !self
                 .engine
                 .ensure_ws_capacity(&mut self.ws, 0, out_bytes, 0, 0)
             {
-                return None;
+                return false;
             }
             let can_q8 = n_embd % 32 == 0 && (n_embd / 32) * 40 <= self.ws.q8_cap_bytes;
             let d_q8_ptr = if can_q8 { self.ws.d_q8 } else { 0 };
@@ -4173,10 +6517,10 @@ impl<'a> CudaDecodeSession<'a> {
                 n_embd,
                 rms_eps,
             ) {
-                return None;
+                return false;
             }
             let d_q8 = if can_q8 { Some(self.ws.d_q8) } else { None };
-            if !self.engine.launch_matmul_1tok_smart(
+            self.engine.launch_matmul_1tok_smart(
                 output_w.d_ptr,
                 output_w.dtype,
                 self.ws.d_norm,
@@ -4184,9 +6528,25 @@ impl<'a> CudaDecodeSession<'a> {
                 self.ws.d_out,
                 vocab_size,
                 n_embd,
-            ) {
-                return None;
-            }
+            )
+        }
+    }
+
+    /// Kjører avsluttende RMSNorm + Output-head matmul (262k vokab) + GPU Logit Softcapping
+    /// i ÉN samlet strøm og returnerer ferdige logits!
+    pub fn finish_logits(
+        &mut self,
+        output_norm: &CudaF32Buffer,
+        output_w: &CudaWeightBuffer,
+        n_embd: usize,
+        vocab_size: usize,
+        rms_eps: f32,
+        softcap: f32,
+    ) -> Option<Vec<f32>> {
+        if !self.launch_output_head_raw(output_norm, output_w, n_embd, vocab_size, rms_eps) {
+            return None;
+        }
+        unsafe {
             if softcap > 0.0 {
                 let mut a_l = self.ws.d_out;
                 let mut a_n = vocab_size as i32;
@@ -4221,5 +6581,37 @@ impl<'a> CudaDecodeSession<'a> {
             self.needs_sync_on_drop = false;
             Some(logits)
         }
+    }
+
+    /// Kjører `output_norm` + `output_w` + GPU Softcap + GPU Repeat Penalty + 8B Greedy / <1KB Candidate Extraction!
+    pub fn finish_logits_fast_gpu(
+        &mut self,
+        output_norm: &CudaF32Buffer,
+        output_w: &CudaWeightBuffer,
+        n_embd: usize,
+        vocab_size: usize,
+        rms_eps: f32,
+        softcap: f32,
+        recent_tokens: &[u32],
+        repeat_penalty: f32,
+        temperature: f32,
+    ) -> Option<GpuFastLogits> {
+        if !self.launch_output_head_raw(output_norm, output_w, n_embd, vocab_size, rms_eps) {
+            return None;
+        }
+        let res = unsafe {
+            self.engine.postprocess_logits_fast_inner(
+                &self.ws,
+                vocab_size,
+                softcap,
+                recent_tokens,
+                repeat_penalty,
+                temperature,
+            )
+        };
+        if res.is_some() {
+            self.needs_sync_on_drop = false;
+        }
+        res
     }
 }

@@ -1,8 +1,15 @@
-use crate::gpu::{CudaF32Buffer, CudaKvCacheF16, Gemma4GpuLayerArgs};
+use crate::gpu::{
+    CudaF32Buffer, CudaGraphExecHandle, CudaKvCacheF16, CudaWeightBuffer, Gemma4GpuLayerArgs,
+    Gemma4GpuMoeExps, Gemma4GpuMoeLayerArgs, Gemma4GpuPleArg, Gemma4GpuPleSetupArgs,
+    Gemma4GpuSplitFfnArgs,
+};
 use crate::inference::{
-    apply_rope_neox_single_row, gelu_tanh, rms_norm_inplace, rms_norm_rows,
-    rms_norm_unweighted_inplace, rms_norm_unweighted_rows, vec_add_f32_avx2, vec_axpy_f32_avx2,
-    vec_dot_f32_avx2, GgufModelFile, HybridStatus, MmapWeight,
+    apply_rope_neox_cached_avx2, f32_to_f16_slice_avx2, ffn_geglu_cpu_1tok_slice_into, gelu_tanh,
+    gqa_axpy_f32_f16_x2_avx2, gqa_axpy_f32_f16_x4_avx2, gqa_dot_f32_f16_x2_avx2,
+    gqa_dot_f32_f16_x4_avx2, rms_norm_inplace, rms_norm_rows, rms_norm_rows_into,
+    rms_norm_unweighted_inplace, rms_norm_unweighted_rows, softcap_parallel_inplace,
+    vec_add_f32_avx2, vec_axpy_f32_avx2, vec_axpy_f32_f16_avx2, vec_dot_f32_avx2,
+    vec_dot_f32_f16_avx2, GgufModelFile, HybridStatus, MmapWeight, SelfMadeSampler,
 };
 use anyhow::{anyhow, bail, Result};
 use rayon::prelude::*;
@@ -59,6 +66,20 @@ struct Gemma4GpuNorms {
     ffn_norm: Arc<CudaF32Buffer>,
     ffn_post_norm: Arc<CudaF32Buffer>,
     ple_post_norm: Option<Arc<CudaF32Buffer>>,
+    // MoE 1D normer/skalaer for null-sync GPU/Hybrid MoE-økt!
+    moe_gate_inp_scale: Option<Arc<CudaF32Buffer>>,
+    moe_pre_ffw_norm_2: Option<Arc<CudaF32Buffer>>,
+    moe_post_ffw_norm_1: Option<Arc<CudaF32Buffer>>,
+    moe_post_ffw_norm_2: Option<Arc<CudaF32Buffer>>,
+    moe_down_exps_scale: Option<Arc<CudaF32Buffer>>,
+}
+
+/// Kanal-delt GPU-del av Dense GeGLU FFN (`0..gpu_inter` i VRAM, `gpu_inter..ffn_inter` kjører 100 % parallelt på CPU!).
+struct Gemma4SplitFfnGpu {
+    gpu_inter: usize,
+    gate_buf: Arc<CudaWeightBuffer>,
+    up_buf: Arc<CudaWeightBuffer>,
+    down_buf: Arc<CudaWeightBuffer>,
 }
 
 struct Gemma4Block {
@@ -85,13 +106,16 @@ struct Gemma4Block {
     ffn_up: MmapWeight,
     ffn_down: MmapWeight,
     ffn_post_norm: Vec<f32>,
+    /// Når satt kjøres `0..gpu_inter` på GPU samtidig som `gpu_inter..ffn_inter` kjøres på CPU!
+    split_ffn_gpu: Option<Gemma4SplitFfnGpu>,
 
     moe: Option<Gemma4MoeWeights>,
     ple: Option<Gemma4PleBlockWeights>,
     layer_output_scale: Option<f32>,
 
-    k_cache: Vec<f32>,
-    v_cache: Vec<f32>,
+    /// FP16 CPU KV-cache (halvert RAM-bruk og 2x høyere båndbredde med F16C + null-konvertering mot GPU!)
+    k_cache: Vec<u16>,
+    v_cache: Vec<u16>,
     /// GPU-resident 1D norm-vekter og FP16 KV-cache for null-sync GPU-dekoding!
     gpu_norms: Option<Gemma4GpuNorms>,
     gpu_kv: Option<CudaKvCacheF16>,
@@ -145,14 +169,68 @@ impl Gemma4Block {
         ws
     }
 
-    pub fn is_on_gpu(&self) -> bool {
-        let attn_ok = self
-            .attn_q
+    pub fn is_attn_on_gpu(&self) -> bool {
+        let q_ok = self
+            .attn_qkv
             .as_ref()
             .map(|w| w.gpu_buf.is_some())
-            .or_else(|| self.attn_qkv.as_ref().map(|w| w.gpu_buf.is_some()))
+            .or_else(|| self.attn_q.as_ref().map(|w| w.gpu_buf.is_some()))
             .unwrap_or(false);
-        attn_ok && self.ffn_gate.gpu_buf.is_some()
+        let kv_ok = if self.has_kv {
+            self.attn_qkv.as_ref().map(|w| w.gpu_buf.is_some()).unwrap_or(false)
+                || (self.attn_k.as_ref().map(|w| w.gpu_buf.is_some()).unwrap_or(false)
+                    && self.attn_v.as_ref().map(|w| w.gpu_buf.is_some()).unwrap_or(true))
+        } else {
+            true
+        };
+        let ple_ok = match &self.ple {
+            None => true,
+            Some(p) => p.inp_gate.gpu_buf.is_some() && p.proj.gpu_buf.is_some(),
+        };
+        q_ok && kv_ok && self.attn_output.gpu_buf.is_some() && ple_ok
+    }
+
+    pub fn is_fully_non_expert_on_gpu(&self) -> bool {
+        self.is_attn_on_gpu()
+            && self.ffn_gate.gpu_buf.is_some()
+            && self.ffn_up.gpu_buf.is_some()
+            && self.ffn_down.gpu_buf.is_some()
+            && self
+                .moe
+                .as_ref()
+                .map(|m| m.gate_inp.gpu_buf.is_some())
+                .unwrap_or(true)
+    }
+
+    pub fn is_on_gpu(&self) -> bool {
+        self.is_attn_on_gpu()
+            && (self.ffn_gate.gpu_buf.is_some() || self.split_ffn_gpu.is_some())
+    }
+
+    pub fn attn_plus_ple_weight_bytes(&self) -> usize {
+        let mut sum = self.attn_output.byte_len;
+        if let Some(ref w) = self.attn_qkv {
+            sum += w.byte_len;
+        }
+        if let Some(ref w) = self.attn_q {
+            sum += w.byte_len;
+        }
+        if self.has_kv {
+            if let Some(ref w) = self.attn_k {
+                sum += w.byte_len;
+            }
+            if let Some(ref w) = self.attn_v {
+                sum += w.byte_len;
+            }
+        }
+        if let Some(ref ple) = self.ple {
+            sum += ple.inp_gate.byte_len + ple.proj.byte_len;
+        }
+        sum
+    }
+
+    pub fn ffn_weight_bytes(&self) -> usize {
+        self.ffn_gate.byte_len + self.ffn_up.byte_len + self.ffn_down.byte_len
     }
 
     pub fn experts_on_gpu(&self) -> bool {
@@ -233,6 +311,9 @@ impl Gemma4Block {
                 sum += b.byte_len;
             }
         }
+        if let Some(ref sf) = self.split_ffn_gpu {
+            sum += sf.gate_buf.byte_len + sf.up_buf.byte_len + sf.down_buf.byte_len;
+        }
         if let Some(ref ple) = self.ple {
             for w in [&ple.inp_gate, &ple.proj] {
                 if let Some(ref b) = w.gpu_buf {
@@ -255,12 +336,18 @@ impl Gemma4Block {
     }
 
     pub fn try_promote_non_experts_to_gpu(&mut self) -> bool {
-        if self.is_on_gpu() {
+        if self.is_fully_non_expert_on_gpu() {
+            if let Some(cuda) = crate::gpu::CudaEngine::global() {
+                self.try_upload_gpu_norms(&cuda);
+                self.try_init_gpu_kv(&cuda);
+            }
             return true;
         }
         let Some(cuda) = crate::gpu::CudaEngine::global() else {
             return false;
         };
+        // Rydd evt. split-FFN før full opplasting så vi ikke dobbelt-teller VRAM
+        self.split_ffn_gpu = None;
         let remaining = self
             .non_expert_weight_bytes()
             .saturating_sub(self.non_expert_gpu_bytes());
@@ -279,10 +366,138 @@ impl Gemma4Block {
             return false;
         }
         self.try_upload_gpu_norms(&cuda);
-        if self.moe.is_none() {
-            self.try_init_gpu_kv(&cuda);
-        }
+        // Aktiver GPU FP16 KV-cache for BÅDE Dense og MoE (eliminerer 100 % av CPU attention på 26B-A4B!)
+        self.try_init_gpu_kv(&cuda);
         true
+    }
+
+    /// Laster opp kun Attention + PLE + GPU-normer + FP16 GPU KV-cache (for Parallell Hybrid Split-FFN!).
+    pub fn try_promote_attn_only_to_gpu(&mut self) -> bool {
+        let Some(cuda) = crate::gpu::CudaEngine::global() else {
+            return false;
+        };
+        if let Some(ref mut w) = self.attn_qkv {
+            if !w.try_promote_to_gpu() {
+                return false;
+            }
+        }
+        if let Some(ref mut w) = self.attn_q {
+            if !w.try_promote_to_gpu() {
+                return false;
+            }
+        }
+        if self.has_kv {
+            if let Some(ref mut w) = self.attn_k {
+                if !w.try_promote_to_gpu() {
+                    return false;
+                }
+            }
+            if let Some(ref mut w) = self.attn_v {
+                if !w.try_promote_to_gpu() {
+                    return false;
+                }
+            }
+        }
+        if !self.attn_output.try_promote_to_gpu() {
+            return false;
+        }
+        if let Some(ref mut ple) = self.ple {
+            if !ple.inp_gate.try_promote_to_gpu() || !ple.proj.try_promote_to_gpu() {
+                return false;
+            }
+        }
+        self.try_upload_gpu_norms(&cuda);
+        self.try_init_gpu_kv(&cuda);
+        self.is_attn_on_gpu() && self.gpu_norms.is_some() && (!self.has_kv || self.gpu_kv.is_some())
+    }
+
+    /// Laster opp en kanal-delt FFN-skive `0..gpu_inter` til VRAM for ekte parallell GPU+CPU Split-FFN!
+    /// Rader `0..gpu_inter` av `ffn_gate`/`ffn_up` + kolonner `0..gpu_inter` av `ffn_down` (pakket sammenhengende).
+    pub fn try_promote_split_ffn_to_gpu(&mut self, want_gpu_inter: usize, n_embd: usize) -> usize {
+        if self.moe.is_some() {
+            return 0;
+        }
+        let Some(cuda) = crate::gpu::CudaEngine::global() else {
+            return 0;
+        };
+        let ffn_inter = self.ffn_gate.dims[0];
+        let align = self.ffn_down.dtype.block_size().max(32);
+        let gpu_inter = (want_gpu_inter.min(ffn_inter) / align) * align;
+        if gpu_inter == 0 {
+            self.split_ffn_gpu = None;
+            return 0;
+        }
+        if gpu_inter >= ffn_inter {
+            self.split_ffn_gpu = None;
+            if self.ffn_gate.try_promote_to_gpu()
+                && self.ffn_up.try_promote_to_gpu()
+                && self.ffn_down.try_promote_to_gpu()
+            {
+                return ffn_inter;
+            }
+            self.ffn_gate.evict_from_gpu();
+            self.ffn_up.evict_from_gpu();
+            self.ffn_down.evict_from_gpu();
+            return 0;
+        }
+        if (ffn_inter - gpu_inter) % align != 0 {
+            return 0;
+        }
+        if !cuda.supports_dtype(self.ffn_gate.dtype)
+            || !cuda.supports_dtype(self.ffn_up.dtype)
+            || !cuda.supports_dtype(self.ffn_down.dtype)
+        {
+            return 0;
+        }
+
+        // Rydd full-FFN dersom noen deler var lastet før
+        self.ffn_gate.evict_from_gpu();
+        self.ffn_up.evict_from_gpu();
+        self.ffn_down.evict_from_gpu();
+        self.split_ffn_gpu = None;
+
+        let g_rb = (n_embd / self.ffn_gate.dtype.block_size()) * self.ffn_gate.dtype.type_size();
+        let u_rb = (n_embd / self.ffn_up.dtype.block_size()) * self.ffn_up.dtype.type_size();
+        let d_bs = self.ffn_down.dtype.block_size();
+        let d_ts = self.ffn_down.dtype.type_size();
+        let d_full_rb = (ffn_inter / d_bs) * d_ts;
+        let d_gpu_rb = (gpu_inter / d_bs) * d_ts;
+
+        let g_bytes = gpu_inter * g_rb;
+        let u_bytes = gpu_inter * u_rb;
+        let d_bytes = n_embd * d_gpu_rb;
+        if !cuda.can_safely_alloc(g_bytes + u_bytes + d_bytes) {
+            return 0;
+        }
+
+        let Some(gate_buf) =
+            cuda.try_upload_weight(&self.ffn_gate.bytes()[..g_bytes], self.ffn_gate.dtype)
+        else {
+            return 0;
+        };
+        let Some(up_buf) = cuda.try_upload_weight(&self.ffn_up.bytes()[..u_bytes], self.ffn_up.dtype)
+        else {
+            return 0;
+        };
+
+        // Pakk kolonnene `0..gpu_inter` for alle `n_embd` rader av `ffn_down` sammenhengende!
+        let d_src = self.ffn_down.bytes();
+        let mut d_packed = vec![0u8; d_bytes];
+        for r in 0..n_embd {
+            d_packed[r * d_gpu_rb..(r + 1) * d_gpu_rb]
+                .copy_from_slice(&d_src[r * d_full_rb..r * d_full_rb + d_gpu_rb]);
+        }
+        let Some(down_buf) = cuda.try_upload_weight(&d_packed, self.ffn_down.dtype) else {
+            return 0;
+        };
+
+        self.split_ffn_gpu = Some(Gemma4SplitFfnGpu {
+            gpu_inter,
+            gate_buf,
+            up_buf,
+            down_buf,
+        });
+        gpu_inter
     }
 
     fn try_upload_gpu_norms(&mut self, cuda: &Arc<crate::gpu::CudaEngine>) {
@@ -308,6 +523,24 @@ impl Gemma4Block {
             },
             None => None,
         };
+        let (moe_gate_inp_scale, moe_pre_ffw_norm_2, moe_post_ffw_norm_1, moe_post_ffw_norm_2, moe_down_exps_scale) =
+            if let Some(ref moe) = self.moe {
+                let Some(gis) = cuda.try_upload_f32(&moe.gate_inp_scale) else { return };
+                let Some(pf2) = cuda.try_upload_f32(&moe.pre_ffw_norm_2) else { return };
+                let Some(po1) = cuda.try_upload_f32(&moe.post_ffw_norm_1) else { return };
+                let Some(po2) = cuda.try_upload_f32(&moe.post_ffw_norm_2) else { return };
+                let des = match &moe.down_exps_scale {
+                    Some(v) => match cuda.try_upload_f32(v) {
+                        Some(b) => Some(b),
+                        None => return,
+                    },
+                    None => None,
+                };
+                (Some(gis), Some(pf2), Some(po1), Some(po2), des)
+            } else {
+                (None, None, None, None, None)
+            };
+
         self.gpu_norms = Some(Gemma4GpuNorms {
             attn_norm,
             attn_q_norm,
@@ -316,6 +549,11 @@ impl Gemma4Block {
             ffn_norm,
             ffn_post_norm,
             ple_post_norm,
+            moe_gate_inp_scale,
+            moe_pre_ffw_norm_2,
+            moe_post_ffw_norm_1,
+            moe_post_ffw_norm_2,
+            moe_down_exps_scale,
         });
     }
 
@@ -328,30 +566,77 @@ impl Gemma4Block {
     }
 
     fn is_dense_gpu_resident_ready(&self) -> bool {
-        if self.moe.is_some() || self.gpu_norms.is_none() || !self.is_on_gpu() {
+        self.moe.is_none()
+            && self.gpu_norms.is_some()
+            && self.is_fully_non_expert_on_gpu()
+            && (!self.has_kv || self.gpu_kv.is_some())
+    }
+
+    /// True når et Dense-lag har GPU Attention + FP16 GPU KV + GPU-normer og enten kanal-delt Split-FFN
+    /// eller 100 % CPU-FFN (kjøres inne i `CudaDecodeSession::run_gemma4_dense_split_ffn_layer`!).
+    fn is_dense_split_ffn_session_ready(&self) -> bool {
+        self.moe.is_none()
+            && !self.is_dense_gpu_resident_ready()
+            && self.gpu_norms.is_some()
+            && self.is_attn_on_gpu()
+            && (!self.has_kv || self.gpu_kv.is_some())
+            && self.ffn_gate.gpu_buf.is_none()
+            && self.ffn_up.gpu_buf.is_none()
+            && self.ffn_down.gpu_buf.is_none()
+    }
+
+    /// True når et MoE-lag kan kjøres inne i `CudaDecodeSession::run_gemma4_moe_layer`
+    /// (både 100 % GPU-eksperter OG Hybrid 0%/delvis GPU+CPU-eksperter!).
+    fn is_moe_gpu_session_ready(&self, cuda: &crate::gpu::CudaEngine, n_embd: usize) -> bool {
+        let Some(ref moe) = self.moe else { return false };
+        let Some(ref norms) = self.gpu_norms else { return false };
+        if !self.is_fully_non_expert_on_gpu() || (self.has_kv && self.gpu_kv.is_none()) {
             return false;
         }
-        if self.attn_output.gpu_buf.is_none()
-            || self.ffn_gate.gpu_buf.is_none()
-            || self.ffn_up.gpu_buf.is_none()
-            || self.ffn_down.gpu_buf.is_none()
+        if norms.moe_gate_inp_scale.is_none()
+            || norms.moe_pre_ffw_norm_2.is_none()
+            || norms.moe_post_ffw_norm_1.is_none()
+            || norms.moe_post_ffw_norm_2.is_none()
+            || (moe.down_exps_scale.is_some() && norms.moe_down_exps_scale.is_none())
         {
             return false;
         }
-        if let Some(ref ple) = self.ple {
-            if ple.inp_gate.gpu_buf.is_none() || ple.proj.gpu_buf.is_none() {
+        if moe.n_expert > 512 || moe.n_expert_used == 0 || moe.n_expert_used > 16 {
+            return false;
+        }
+        if moe.gpu_expert_count > 0 {
+            let exps_bufs_ok = moe.down_exps.gpu_buf.is_some()
+                && (moe.gate_up_exps.as_ref().map(|w| w.gpu_buf.is_some()).unwrap_or(false)
+                    || (moe.gate_exps.as_ref().map(|w| w.gpu_buf.is_some()).unwrap_or(false)
+                        && moe.up_exps.as_ref().map(|w| w.gpu_buf.is_some()).unwrap_or(false)));
+            if !exps_bufs_ok {
+                return false;
+            }
+            let gu_dtype = moe
+                .gate_up_exps
+                .as_ref()
+                .map(|w| w.dtype)
+                .or_else(|| moe.gate_exps.as_ref().map(|w| w.dtype))
+                .unwrap_or(moe.down_exps.dtype);
+            if !cuda.supports_moe_gpu_exps(gu_dtype, moe.down_exps.dtype, moe.n_ff_exp, n_embd) {
                 return false;
             }
         }
-        if self.has_kv {
-            let k_ok = self.attn_qkv.as_ref().map(|w| w.gpu_buf.is_some()).unwrap_or(false)
-                || self.attn_k.as_ref().map(|w| w.gpu_buf.is_some()).unwrap_or(false);
-            let v_ok = self.attn_qkv.as_ref().map(|w| w.gpu_buf.is_some()).unwrap_or(false)
-                || self.attn_v.as_ref().map(|w| w.gpu_buf.is_some()).unwrap_or(true); // None = V=K!
-            k_ok && v_ok && self.gpu_kv.is_some()
-        } else {
-            true
-        }
+        true
+    }
+
+    fn is_moe_full_gpu_resident_ready(&self, cuda: &crate::gpu::CudaEngine, n_embd: usize) -> bool {
+        self.is_moe_gpu_session_ready(cuda, n_embd) && self.experts_on_gpu()
+    }
+
+    fn is_pure_gpu_graph_ready(&self, cuda: &crate::gpu::CudaEngine, n_embd: usize) -> bool {
+        self.is_dense_gpu_resident_ready() || self.is_moe_full_gpu_resident_ready(cuda, n_embd)
+    }
+
+    fn is_any_gpu_session_ready(&self, cuda: &crate::gpu::CudaEngine, n_embd: usize) -> bool {
+        self.is_dense_gpu_resident_ready()
+            || self.is_dense_split_ffn_session_ready()
+            || self.is_moe_gpu_session_ready(cuda, n_embd)
     }
 
     pub fn non_expert_gpu_bytes(&self) -> usize {
@@ -371,6 +656,9 @@ impl Gemma4Block {
             if let Some(ref b) = w.gpu_buf {
                 sum += b.byte_len;
             }
+        }
+        if let Some(ref sf) = self.split_ffn_gpu {
+            sum += sf.gate_buf.byte_len + sf.up_buf.byte_len + sf.down_buf.byte_len;
         }
         if let Some(ref ple) = self.ple {
             for w in [&ple.inp_gate, &ple.proj] {
@@ -490,6 +778,68 @@ impl Gemma4Block {
     /// Laster opp et sammenhengende prefiks `0..fit_experts` til gjenværende VRAM slik at ingen
     /// hundrevis av MB VRAM blir liggende brakk! Under kjøring går valgte eksperter `< fit_experts`
     /// asynkront på GPU samtidig som eksperter `>= fit_experts` kjører fusjonert på CPU!
+    /// Laster opp eksakt `want_k` (opptil `n_expert`) eksperter i dette laget til GPU VRAM
+    /// (brukes til jevn/balansert ekspert-fordeling over ALLE 30 lag i Gemma 4 26B-A4B!).
+    pub fn try_promote_k_experts_to_gpu(&mut self, want_k: usize, n_embd: usize) -> usize {
+        let Some(cuda) = crate::gpu::CudaEngine::global() else {
+            return 0;
+        };
+        let (n_exp, dn_exp_bytes, gu_exp_bytes, g_exp_bytes, u_exp_bytes) = {
+            let Some(ref moe) = self.moe else {
+                return 0;
+            };
+            let dn_eb = n_embd
+                * (moe.n_ff_exp / moe.down_exps.dtype.block_size())
+                * moe.down_exps.dtype.type_size();
+            let (gu_eb, g_eb, u_eb) = if let Some(ref gu) = moe.gate_up_exps {
+                let b = (2 * moe.n_ff_exp) * (n_embd / gu.dtype.block_size()) * gu.dtype.type_size();
+                (b, 0, 0)
+            } else {
+                let ge = moe.gate_exps.as_ref().unwrap();
+                let ue = moe.up_exps.as_ref().unwrap();
+                let gb = moe.n_ff_exp * (n_embd / ge.dtype.block_size()) * ge.dtype.type_size();
+                let ub = moe.n_ff_exp * (n_embd / ue.dtype.block_size()) * ue.dtype.type_size();
+                (0, gb, ub)
+            };
+            (moe.n_expert, dn_eb, gu_eb, g_eb, u_eb)
+        };
+        let fit = want_k.min(n_exp);
+        if fit == 0 {
+            self.evict_experts_from_gpu();
+            return 0;
+        }
+        if fit == n_exp {
+            return if self.try_promote_experts_to_gpu() {
+                n_exp
+            } else {
+                0
+            };
+        }
+        let needed = fit * (dn_exp_bytes + gu_exp_bytes + g_exp_bytes + u_exp_bytes);
+        if needed == 0 || !cuda.can_safely_alloc(needed) {
+            return 0;
+        }
+        self.evict_experts_from_gpu();
+        let Some(ref mut moe) = self.moe else { return 0 };
+        let ok = if let Some(ref mut gu) = moe.gate_up_exps {
+            gu.try_promote_prefix_to_gpu(fit * gu_exp_bytes)
+                && moe.down_exps.try_promote_prefix_to_gpu(fit * dn_exp_bytes)
+        } else {
+            let ge = moe.gate_exps.as_mut().unwrap();
+            let ue = moe.up_exps.as_mut().unwrap();
+            ge.try_promote_prefix_to_gpu(fit * g_exp_bytes)
+                && ue.try_promote_prefix_to_gpu(fit * u_exp_bytes)
+                && moe.down_exps.try_promote_prefix_to_gpu(fit * dn_exp_bytes)
+        };
+        if ok {
+            moe.gpu_expert_count = fit;
+            fit
+        } else {
+            self.evict_experts_from_gpu();
+            0
+        }
+    }
+
     pub fn try_promote_partial_experts_to_gpu(&mut self, n_embd: usize) -> usize {
         if self.experts_on_gpu() {
             return self.moe.as_ref().map(|m| m.n_expert).unwrap_or(0);
@@ -624,10 +974,11 @@ impl Gemma4Block {
 
     pub fn evict_non_experts_from_gpu(&mut self) {
         if let Some(ref gkv) = self.gpu_kv {
-            let _ = gkv.download_tail_to_cpu_f32(&mut self.k_cache, &mut self.v_cache);
+            let _ = gkv.download_tail_to_cpu_f16(&mut self.k_cache, &mut self.v_cache);
         }
         self.gpu_kv = None;
         self.gpu_norms = None;
+        self.split_ffn_gpu = None;
         for w in self.non_expert_weights_mut() {
             w.evict_from_gpu();
         }
@@ -639,19 +990,103 @@ impl Gemma4Block {
     }
 }
 
+struct CachedGemma4Graph {
+    exec: CudaGraphExecHandle,
+    ws_gen: u64,
+    gpu_prefix: usize,
+    include_output: bool,
+    use_gpu_ple: bool,
+    kv_ptrs: Vec<(u64, u64)>,
+}
+
+/// Gjenbrukbare arbeidsbuffere + forhåndsberegnet RoPE cos/sin-cache for 0 heap-allokeringer per lag på CPU!
+#[derive(Default)]
+struct Gemma4CpuScratch {
+    normed: Vec<f32>,
+    attn_out: Vec<f32>,
+    proj: Vec<f32>,
+    mlp_in: Vec<f32>,
+    moe_in: Vec<f32>,
+    split_ffn_in: Vec<f32>,
+    split_cpu_out: Vec<f32>,
+    tok_ple_row: Vec<f32>,
+    k_f16_tmp: Vec<u16>,
+    v_f16_tmp: Vec<u16>,
+    rope_pos_swa: usize,
+    rope_cos_swa: Vec<f32>,
+    rope_sin_swa: Vec<f32>,
+    rope_pos_full: usize,
+    rope_cos_full: Vec<f32>,
+    rope_sin_full: Vec<f32>,
+}
+
+impl Gemma4CpuScratch {
+    #[inline]
+    fn ensure_rope_swa(&mut self, pos: usize, inv_freq: &[f32]) {
+        if self.rope_cos_swa.len() == inv_freq.len() && self.rope_pos_swa == pos {
+            return;
+        }
+        let half = inv_freq.len();
+        self.rope_cos_swa.resize(half, 1.0);
+        self.rope_sin_swa.resize(half, 0.0);
+        let pos_f = pos as f32;
+        for j in 0..half {
+            let freq = inv_freq[j];
+            if freq == 0.0 {
+                self.rope_cos_swa[j] = 1.0;
+                self.rope_sin_swa[j] = 0.0;
+            } else {
+                let (s, c) = (pos_f * freq).sin_cos();
+                self.rope_cos_swa[j] = c;
+                self.rope_sin_swa[j] = s;
+            }
+        }
+        self.rope_pos_swa = pos;
+    }
+
+    #[inline]
+    fn ensure_rope_full(&mut self, pos: usize, inv_freq: &[f32]) {
+        if self.rope_cos_full.len() == inv_freq.len() && self.rope_pos_full == pos {
+            return;
+        }
+        let half = inv_freq.len();
+        self.rope_cos_full.resize(half, 1.0);
+        self.rope_sin_full.resize(half, 0.0);
+        let pos_f = pos as f32;
+        for j in 0..half {
+            let freq = inv_freq[j];
+            if freq == 0.0 {
+                self.rope_cos_full[j] = 1.0;
+                self.rope_sin_full[j] = 0.0;
+            } else {
+                let (s, c) = (pos_f * freq).sin_cos();
+                self.rope_cos_full[j] = c;
+                self.rope_sin_full[j] = s;
+            }
+        }
+        self.rope_pos_full = pos;
+    }
+}
+
 pub struct Gemma4NativeEngine {
     tok_embeddings: MmapWeight,
     output_norm: Vec<f32>,
     output_norm_gpu: Option<Arc<CudaF32Buffer>>,
     output: MmapWeight,
+    /// Rad-delt `output.weight`-prefiks `(gpu_buf, gpu_rows)` ved stram VRAM (overlappet GPU+CPU lm_head!).
+    output_split_gpu: Option<(Arc<CudaWeightBuffer>, usize)>,
     /// Per-Layer Embeddings (PLE) for E2B / E4B
     per_layer_tok_embd: Option<MmapWeight>,
     per_layer_model_proj: Option<MmapWeight>,
     per_layer_proj_norm: Option<Vec<f32>>,
+    per_layer_proj_norm_gpu: Option<Arc<CudaF32Buffer>>,
     n_embd_per_layer: usize,
     /// Proportional RoPE frequency divisors (`rope_freqs.weight`) for full-attention layers
     rope_freqs_full: Option<Vec<f32>>,
     rope_freqs_full_gpu: Option<Arc<CudaF32Buffer>>,
+    /// Forhåndsberegnede inverse RoPE-frekvenser (eliminerer ~128 000 `powf`+`sin_cos` per token på CPU!)
+    rope_inv_freq_swa: Vec<f32>,
+    rope_inv_freq_full: Vec<f32>,
     blocks: Vec<Gemma4Block>,
     n_embd: usize,
     rms_eps: f32,
@@ -664,6 +1099,10 @@ pub struct Gemma4NativeEngine {
     pub variant_label: String,
     /// Tidspunkt for siste VRAM/KV-evakuering – hindrer oscillasjon (re-promotering rett tilbake i VRAM-taket)
     last_kv_evict: Option<std::time::Instant>,
+    /// Innfanget CUDA Graph for 1-token GPU-dekoding (1 driver-kall i stedet for ~450!)
+    cached_graph: Option<CachedGemma4Graph>,
+    /// Gjenbrukbare arbeidsbuffere for 1-token CPU/hybrid dekoding (0 per-lag heap-allokering!)
+    cpu_scratch: Gemma4CpuScratch,
 }
 
 impl Gemma4NativeEngine {
@@ -910,6 +1349,7 @@ impl Gemma4NativeEngine {
                 ffn_up,
                 ffn_down,
                 ffn_post_norm,
+                split_ffn_gpu: None,
                 moe,
                 ple,
                 layer_output_scale,
@@ -920,17 +1360,41 @@ impl Gemma4NativeEngine {
             });
         }
 
+        // Forhåndsberegn RoPE inverse frekvenser ÉN gang (0 `powf` per token!)
+        let build_inv_freq = |rope_dim: usize, base: f32, ff: Option<&[f32]>| -> Vec<f32> {
+            let half = rope_dim / 2;
+            let inv_rd = 1.0f32 / (rope_dim.max(1) as f32);
+            (0..half)
+                .map(|j| {
+                    let f = ff.and_then(|arr| arr.get(j).copied()).unwrap_or(1.0);
+                    if f > 1e15 || f.is_infinite() {
+                        0.0
+                    } else {
+                        let eff_f = if f != 0.0 { f } else { 1.0 };
+                        1.0f32 / (base.powf((2 * j) as f32 * inv_rd) * eff_f)
+                    }
+                })
+                .collect()
+        };
+        let rope_inv_freq_swa = build_inv_freq(rope_dim_swa, rope_freq_base_swa, None);
+        let rope_inv_freq_full =
+            build_inv_freq(rope_dim_full, rope_freq_base_full, rope_freqs_full.as_deref());
+
         let mut engine = Self {
             tok_embeddings,
             output_norm,
             output_norm_gpu: None,
             output,
+            output_split_gpu: None,
             per_layer_tok_embd,
             per_layer_model_proj,
             per_layer_proj_norm,
+            per_layer_proj_norm_gpu: None,
             n_embd_per_layer,
             rope_freqs_full,
             rope_freqs_full_gpu: None,
+            rope_inv_freq_swa,
+            rope_inv_freq_full,
             blocks,
             n_embd,
             rms_eps,
@@ -942,19 +1406,17 @@ impl Gemma4NativeEngine {
             is_moe,
             variant_label,
             last_kv_evict: None,
+            cached_graph: None,
+            cpu_scratch: Gemma4CpuScratch {
+                rope_pos_swa: usize::MAX,
+                rope_pos_full: usize::MAX,
+                ..Default::default()
+            },
         };
 
-        // Smart Gemma 4 Hybrid GPU-offload:
-        // 1. Last opp `per_layer_model_proj` (liten, kjøres hvert token på E2B/E4B).
-        // 2. Prioriter Gemma 4 sitt enorme 262k-ordliste `output.weight` (lm_head) på GPU FØRST
-        //    dersom det tar <= 50 % av tilgjengelig VRAM (1 massiv GPU-kjerne på ~1.5 ms vs ~20 ms på CPU!).
-        // 3. Last opp alle ikke-ekspert-lag (attention + shared FFN + PLE-proj) – på 26B-A4B gir det
-        //    100 % GPU på alle 30 oppmerksomhetslag og delte MLP-er selv på 8 GB VRAM!
-        // 4. På grenselaget (der helt lag ikke får plass): utfør DELVIS tensor-offloading (FFN-trio / attention)
-        //    slik at siste 100–350 MB VRAM utnyttes med ekte GPU+CPU-overlapp!
-        // 5. For 26B-A4B MoE: fyll resterende VRAM med hele ekspert-lag + delvis ekspert-prefiks på grenselaget!
-        // 6. Ved hybrid GPU+CPU-splitt: trim prosessens working set ÉN gang (frigjør 6+ GB duplisert
-        //    RAM-cache for lag som allerede ligger i VRAM) og forhåndslast CPU-lagene varmt i RAM!
+        // ====================================================================
+        // SMART GEMMA 4 HYBRID GPU+CPU-PLASSERING (Full GPU / Split-FFN / Uniform MoE / Tight VRAM)
+        // ====================================================================
         if let Some(cuda) = crate::gpu::CudaEngine::global() {
             println!(
                 "Starter dynamisk Gemma 4 GPU-allokering ({}) på {} ...",
@@ -963,95 +1425,281 @@ impl Gemma4NativeEngine {
             if let Some(ref mut ple_proj) = engine.per_layer_model_proj {
                 let _ = ple_proj.try_promote_to_gpu();
             }
-            // Last opp små, kritiske 1D-normer og RoPE-faktorer FØRST (ca. 16 KB totalt) før lagene fyller VRAM!
+            // Last opp små, kritiske 1D-normer og RoPE-faktorer FØRST (~20 KB totalt) før lagene fyller VRAM!
             engine.output_norm_gpu = cuda.try_upload_f32(&engine.output_norm);
+            engine.per_layer_proj_norm_gpu = engine
+                .per_layer_proj_norm
+                .as_deref()
+                .and_then(|v| cuda.try_upload_f32(v));
             engine.rope_freqs_full_gpu = engine
                 .rope_freqs_full
                 .as_deref()
                 .and_then(|v| cuda.try_upload_f32(v));
 
             let safe_vram = cuda.safe_allocatable_bytes();
-            if engine.output.byte_len <= safe_vram / 2 {
-                let _ = engine.output.try_promote_to_gpu();
-            }
-
-            let mut split_dense_idx: Option<usize> = None;
-            for (i, blk) in engine.blocks.iter_mut().enumerate() {
-                if !blk.try_promote_non_experts_to_gpu() {
-                    split_dense_idx = Some(i);
-                    let partial_bytes = blk.try_promote_partial_non_experts_to_gpu();
-                    if partial_bytes > 0 {
-                        println!(
-                            "GPU VRAM nådde trygg grense ved Gemma 4 lag {} (+{:.0} MB delvis grenselag i VRAM). Resterende lag kjøres på CPU AVX2+F16C.",
-                            i,
-                            partial_bytes as f64 / (1024.0 * 1024.0)
-                        );
-                    } else {
-                        println!(
-                            "GPU VRAM nådde trygg grense ved Gemma 4 lag {}. Resterende lag kjøres på CPU AVX2+F16C.",
-                            i
-                        );
-                    }
-                    break;
-                }
-            }
-            if engine.output.gpu_buf.is_none() {
-                let _ = engine.output.try_promote_to_gpu();
-            }
-            let zero_sync_layers = engine
+            let total_non_exp_bytes: usize = engine
                 .blocks
                 .iter()
-                .take_while(|b| b.is_dense_gpu_resident_ready())
-                .count();
-            if zero_sync_layers > 0 {
-                println!(
-                    "GPU-resident null-sync dekoding aktivert for {} / {} lag (FP16 GPU KV-cache + DP4A Q8_1)!",
-                    zero_sync_layers,
-                    engine.blocks.len()
-                );
+                .map(|b| b.non_expert_weight_bytes())
+                .sum();
+            let total_dense_needed = total_non_exp_bytes + engine.output.byte_len;
+            let all_attn_bytes: usize = engine
+                .blocks
+                .iter()
+                .map(|b| b.attn_plus_ple_weight_bytes())
+                .sum();
+            let total_ffn_bytes: usize = engine.blocks.iter().map(|b| b.ffn_weight_bytes()).sum();
+            let kv_init_bytes: usize = engine
+                .blocks
+                .iter()
+                .filter(|b| b.has_kv)
+                .map(|b| 256 * b.n_kv_heads * b.head_dim * 4)
+                .sum();
+            let kv_headroom = kv_init_bytes.max(64 * 1024 * 1024);
+
+            let mut used_split_ffn = false;
+            let mut split_dense_idx: Option<usize> = None;
+
+            // REGIME A (Hybrid Dense med medium/stor VRAM): Hvis hele Dense-modellen ikke får plass
+            // i VRAM, MEN all Attention + PLE + output.weight + KV-margin + >= 8 % FFN får plass:
+            // Aktiver PARALLELL SPLIT-FFN på ALLE lag! Da kjøres Attention 100 % på GPU og
+            // GPU-FFN + CPU-FFN kjører 100 % SAMTIDIG på hvert lag (+30%–65% høyere tok/s enn prefiks-splitt!).
+            let split_ffn_eligible = !engine.is_moe
+                && total_dense_needed + kv_init_bytes > safe_vram
+                && total_ffn_bytes > 0
+                && safe_vram
+                    >= all_attn_bytes
+                        + engine.output.byte_len
+                        + kv_headroom
+                        + (total_ffn_bytes / 12);
+
+            if split_ffn_eligible {
+                let _ = engine.output.try_promote_to_gpu();
+                let mut all_attn_ok = true;
+                for blk in &mut engine.blocks {
+                    if !blk.try_promote_attn_only_to_gpu() {
+                        all_attn_ok = false;
+                        break;
+                    }
+                }
+                if all_attn_ok {
+                    used_split_ffn = true;
+                    let rem_vram = cuda.safe_allocatable_bytes();
+                    let ffn_frac = (rem_vram as f64 / total_ffn_bytes as f64).clamp(0.0, 0.99);
+                    let mut sum_gpu_inter = 0usize;
+                    let mut sum_tot_inter = 0usize;
+                    for blk in &mut engine.blocks {
+                        let ffn_inter = blk.ffn_gate.dims[0];
+                        let want = ((ffn_inter as f64) * ffn_frac) as usize;
+                        let placed = blk.try_promote_split_ffn_to_gpu(want, engine.n_embd);
+                        sum_gpu_inter += placed;
+                        sum_tot_inter += ffn_inter;
+                    }
+                    let pct = if sum_tot_inter > 0 {
+                        (sum_gpu_inter as f64 * 100.0) / (sum_tot_inter as f64)
+                    } else {
+                        0.0
+                    };
+                    println!(
+                        "⚡ Parallell Hybrid Split-FFN aktivert på alle {} lag: 100% GPU Attention + {:.1}% GPU / {:.1}% CPU samtidig FFN!",
+                        engine.blocks.len(),
+                        pct,
+                        100.0 - pct
+                    );
+                } else {
+                    for blk in &mut engine.blocks {
+                        blk.evict_from_gpu();
+                    }
+                }
+            }
+
+            if !used_split_ffn {
+                // REGIME B (Full GPU, Tight VRAM Dense, eller MoE):
+                if engine.output.byte_len <= safe_vram / 2 {
+                    let _ = engine.output.try_promote_to_gpu();
+                }
+
+                for (i, blk) in engine.blocks.iter_mut().enumerate() {
+                    if !blk.try_promote_non_experts_to_gpu() {
+                        split_dense_idx = Some(i);
+                        // På grenselaget (Tight VRAM Dense): prøv Attention + Split-FFN først for
+                        // å holde grenselaget inne i samme GPU-sesjon med parallell FFN!
+                        let mut boundary_split_ok = false;
+                        if !engine.is_moe
+                            && cuda.can_safely_alloc(blk.attn_plus_ple_weight_bytes() + 16 * 1024 * 1024)
+                            && blk.try_promote_attn_only_to_gpu()
+                        {
+                            let rem = cuda.safe_allocatable_bytes();
+                            let ffn_b = blk.ffn_weight_bytes().max(1);
+                            let frac = (rem as f64 / ffn_b as f64).clamp(0.0, 0.95);
+                            let want = ((blk.ffn_gate.dims[0] as f64) * frac) as usize;
+                            let placed = blk.try_promote_split_ffn_to_gpu(want, engine.n_embd);
+                            if placed > 0 {
+                                boundary_split_ok = true;
+                                println!(
+                                    "GPU VRAM nådde trygg grense ved Gemma 4 lag {} (grenselag kjører GPU Attention + {:.0}%/{:.0}% Parallell Split-FFN).",
+                                    i,
+                                    (placed as f64 * 100.0) / (blk.ffn_gate.dims[0] as f64),
+                                    100.0 - (placed as f64 * 100.0) / (blk.ffn_gate.dims[0] as f64)
+                                );
+                            } else {
+                                blk.evict_non_experts_from_gpu();
+                            }
+                        }
+                        if !boundary_split_ok {
+                            let partial_bytes = blk.try_promote_partial_non_experts_to_gpu();
+                            if partial_bytes > 0 {
+                                println!(
+                                    "GPU VRAM nådde trygg grense ved Gemma 4 lag {} (+{:.0} MB delvis grenselag i VRAM). Resterende lag kjøres på CPU AVX2+F16C.",
+                                    i,
+                                    partial_bytes as f64 / (1024.0 * 1024.0)
+                                );
+                            } else {
+                                println!(
+                                    "GPU VRAM nådde trygg grense ved Gemma 4 lag {}. Resterende lag kjøres på CPU AVX2+F16C.",
+                                    i
+                                );
+                            }
+                        }
+                        break;
+                    }
+                }
+                if engine.output.gpu_buf.is_none() && !engine.output.try_promote_to_gpu() {
+                    // Tight VRAM fallback: rad-del 262k `output.weight` mellom GPU og CPU i parallell!
+                    let avail = cuda.safe_allocatable_bytes();
+                    let vocab = engine.output.dims[0];
+                    let rb = (engine.n_embd / engine.output.dtype.block_size())
+                        * engine.output.dtype.type_size();
+                    if avail >= 64 * 1024 * 1024 && rb > 0 && vocab >= 256 {
+                        let fit_rows = ((avail / rb) / 256) * 256;
+                        if fit_rows >= 256 && fit_rows < vocab {
+                            if let Some(buf) = cuda.try_upload_weight(
+                                &engine.output.bytes()[..fit_rows * rb],
+                                engine.output.dtype,
+                            ) {
+                                println!(
+                                    "⚡ Rad-delt output-hode aktivert: {}/{} rader på GPU overlappet med CPU!",
+                                    fit_rows, vocab
+                                );
+                                engine.output_split_gpu = Some((buf, fit_rows));
+                            }
+                        }
+                    }
+                }
             }
 
             let mut has_cpu_experts = false;
             if engine.is_moe {
-                let mut moe_gpu_full = 0usize;
-                let mut partial_msg = String::new();
-                for (i, blk) in engine.blocks.iter_mut().enumerate() {
-                    if blk.try_promote_experts_to_gpu() {
-                        moe_gpu_full += 1;
-                    } else {
-                        let fit_exp = blk.try_promote_partial_experts_to_gpu(engine.n_embd);
-                        if fit_exp > 0 {
-                            let tot_e = blk.moe.as_ref().map(|m| m.n_expert).unwrap_or(0);
-                            partial_msg = format!(
-                                " + {}/{} eksperter i grenselag {}",
-                                fit_exp, tot_e, i
-                            );
+                let total_exp_bytes: usize =
+                    engine.blocks.iter().map(|b| b.expert_weight_bytes()).sum();
+                let avail = cuda.safe_allocatable_bytes();
+                let moe_layers: Vec<usize> = engine
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, b)| if b.moe.is_some() { Some(i) } else { None })
+                    .collect();
+
+                if avail >= total_exp_bytes && total_exp_bytes > 0 {
+                    let mut moe_gpu_full = 0usize;
+                    for &i in &moe_layers {
+                        if engine.blocks[i].try_promote_experts_to_gpu() {
+                            moe_gpu_full += 1;
+                        } else {
+                            has_cpu_experts = true;
                         }
-                        has_cpu_experts = true;
-                        break;
+                    }
+                    println!(
+                        "⚡ Gemma 4 Full-GPU MoE: {}/{} ekspert-lag i GPU VRAM (0-sync + CUDA Graphs)!",
+                        moe_gpu_full,
+                        moe_layers.len()
+                    );
+                } else if !moe_layers.is_empty() {
+                    has_cpu_experts = true;
+                    // REGIME C (Hybrid MoE – Balansert Jevn Ekspert-fordeling over ALLE 30 lag!):
+                    // Fordel ledig ekspert-VRAM jevnt slik at HVERT eneste lag får parallell GPU+CPU
+                    // ekspert-overlapp sammen med GPU Attention + GPU Router + GPU Shared MLP!
+                    let n_exp_0 = engine.blocks[moe_layers[0]]
+                        .moe
+                        .as_ref()
+                        .map(|m| m.n_expert)
+                        .unwrap_or(1)
+                        .max(1);
+                    let avg_exp_bytes = (total_exp_bytes / (moe_layers.len() * n_exp_0)).max(1);
+                    let total_fit_exps = avail / avg_exp_bytes;
+                    let base_per_layer = total_fit_exps / moe_layers.len();
+                    let extra_layers = total_fit_exps % moe_layers.len();
+
+                    if base_per_layer >= 4 {
+                        let mut placed_total = 0usize;
+                        for (idx, &il) in moe_layers.iter().enumerate() {
+                            let want_k = base_per_layer + usize::from(idx < extra_layers);
+                            placed_total +=
+                                engine.blocks[il].try_promote_k_experts_to_gpu(want_k, engine.n_embd);
+                        }
+                        println!(
+                            "⚡ Gemma 4 Balansert Hybrid MoE: ~{} eksperter/lag ({} totalt) jevnt fordelt på GPU + parallell CPU-overlapp i alle {} lag!",
+                            base_per_layer,
+                            placed_total,
+                            moe_layers.len()
+                        );
+                    } else {
+                        // Ekstremt stram VRAM (< 4 eksperter/lag): behold 100 % GPU Attention+Router+Shared
+                        // på ALLE lag (overlappet med 100 % CPU-eksperter per lag!) og evt. noen eksperter på lag 0.
+                        let mut placed_total = 0usize;
+                        for &il in &moe_layers {
+                            let fit = engine.blocks[il].try_promote_partial_experts_to_gpu(engine.n_embd);
+                            placed_total += fit;
+                            if fit == 0 {
+                                break;
+                            }
+                        }
+                        println!(
+                            "⚡ Gemma 4 Hybrid MoE: 100% GPU Attention+Router+Shared MLP + {} GPU-eksperter (resten overlappet CPU AVX2)!",
+                            placed_total
+                        );
                     }
                 }
+            }
+
+            let session_layers = engine
+                .blocks
+                .iter()
+                .take_while(|b| b.is_any_gpu_session_ready(&cuda, engine.n_embd))
+                .count();
+            let graph_layers = engine
+                .blocks
+                .iter()
+                .take_while(|b| b.is_pure_gpu_graph_ready(&cuda, engine.n_embd))
+                .count();
+            if session_layers > 0 {
                 println!(
-                    "Gemma 4 MoE ekspert-plassering: {}/{} fulle lag{} i GPU VRAM (resten fusjonert CPU AVX2+F16C med GPU-overlapp)",
-                    moe_gpu_full,
+                    "GPU-resident dekoding aktivert for {} / {} lag ({} CUDA-Graph-klare, FP16 GPU KV-cache + DP4A Q8_1)!",
+                    session_layers,
                     engine.blocks.len(),
-                    partial_msg
+                    graph_layers
                 );
             }
 
-            // Hvis modellen er fordelt mellom GPU og CPU: frigjør dupliserte mmap-sider for GPU-lagene
-            // fra Windows-RAM og forhåndslast kun CPU-delen varmt i RAM!
-            let is_hybrid_split =
-                split_dense_idx.is_some() || has_cpu_experts || engine.output.gpu_buf.is_none();
-            if is_hybrid_split && cuda.offloaded_bytes.load(Ordering::Relaxed) > 0 {
+            // Frigjør dupliserte mmap-sider i Windows-RAM for vekter som nå ligger i VRAM (kritisk på 16 GB RAM!)
+            // og forhåndslast kun gjenværende CPU-lag varmt i RAM ved hybrid splitt.
+            let is_hybrid_split = used_split_ffn
+                || split_dense_idx.is_some()
+                || has_cpu_experts
+                || engine.output.gpu_buf.is_none();
+            if cuda.offloaded_bytes.load(Ordering::Relaxed) > 0 {
                 crate::hardware::trim_process_working_set();
-                let start_idx = split_dense_idx.unwrap_or(0);
-                for blk in &engine.blocks[start_idx..] {
-                    if !blk.is_on_gpu() || !blk.experts_on_gpu() {
-                        blk.prefetch_cpu_weights(engine.n_embd);
+                if is_hybrid_split {
+                    let start_idx = split_dense_idx.unwrap_or(0);
+                    for blk in &engine.blocks[start_idx..] {
+                        if !blk.is_fully_non_expert_on_gpu() || !blk.experts_on_gpu() {
+                            blk.prefetch_cpu_weights(engine.n_embd);
+                        }
+                    }
+                    if engine.output.gpu_buf.is_none() {
+                        engine.output.prefetch_to_ram();
                     }
                 }
-                engine.output.prefetch_to_ram();
             }
         }
         let status = engine.get_hybrid_status();
@@ -1059,13 +1707,21 @@ impl Gemma4NativeEngine {
         Ok(engine)
     }
 
+    #[inline]
+    fn invalidate_graph(&mut self) {
+        self.cached_graph = None;
+    }
+
     pub fn get_hybrid_status(&self) -> HybridStatus {
         let total_layers = self.blocks.len();
         let gpu_layers = self.blocks.iter().filter(|b| b.is_on_gpu()).count();
         let cpu_layers = total_layers.saturating_sub(gpu_layers);
         let mut gpu_vram_bytes: usize = self.blocks.iter().map(|b| b.gpu_bytes()).sum();
-        let output_on_gpu = self.output.gpu_buf.is_some();
+        let output_on_gpu = self.output.gpu_buf.is_some() || self.output_split_gpu.is_some();
         if let Some(ref buf) = self.output.gpu_buf {
+            gpu_vram_bytes += buf.byte_len;
+        }
+        if let Some((ref buf, _)) = self.output_split_gpu {
             gpu_vram_bytes += buf.byte_len;
         }
         if let Some(ref ple_proj) = self.per_layer_model_proj {
@@ -1091,7 +1747,8 @@ impl Gemma4NativeEngine {
         // ALDRI pga. høyt system-RAM-forbruk fra CPU-lagene (det skaper en negativ spiral!).
         if cuda.is_vram_under_pressure() || snap.gpu_temp_c >= 88 {
             self.last_kv_evict = Some(std::time::Instant::now());
-            // Kast ut MoE-eksperter først (frigjør mest VRAM per lag uten å bremse attention)
+            self.invalidate_graph();
+            // 1. Kast ut MoE-eksperter først (frigjør mest VRAM per lag uten å bremse attention)
             if self.is_moe {
                 for i in (0..self.blocks.len()).rev() {
                     if self.blocks[i].has_any_experts_on_gpu() {
@@ -1101,6 +1758,16 @@ impl Gemma4NativeEngine {
                             i
                         ));
                     }
+                }
+            }
+            // 2. Evakuer evt. Split-FFN-skiver før hele lag (beholder GPU Attention intakt!)
+            for i in (0..self.blocks.len()).rev() {
+                if self.blocks[i].split_ffn_gpu.is_some() {
+                    self.blocks[i].split_ffn_gpu = None;
+                    return Some(format!(
+                        "⚡ Dynamisk avlasting: flyttet Split-FFN i lag {} til CPU",
+                        i
+                    ));
                 }
             }
             for i in (0..self.blocks.len()).rev() {
@@ -1113,8 +1780,9 @@ impl Gemma4NativeEngine {
                     ));
                 }
             }
-            if self.output.gpu_buf.is_some() {
+            if self.output.gpu_buf.is_some() || self.output_split_gpu.is_some() {
                 self.output.evict_from_gpu();
+                self.output_split_gpu = None;
                 return Some("⚡ Dynamisk avlasting: flyttet output-lag til CPU".to_string());
             }
         } else if !cuda.is_vram_under_pressure()
@@ -1124,14 +1792,16 @@ impl Gemma4NativeEngine {
                 .map(|t| t.elapsed() >= std::time::Duration::from_secs(30))
                 .unwrap_or(true)
         {
-            if self.output.gpu_buf.is_none() && self.output.try_promote_to_gpu() {
+            if self.output.gpu_buf.is_none() && self.output_split_gpu.is_none() && self.output.try_promote_to_gpu() {
+                self.invalidate_graph();
                 return Some(
                     "⚡ Dynamisk akselerasjon: forfremmet output-lag til GPU VRAM".to_string(),
                 );
             }
             for i in 0..self.blocks.len() {
-                if !self.blocks[i].is_on_gpu() {
+                if !self.blocks[i].is_fully_non_expert_on_gpu() && self.blocks[i].split_ffn_gpu.is_none() {
                     if self.blocks[i].try_promote_non_experts_to_gpu() {
+                        self.invalidate_graph();
                         let st = self.get_hybrid_status();
                         return Some(format!(
                             "⚡ Dynamisk akselerasjon: forfremmet Gemma 4 lag {} til GPU ({}/{} på GPU)",
@@ -1145,6 +1815,7 @@ impl Gemma4NativeEngine {
                 for i in 0..self.blocks.len() {
                     if self.blocks[i].moe.is_some() && !self.blocks[i].experts_on_gpu() {
                         if self.blocks[i].try_promote_experts_to_gpu() {
+                            self.invalidate_graph();
                             return Some(format!(
                                 "⚡ Dynamisk akselerasjon: forfremmet MoE-eksperter i lag {} til GPU",
                                 i
@@ -1158,6 +1829,11 @@ impl Gemma4NativeEngine {
         None
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_cached_graph(&self) -> bool {
+        self.cached_graph.is_some()
+    }
+
     /// Test-hjelper for å verifisere eksakt numerisk samsvar ved delt GPU+CPU-plassering
     /// (både delvis grenselag for Dense og delvis ekspert-prefiks + asynkron GPU+CPU-overlapp for MoE).
     #[cfg(test)]
@@ -1168,10 +1844,12 @@ impl Gemma4NativeEngine {
         partial_moe_gpu_experts: Option<(usize, usize)>,
         output_on_gpu: bool,
     ) {
+        self.invalidate_graph();
         for blk in &mut self.blocks {
             blk.evict_from_gpu();
         }
         self.output.evict_from_gpu();
+        self.output_split_gpu = None;
         if let Some(ref mut p) = self.per_layer_model_proj {
             p.evict_from_gpu();
         }
@@ -1183,7 +1861,6 @@ impl Gemma4NativeEngine {
                     let _ = blk.try_promote_experts_to_gpu();
                 }
             } else if i == full_gpu_layers && partial_boundary_ffn_on_gpu {
-                // Legg FFN-trio på GPU og attention på CPU (eller Q på GPU og K/V på CPU)
                 let _ = blk.ffn_gate.try_promote_to_gpu();
                 let _ = blk.ffn_up.try_promote_to_gpu();
                 let _ = blk.ffn_down.try_promote_to_gpu();
@@ -1196,60 +1873,100 @@ impl Gemma4NativeEngine {
         if let Some((moe_layer_idx, k_gpu_exps)) = partial_moe_gpu_experts {
             if let Some(blk) = self.blocks.get_mut(moe_layer_idx) {
                 let _ = blk.try_promote_non_experts_to_gpu();
-                blk.evict_experts_from_gpu();
-                if let Some(ref mut moe) = blk.moe {
-                    let fit = k_gpu_exps.min(moe.n_expert);
-                    if fit > 0 {
-                        let dn_eb = self.n_embd
-                            * (moe.n_ff_exp / moe.down_exps.dtype.block_size())
-                            * moe.down_exps.dtype.type_size();
-                        let ok = if let Some(ref mut gu) = moe.gate_up_exps {
-                            let gu_eb = (2 * moe.n_ff_exp)
-                                * (self.n_embd / gu.dtype.block_size())
-                                * gu.dtype.type_size();
-                            gu.try_promote_prefix_to_gpu(fit * gu_eb)
-                                && moe.down_exps.try_promote_prefix_to_gpu(fit * dn_eb)
-                        } else {
-                            let ge = moe.gate_exps.as_mut().unwrap();
-                            let ue = moe.up_exps.as_mut().unwrap();
-                            let g_eb = moe.n_ff_exp
-                                * (self.n_embd / ge.dtype.block_size())
-                                * ge.dtype.type_size();
-                            let u_eb = moe.n_ff_exp
-                                * (self.n_embd / ue.dtype.block_size())
-                                * ue.dtype.type_size();
-                            ge.try_promote_prefix_to_gpu(fit * g_eb)
-                                && ue.try_promote_prefix_to_gpu(fit * u_eb)
-                                && moe.down_exps.try_promote_prefix_to_gpu(fit * dn_eb)
-                        };
-                        if ok {
-                            moe.gpu_expert_count = fit;
-                        }
-                    }
-                }
+                let _ = blk.try_promote_k_experts_to_gpu(k_gpu_exps, self.n_embd);
             }
         }
 
         if output_on_gpu {
             let _ = self.output.try_promote_to_gpu();
+            if let Some(ref mut p) = self.per_layer_model_proj {
+                let _ = p.try_promote_to_gpu();
+            }
         }
         if let Some(cuda) = crate::gpu::CudaEngine::global() {
             if output_on_gpu {
                 self.output_norm_gpu = cuda.try_upload_f32(&self.output_norm);
+                self.per_layer_proj_norm_gpu = self
+                    .per_layer_proj_norm
+                    .as_deref()
+                    .and_then(|v| cuda.try_upload_f32(v));
                 self.rope_freqs_full_gpu = self
                     .rope_freqs_full
                     .as_deref()
                     .and_then(|v| cuda.try_upload_f32(v));
             } else {
                 self.output_norm_gpu = None;
+                self.per_layer_proj_norm_gpu = None;
                 self.rope_freqs_full_gpu = None;
             }
-            if !self.is_moe {
-                for blk in &mut self.blocks {
-                    if blk.is_on_gpu() {
-                        blk.try_init_gpu_kv(&cuda);
-                    }
+            for blk in &mut self.blocks {
+                if blk.is_on_gpu() {
+                    blk.try_upload_gpu_norms(&cuda);
+                    blk.try_init_gpu_kv(&cuda);
                 }
+            }
+        }
+    }
+
+    /// Test/benchmark-hjelper: plasserer ALL Attention + Output på GPU og deler FFN jevnt
+    /// med `gpu_ffn_frac` (f.eks. 0.25 / 0.50 / 0.75) i Parallell Split-FFN på alle lag!
+    #[cfg(test)]
+    pub(crate) fn force_split_ffn_for_test(&mut self, gpu_ffn_frac: f32, output_on_gpu: bool) {
+        self.invalidate_graph();
+        for blk in &mut self.blocks {
+            blk.evict_from_gpu();
+        }
+        self.output.evict_from_gpu();
+        self.output_split_gpu = None;
+        if let Some(ref mut p) = self.per_layer_model_proj {
+            p.evict_from_gpu();
+        }
+        if let Some(cuda) = crate::gpu::CudaEngine::global() {
+            self.output_norm_gpu = cuda.try_upload_f32(&self.output_norm);
+            self.per_layer_proj_norm_gpu = self
+                .per_layer_proj_norm
+                .as_deref()
+                .and_then(|v| cuda.try_upload_f32(v));
+            self.rope_freqs_full_gpu = self
+                .rope_freqs_full
+                .as_deref()
+                .and_then(|v| cuda.try_upload_f32(v));
+            if output_on_gpu {
+                let _ = self.output.try_promote_to_gpu();
+            }
+            if let Some(ref mut p) = self.per_layer_model_proj {
+                let _ = p.try_promote_to_gpu();
+            }
+            for blk in &mut self.blocks {
+                let _ = blk.try_promote_attn_only_to_gpu();
+                let want = ((blk.ffn_gate.dims[0] as f32) * gpu_ffn_frac.clamp(0.0, 1.0)) as usize;
+                let _ = blk.try_promote_split_ffn_to_gpu(want, self.n_embd);
+            }
+        }
+    }
+
+    /// Test/benchmark-hjelper: plasserer ALL MoE Attention+Router+Shared MLP+Output på GPU og
+    /// `gpu_exps_per_layer` eksperter jevnt i hvert lag!
+    #[cfg(test)]
+    pub(crate) fn force_uniform_moe_for_test(&mut self, gpu_exps_per_layer: usize, output_on_gpu: bool) {
+        self.invalidate_graph();
+        for blk in &mut self.blocks {
+            blk.evict_from_gpu();
+        }
+        self.output.evict_from_gpu();
+        self.output_split_gpu = None;
+        if let Some(cuda) = crate::gpu::CudaEngine::global() {
+            self.output_norm_gpu = cuda.try_upload_f32(&self.output_norm);
+            self.rope_freqs_full_gpu = self
+                .rope_freqs_full
+                .as_deref()
+                .and_then(|v| cuda.try_upload_f32(v));
+            if output_on_gpu {
+                let _ = self.output.try_promote_to_gpu();
+            }
+            for blk in &mut self.blocks {
+                let _ = blk.try_promote_non_experts_to_gpu();
+                let _ = blk.try_promote_k_experts_to_gpu(gpu_exps_per_layer, self.n_embd);
             }
         }
     }
@@ -1288,6 +2005,458 @@ impl Gemma4NativeEngine {
         compute_logits: bool,
         cancel_flag: Option<&AtomicBool>,
     ) -> Result<Vec<f32>> {
+        match self.forward_core(tokens, start_pos, compute_logits, None, cancel_flag)? {
+            Gemma4ForwardOut::Logits(v) => Ok(v),
+            Gemma4ForwardOut::Empty => Ok(Vec::new()),
+            Gemma4ForwardOut::FastToken(_) => Ok(Vec::new()),
+        }
+    }
+
+    /// Hurtigspor for 1-token dekoding med GPU Logit Softcap + GPU Repeat Penalty + 8B/1KB Top-K sampling!
+    pub fn forward_and_sample_1tok(
+        &mut self,
+        token: u32,
+        start_pos: usize,
+        sampler: &mut SelfMadeSampler,
+        recent_tokens: &[u32],
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<u32> {
+        let tok_arr = [token];
+        match self.forward_core(
+            &tok_arr,
+            start_pos,
+            true,
+            Some((sampler, recent_tokens)),
+            cancel_flag,
+        )? {
+            Gemma4ForwardOut::FastToken(t) => Ok(t),
+            Gemma4ForwardOut::Logits(mut v) => {
+                Ok(sampler.sample_with_history_mut(&mut v, recent_tokens))
+            }
+            Gemma4ForwardOut::Empty => Ok(0),
+        }
+    }
+
+    /// Hjelper for å kjøre ETT lag i `CudaDecodeSession` (Full Dense, Parallell Split-FFN, Full MoE, eller Hybrid MoE).
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_gpu_session_layer(
+        blocks: &mut [Gemma4Block],
+        cpu_scratch: &mut Gemma4CpuScratch,
+        rope_freqs_full_gpu: Option<&CudaF32Buffer>,
+        inp_per_layer: Option<&[Vec<f32>]>,
+        use_gpu_ple: bool,
+        n_embd: usize,
+        n_embd_per_layer: usize,
+        rms_eps: f32,
+        sliding_window: usize,
+        rope_freq_base_swa: f32,
+        rope_freq_base_full: f32,
+        il: usize,
+        gpu_prefix: usize,
+        start_pos: usize,
+        session: &mut crate::gpu::CudaDecodeSession<'_>,
+    ) -> bool {
+        let is_swa = blocks[il].is_swa;
+        let has_kv = blocks[il].has_kv;
+        let kv_source = blocks[il].kv_source;
+        let end_t = start_pos + 1;
+        let start_t = if is_swa && sliding_window > 0 {
+            end_t.saturating_sub(sliding_window)
+        } else {
+            0
+        };
+        let rope_base = if is_swa {
+            rope_freq_base_swa
+        } else {
+            rope_freq_base_full
+        };
+        let rope_freqs = if is_swa { None } else { rope_freqs_full_gpu };
+        let next_an_arc = if il + 1 < gpu_prefix {
+            blocks[il + 1].gpu_norms.as_ref().map(|n| n.attn_norm.clone())
+        } else {
+            None
+        };
+
+        let is_moe_blk = blocks[il].moe.is_some();
+        let is_split_ffn = blocks[il].is_dense_split_ffn_session_ready();
+
+        // Del `blocks` trygt når `!has_kv` (kv_source < il) for samtidig borrow av `shared_kv` og `blk`
+        let (blk, shared_kv): (&mut Gemma4Block, Option<&CudaKvCacheF16>) = if has_kv {
+            (&mut blocks[il], None)
+        } else {
+            let (left_part, right_part) = blocks.split_at_mut(il);
+            (&mut right_part[0], left_part[kv_source].gpu_kv.as_ref())
+        };
+
+        let norms = match blk.gpu_norms.as_ref() {
+            Some(n) => n,
+            None => return false,
+        };
+
+        if is_moe_blk {
+            let Some(ref moe) = blk.moe else { return false };
+            let exps = if moe.gpu_expert_count == 0 {
+                Gemma4GpuMoeExps::None
+            } else if let (Some(ref gu), Some(ref dn)) = (
+                moe.gate_up_exps.as_ref().and_then(|w| w.gpu_buf.as_deref()),
+                moe.down_exps.gpu_buf.as_deref(),
+            ) {
+                Gemma4GpuMoeExps::Merged {
+                    gate_up: gu,
+                    down: dn,
+                }
+            } else if let (Some(ref g), Some(ref u), Some(ref dn)) = (
+                moe.gate_exps.as_ref().and_then(|w| w.gpu_buf.as_deref()),
+                moe.up_exps.as_ref().and_then(|w| w.gpu_buf.as_deref()),
+                moe.down_exps.gpu_buf.as_deref(),
+            ) {
+                Gemma4GpuMoeExps::Separate {
+                    gate: g,
+                    up: u,
+                    down: dn,
+                }
+            } else {
+                Gemma4GpuMoeExps::None
+            };
+
+            let args = Gemma4GpuMoeLayerArgs {
+                n_embd,
+                n_heads: blk.n_heads,
+                n_kv_heads: blk.n_kv_heads,
+                head_dim: blk.head_dim,
+                rope_dim: blk.rope_dim,
+                rope_base,
+                rms_eps,
+                pos: start_pos,
+                is_swa,
+                has_kv,
+                start_t,
+                end_t,
+                layer_output_scale: blk.layer_output_scale.unwrap_or(1.0),
+                attn_norm: &norms.attn_norm,
+                attn_qkv: blk.attn_qkv.as_ref().and_then(|w| w.gpu_buf.as_deref()),
+                attn_q: blk.attn_q.as_ref().and_then(|w| w.gpu_buf.as_deref()),
+                attn_k: if has_kv {
+                    blk.attn_k.as_ref().and_then(|w| w.gpu_buf.as_deref())
+                } else {
+                    None
+                },
+                attn_v: if has_kv {
+                    blk.attn_v.as_ref().and_then(|w| w.gpu_buf.as_deref())
+                } else {
+                    None
+                },
+                attn_q_norm: &norms.attn_q_norm,
+                attn_k_norm: if has_kv { norms.attn_k_norm.as_deref() } else { None },
+                rope_freqs,
+                attn_output: blk.attn_output.gpu_buf.as_deref().unwrap(),
+                attn_post_norm: &norms.attn_post_norm,
+                ffn_norm: &norms.ffn_norm,
+                ffn_gate: blk.ffn_gate.gpu_buf.as_deref().unwrap(),
+                ffn_up: blk.ffn_up.gpu_buf.as_deref().unwrap(),
+                ffn_down: blk.ffn_down.gpu_buf.as_deref().unwrap(),
+                shared_ffn_inter: blk.ffn_gate.dims[0],
+                ffn_post_norm: &norms.ffn_post_norm,
+                gate_inp: moe.gate_inp.gpu_buf.as_deref().unwrap(),
+                gate_inp_scale: norms.moe_gate_inp_scale.as_deref().unwrap(),
+                pre_ffw_norm_2: norms.moe_pre_ffw_norm_2.as_deref().unwrap(),
+                post_ffw_norm_1: norms.moe_post_ffw_norm_1.as_deref().unwrap(),
+                post_ffw_norm_2: norms.moe_post_ffw_norm_2.as_deref().unwrap(),
+                down_exps_scale: norms.moe_down_exps_scale.as_deref(),
+                exps,
+                n_expert: moe.n_expert,
+                top_k: moe.n_expert_used.min(moe.n_expert),
+                n_ff_exp: moe.n_ff_exp,
+                gpu_expert_count: moe.gpu_expert_count,
+                next_attn_norm: next_an_arc.as_deref(),
+            };
+            let own_kv = if has_kv { blk.gpu_kv.as_mut() } else { None };
+            if moe.gpu_expert_count >= moe.n_expert {
+                session.run_gemma4_moe_layer::<fn(&[f32], &[(usize, f32)], &mut [f32]) -> bool>(
+                    &args,
+                    own_kv,
+                    shared_kv,
+                    &mut [],
+                    &mut [],
+                    None,
+                )
+            } else {
+                cpu_scratch.split_ffn_in.resize(n_embd, 0.0);
+                cpu_scratch.split_cpu_out.resize(n_embd, 0.0);
+                let n_ff_exp = moe.n_ff_exp;
+                session.run_gemma4_moe_layer(
+                    &args,
+                    own_kv,
+                    shared_kv,
+                    &mut cpu_scratch.split_ffn_in[..n_embd],
+                    &mut cpu_scratch.split_cpu_out[..n_embd],
+                    Some(|moe_in: &[f32], cpu_sel: &[(usize, f32)], dst_out: &mut [f32]| {
+                        MmapWeight::ffn_geglu_moe_experts_cpu_1tok(
+                            moe.gate_up_exps.as_ref(),
+                            moe.gate_exps.as_ref(),
+                            moe.up_exps.as_ref(),
+                            &moe.down_exps,
+                            cpu_sel,
+                            n_ff_exp,
+                            n_embd,
+                            moe_in,
+                            dst_out,
+                        )
+                        .is_ok()
+                    }),
+                )
+            }
+        } else {
+            let ple_arg = match (&blk.ple, &norms.ple_post_norm) {
+                (Some(p), Some(pn)) => {
+                    if use_gpu_ple {
+                        Some(Gemma4GpuPleArg::GpuPrecomputed {
+                            inp_gate: p.inp_gate.gpu_buf.as_deref().unwrap(),
+                            proj: p.proj.gpu_buf.as_deref().unwrap(),
+                            post_norm: pn.as_ref(),
+                            layer_idx: il,
+                            n_ple: n_embd_per_layer,
+                        })
+                    } else if let Some(all_p) = inp_per_layer {
+                        Some(Gemma4GpuPleArg::HostSlice {
+                            inp_gate: p.inp_gate.gpu_buf.as_deref().unwrap(),
+                            proj: p.proj.gpu_buf.as_deref().unwrap(),
+                            post_norm: pn.as_ref(),
+                            ple_slice: &all_p[il][..],
+                            n_ple: n_embd_per_layer,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+
+            if is_split_ffn {
+                let (gpu_ffn, cpu_start) = match blk.split_ffn_gpu.as_ref() {
+                    Some(sf) => (
+                        Some((
+                            sf.gate_buf.as_ref(),
+                            sf.up_buf.as_ref(),
+                            sf.down_buf.as_ref(),
+                            sf.gpu_inter,
+                        )),
+                        sf.gpu_inter,
+                    ),
+                    None => (None, 0usize),
+                };
+                let ffn_inter = blk.ffn_gate.dims[0];
+                let args = Gemma4GpuSplitFfnArgs {
+                    n_embd,
+                    n_heads: blk.n_heads,
+                    n_kv_heads: blk.n_kv_heads,
+                    head_dim: blk.head_dim,
+                    rope_dim: blk.rope_dim,
+                    rope_base,
+                    rms_eps,
+                    pos: start_pos,
+                    has_kv,
+                    start_t,
+                    end_t,
+                    layer_output_scale: blk.layer_output_scale.unwrap_or(1.0),
+                    attn_norm: &norms.attn_norm,
+                    attn_qkv: blk.attn_qkv.as_ref().and_then(|w| w.gpu_buf.as_deref()),
+                    attn_q: blk.attn_q.as_ref().and_then(|w| w.gpu_buf.as_deref()),
+                    attn_k: if has_kv {
+                        blk.attn_k.as_ref().and_then(|w| w.gpu_buf.as_deref())
+                    } else {
+                        None
+                    },
+                    attn_v: if has_kv {
+                        blk.attn_v.as_ref().and_then(|w| w.gpu_buf.as_deref())
+                    } else {
+                        None
+                    },
+                    attn_q_norm: &norms.attn_q_norm,
+                    attn_k_norm: if has_kv { norms.attn_k_norm.as_deref() } else { None },
+                    rope_freqs,
+                    attn_output: blk.attn_output.gpu_buf.as_deref().unwrap(),
+                    attn_post_norm: &norms.attn_post_norm,
+                    ffn_norm: &norms.ffn_norm,
+                    gpu_ffn,
+                    ffn_post_norm: &norms.ffn_post_norm,
+                    ple: ple_arg,
+                    next_attn_norm: next_an_arc.as_deref(),
+                };
+                cpu_scratch.split_ffn_in.resize(n_embd, 0.0);
+                cpu_scratch.split_cpu_out.resize(n_embd, 0.0);
+                let own_kv = if has_kv { blk.gpu_kv.as_mut() } else { None };
+                let fg = &blk.ffn_gate;
+                let fu = &blk.ffn_up;
+                let fd = &blk.ffn_down;
+                session.run_gemma4_dense_split_ffn_layer(
+                    &args,
+                    own_kv,
+                    shared_kv,
+                    &mut cpu_scratch.split_ffn_in[..n_embd],
+                    &mut cpu_scratch.split_cpu_out[..n_embd],
+                    |ffn_in, cpu_out| {
+                        ffn_geglu_cpu_1tok_slice_into(
+                            fg, fu, fd, ffn_in, n_embd, cpu_start, ffn_inter, cpu_out,
+                        )
+                        .is_ok()
+                    },
+                )
+            } else {
+                let args = Gemma4GpuLayerArgs {
+                    n_embd,
+                    n_heads: blk.n_heads,
+                    n_kv_heads: blk.n_kv_heads,
+                    head_dim: blk.head_dim,
+                    rope_dim: blk.rope_dim,
+                    rope_base,
+                    rms_eps,
+                    pos: start_pos,
+                    is_swa,
+                    has_kv,
+                    start_t,
+                    end_t,
+                    layer_output_scale: blk.layer_output_scale.unwrap_or(1.0),
+                    attn_norm: &norms.attn_norm,
+                    attn_qkv: blk.attn_qkv.as_ref().and_then(|w| w.gpu_buf.as_deref()),
+                    attn_q: blk.attn_q.as_ref().and_then(|w| w.gpu_buf.as_deref()),
+                    attn_k: if has_kv {
+                        blk.attn_k.as_ref().and_then(|w| w.gpu_buf.as_deref())
+                    } else {
+                        None
+                    },
+                    attn_v: if has_kv {
+                        blk.attn_v.as_ref().and_then(|w| w.gpu_buf.as_deref())
+                    } else {
+                        None
+                    },
+                    attn_q_norm: &norms.attn_q_norm,
+                    attn_k_norm: if has_kv { norms.attn_k_norm.as_deref() } else { None },
+                    rope_freqs,
+                    attn_output: blk.attn_output.gpu_buf.as_deref().unwrap(),
+                    attn_post_norm: &norms.attn_post_norm,
+                    ffn_norm: &norms.ffn_norm,
+                    ffn_gate: blk.ffn_gate.gpu_buf.as_deref().unwrap(),
+                    ffn_up: blk.ffn_up.gpu_buf.as_deref().unwrap(),
+                    ffn_down: blk.ffn_down.gpu_buf.as_deref().unwrap(),
+                    ffn_inter: blk.ffn_gate.dims[0],
+                    ffn_post_norm: &norms.ffn_post_norm,
+                    ple: ple_arg,
+                    next_attn_norm: next_an_arc.as_deref(),
+                };
+                let own_kv = if has_kv { blk.gpu_kv.as_mut() } else { None };
+                session.run_gemma4_dense_layer(&args, own_kv, shared_kv)
+            }
+        }
+    }
+
+    fn finish_output_head_from_host(
+        &self,
+        last_hidden: &[f32],
+        mut fast_sample: Option<(&mut SelfMadeSampler, &[u32])>,
+    ) -> Result<Gemma4ForwardOut> {
+        let n_embd = self.n_embd;
+        let rms_eps = self.rms_eps;
+        let vocab_size = self.output.dims[0];
+
+        // 1. Full GPU output-hode -> GPU softcap + 8B/1KB fast-sampling når mulig!
+        if let (Some(ref on_gpu), Some(ref out_gpu)) = (&self.output_norm_gpu, &self.output.gpu_buf)
+        {
+            if let Some(cuda) = crate::gpu::CudaEngine::global() {
+                if let Some(mut session) = cuda.begin_decode_session(last_hidden) {
+                    if let Some((sampler, recent)) = fast_sample.as_mut() {
+                        if let Some(fast) = session.finish_logits_fast_gpu(
+                            on_gpu,
+                            out_gpu,
+                            n_embd,
+                            vocab_size,
+                            rms_eps,
+                            self.final_logit_softcapping,
+                            recent,
+                            sampler.repeat_penalty,
+                            sampler.temperature,
+                        ) {
+                            return Ok(Gemma4ForwardOut::FastToken(
+                                sampler.sample_from_gpu_fast(fast),
+                            ));
+                        }
+                        if let Some(mut logits) = session.finish_logits(
+                            on_gpu,
+                            out_gpu,
+                            n_embd,
+                            vocab_size,
+                            rms_eps,
+                            self.final_logit_softcapping,
+                        ) {
+                            return Ok(Gemma4ForwardOut::FastToken(
+                                sampler.sample_with_history_mut(&mut logits, recent),
+                            ));
+                        }
+                    } else if let Some(logits) = session.finish_logits(
+                        on_gpu,
+                        out_gpu,
+                        n_embd,
+                        vocab_size,
+                        rms_eps,
+                        self.final_logit_softcapping,
+                    ) {
+                        return Ok(Gemma4ForwardOut::Logits(logits));
+                    }
+                }
+            }
+        }
+
+        // 2. Rad-delt overlappet GPU+CPU output-hode ved stram VRAM!
+        let normed_last = rms_norm_rows(last_hidden, &self.output_norm, rms_eps);
+        let mut logits = if let Some((ref out_gpu_buf, gpu_rows)) = self.output_split_gpu {
+            if let Some(cuda) = crate::gpu::CudaEngine::global() {
+                if let Some(job) =
+                    cuda.begin_matmul_async(out_gpu_buf, &normed_last, 1, gpu_rows, n_embd)
+                {
+                    let mut out = vec![0.0f32; vocab_size];
+                    self.output.matmul_rows_range_cpu_into(
+                        &normed_last,
+                        gpu_rows,
+                        vocab_size,
+                        n_embd,
+                        &mut out[gpu_rows..vocab_size],
+                    )?;
+                    if job.finish_into(&mut out[..gpu_rows]) {
+                        out
+                    } else {
+                        self.output.matmul_batched(&normed_last, 1, n_embd)?
+                    }
+                } else {
+                    self.output.matmul_batched(&normed_last, 1, n_embd)?
+                }
+            } else {
+                self.output.matmul_batched(&normed_last, 1, n_embd)?
+            }
+        } else {
+            self.output.matmul_batched(&normed_last, 1, n_embd)?
+        };
+
+        if self.final_logit_softcapping > 0.0 {
+            softcap_parallel_inplace(&mut logits, self.final_logit_softcapping);
+        }
+
+        if let Some((sampler, recent)) = fast_sample {
+            Ok(Gemma4ForwardOut::FastToken(
+                sampler.sample_with_history_mut(&mut logits, recent),
+            ))
+        } else {
+            Ok(Gemma4ForwardOut::Logits(logits))
+        }
+    }
+
+    fn forward_core(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        compute_logits: bool,
+        mut fast_sample: Option<(&mut SelfMadeSampler, &[u32])>,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<Gemma4ForwardOut> {
         let seq_len = tokens.len();
         if seq_len == 0 {
             bail!("Tom token-liste til Gemma4NativeEngine::forward");
@@ -1308,332 +2477,566 @@ impl Gemma4NativeEngine {
             }
         }
 
-        // 2. Per-Layer Embeddings (PLE) for E2B / E4B (exact match til gemma4.cpp linje 210-219 & 583-606)
-        let inp_per_layer: Option<Vec<Vec<f32>>> = if self.n_embd_per_layer > 0 {
-            let n_ple = self.n_embd_per_layer;
-            let ple_tok = self
-                .per_layer_tok_embd
-                .as_ref()
-                .ok_or_else(|| anyhow!("Mangler per_layer_token_embd"))?;
-            let ple_proj = self
-                .per_layer_model_proj
-                .as_ref()
-                .ok_or_else(|| anyhow!("Mangler per_layer_model_proj"))?;
-            let ple_norm = self
-                .per_layer_proj_norm
-                .as_ref()
-                .ok_or_else(|| anyhow!("Mangler per_layer_proj_norm"))?;
-
-            let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
-            let tok_ple_scale = (n_ple as f32).sqrt() * inv_sqrt2;
-            // Folds 1/sqrt(n_embd) into RMSNorm eps: eps / (1/n_embd) = eps * n_embd
-            let proj_eps = rms_eps * (n_embd as f32);
-
-            let proj_raw = ple_proj.matmul_batched(&x, seq_len, n_embd)?; // [seq_len, n_layers * n_ple]
-            let mut tok_ple_row = vec![0.0f32; n_layers * n_ple];
-            let mut per_layer: Vec<Vec<f32>> = (0..n_layers)
-                .map(|_| vec![0.0f32; seq_len * n_ple])
-                .collect();
-
-            for (s, &tok) in tokens.iter().enumerate() {
-                ple_tok.get_row_f32(tok as usize, &mut tok_ple_row)?;
-                let proj_s = &proj_raw[s * n_layers * n_ple..(s + 1) * n_layers * n_ple];
-                for il in 0..n_layers {
-                    let p_slice = &proj_s[il * n_ple..(il + 1) * n_ple];
-                    let t_slice = &tok_ple_row[il * n_ple..(il + 1) * n_ple];
-                    let ss = unsafe { vec_dot_f32_avx2(p_slice, p_slice) };
-                    let inv_rms = 1.0f32 / ((ss / (n_ple as f32)) + proj_eps).sqrt();
-                    let dst = &mut per_layer[il][s * n_ple..(s + 1) * n_ple];
-                    for d in 0..n_ple {
-                        dst[d] =
-                            p_slice[d] * inv_rms * ple_norm[d] * inv_sqrt2 + t_slice[d] * tok_ple_scale;
-                    }
-                }
-            }
-            Some(per_layer)
-        } else {
-            None
-        };
-
         let mut cur_seq_len = seq_len;
         let mut cur_start_pos = start_pos;
         let mut pruned_to_last = false;
 
-        // Ved flertoken-prefill: synk evt. GPU-dekodede KV-tokens tilbake til CPU-cache én gang
+        // Ved flertoken-prefill: synk evt. GPU-dekodede KV-tokens tilbake til CPU FP16-cache én gang
         if seq_len > 1 {
             for blk in &mut self.blocks {
                 if blk.has_kv {
                     if let Some(ref gkv) = blk.gpu_kv {
-                        let _ = gkv.download_tail_to_cpu_f32(&mut blk.k_cache, &mut blk.v_cache);
+                        let _ = gkv.download_tail_to_cpu_f16(&mut blk.k_cache, &mut blk.v_cache);
                     }
                 }
             }
         }
 
-        // === HURTIGSPOR: GPU-RESIDENT ZERO-SYNC DEKODING FOR ALLE SAMMENHENGENDE GPU-LAG (seq_len == 1) ===
-        // Kjører 40–48 lag back-to-back i VRAM med NULL CPU<->GPU-syncs mellom lagene!
+        // Beregn GPU-sesjonsprefiks FØR PLE slik at E2B/E4B full-GPU kan kjøre 100 % GPU-resident PLE!
         let mut start_layer = 0usize;
+        let mut gpu_session_prefix = 0usize;
+        let mut pure_gpu_prefix = 0usize;
+        let cuda_opt = if seq_len == 1 {
+            crate::gpu::CudaEngine::global()
+        } else {
+            None
+        };
+        if let Some(ref cuda) = cuda_opt {
+            while gpu_session_prefix < n_layers {
+                let blk = &self.blocks[gpu_session_prefix];
+                if !blk.is_any_gpu_session_ready(cuda, n_embd) {
+                    break;
+                }
+                if !blk.has_kv && blk.kv_source >= gpu_session_prefix {
+                    break;
+                }
+                gpu_session_prefix += 1;
+            }
+            while pure_gpu_prefix < gpu_session_prefix {
+                let blk = &self.blocks[pure_gpu_prefix];
+                if !blk.is_pure_gpu_graph_ready(cuda, n_embd) {
+                    break;
+                }
+                pure_gpu_prefix += 1;
+            }
+        }
+
+        let gpu_ple_possible = seq_len == 1
+            && self.n_embd_per_layer > 0
+            && gpu_session_prefix == n_layers
+            && self
+                .per_layer_model_proj
+                .as_ref()
+                .and_then(|w| w.gpu_buf.as_ref())
+                .is_some()
+            && self.per_layer_proj_norm_gpu.is_some()
+            && n_layers * self.n_embd_per_layer * 4 <= 256 * 1024;
+
+        // 2. Per-Layer Embeddings (PLE) for E2B / E4B:
+        //    - Hvis alle lag kjøres på GPU: les kun 1 rad `tok_ple_row` (~40 KB) og beregn resten 100 % på GPU!
+        //    - Ellers: beregn CPU `inp_per_layer` som før.
+        let mut inp_per_layer: Option<Vec<Vec<f32>>> = None;
+        if self.n_embd_per_layer > 0 {
+            let n_ple = self.n_embd_per_layer;
+            let ple_tok = self
+                .per_layer_tok_embd
+                .as_ref()
+                .ok_or_else(|| anyhow!("Mangler per_layer_token_embd"))?;
+            if gpu_ple_possible {
+                self.cpu_scratch.tok_ple_row.resize(n_layers * n_ple, 0.0);
+                ple_tok.get_row_f32(tokens[0] as usize, &mut self.cpu_scratch.tok_ple_row)?;
+            } else {
+                let ple_proj = self
+                    .per_layer_model_proj
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("Mangler per_layer_model_proj"))?;
+                let ple_norm = self
+                    .per_layer_proj_norm
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("Mangler per_layer_proj_norm"))?;
+
+                let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+                let tok_ple_scale = (n_ple as f32).sqrt() * inv_sqrt2;
+                let proj_eps = rms_eps * (n_embd as f32);
+
+                let proj_raw = ple_proj.matmul_batched(&x, seq_len, n_embd)?;
+                let mut tok_ple_row = vec![0.0f32; n_layers * n_ple];
+                let mut per_layer: Vec<Vec<f32>> = (0..n_layers)
+                    .map(|_| vec![0.0f32; seq_len * n_ple])
+                    .collect();
+
+                for (s, &tok) in tokens.iter().enumerate() {
+                    ple_tok.get_row_f32(tok as usize, &mut tok_ple_row)?;
+                    let proj_s = &proj_raw[s * n_layers * n_ple..(s + 1) * n_layers * n_ple];
+                    for il in 0..n_layers {
+                        let p_slice = &proj_s[il * n_ple..(il + 1) * n_ple];
+                        let t_slice = &tok_ple_row[il * n_ple..(il + 1) * n_ple];
+                        let ss = unsafe { vec_dot_f32_avx2(p_slice, p_slice) };
+                        let inv_rms = 1.0f32 / ((ss / (n_ple as f32)) + proj_eps).sqrt();
+                        let dst = &mut per_layer[il][s * n_ple..(s + 1) * n_ple];
+                        for d in 0..n_ple {
+                            dst[d] = p_slice[d] * inv_rms * ple_norm[d] * inv_sqrt2
+                                + t_slice[d] * tok_ple_scale;
+                        }
+                    }
+                }
+                inp_per_layer = Some(per_layer);
+            }
+        }
+
+        // === HURTIGSPOR: GPU-RESIDENT DEKODING (CUDA GRAPHS + PARALLELL SPLIT-FFN + GPU/HYBRID MoE!) ===
         if seq_len == 1 {
-            let mut gpu_prefix = 0usize;
-            while gpu_prefix < n_layers {
-                let blk = &self.blocks[gpu_prefix];
-                if !blk.is_dense_gpu_resident_ready() {
-                    break;
-                }
-                if !blk.has_kv && blk.kv_source >= gpu_prefix {
-                    break;
-                }
-                gpu_prefix += 1;
-            }
-            // Fikspunkt-løkke: sikre at INGEN CPU-lag etter `gpu_prefix` leser en delt `kv_source`
-            // som bare oppdateres i `gpu_kv` (f.eks. både SWA- og Full-kilde i Gemma 4 E2B/E4B/12B!).
-            loop {
-                let prev_prefix = gpu_prefix;
-                for j in gpu_prefix..n_layers {
-                    if !self.blocks[j].has_kv && self.blocks[j].kv_source < gpu_prefix {
-                        gpu_prefix = self.blocks[j].kv_source;
-                    }
-                }
-                if gpu_prefix == prev_prefix {
-                    break;
-                }
-            }
-
-            // Synk og frigjør eventuelle ubrukte `gpu_kv`-buffere på lag >= gpu_prefix slik at
-            // CPU-løkken alltid leser/skriver fersk `k_cache`/`v_cache` uten desynkronisering!
-            for blk in &mut self.blocks[gpu_prefix..] {
-                if blk.has_kv {
-                    if let Some(ref gkv) = blk.gpu_kv {
-                        let _ = gkv.download_tail_to_cpu_f32(&mut blk.k_cache, &mut blk.v_cache);
-                    }
-                    blk.gpu_kv = None;
-                }
-            }
-
-            if gpu_prefix > 0 {
-                // ATOMISK forhåndssjekk + kapasitetsvekst for ALLE GPU-lag 0..gpu_prefix FØR lag 0 starter!
-                // Dersom VRAM går tomt under KV-vekst, avlastes øverste GPU-lag + avhengige delte KV-kilder
-                // tapsløst til CPU (lagrer all KV-historikk + frigjør VRAM og aktiverer 30s cooldown)!
-                let mut kv_sync_ok = false;
-                while gpu_prefix > 0 {
-                    let mut all_ready = true;
-                    for il in 0..gpu_prefix {
-                        let blk = &mut self.blocks[il];
-                        if !blk.has_kv {
-                            continue;
+            if let Some(cuda) = cuda_opt {
+                let mut shared_sources_needed_by_cpu: Vec<usize> = Vec::new();
+                for j in gpu_session_prefix..n_layers {
+                    if !self.blocks[j].has_kv && self.blocks[j].kv_source < gpu_session_prefix {
+                        let src = self.blocks[j].kv_source;
+                        if !shared_sources_needed_by_cpu.contains(&src) {
+                            shared_sources_needed_by_cpu.push(src);
                         }
-                        let ok_blk = if let Some(ref mut gkv) = blk.gpu_kv {
-                            let synced = if gkv.len_tokens != start_pos {
-                                let cpu_toks = blk.k_cache.len() / (blk.n_kv_heads * blk.head_dim);
-                                cpu_toks == start_pos
-                                    && gkv.sync_from_cpu_f32(&blk.k_cache, &blk.v_cache)
+                    }
+                }
+
+                // Synk og frigjør evt. ubrukte `gpu_kv` på lag >= gpu_session_prefix
+                for blk in &mut self.blocks[gpu_session_prefix..] {
+                    if blk.has_kv {
+                        if let Some(ref gkv) = blk.gpu_kv {
+                            let _ = gkv.download_tail_to_cpu_f16(&mut blk.k_cache, &mut blk.v_cache);
+                        }
+                        blk.gpu_kv = None;
+                    }
+                }
+
+                if gpu_session_prefix > 0 {
+                    // ATOMISK forhåndssjekk + kapasitetsvekst for ALLE GPU-lag 0..gpu_session_prefix!
+                    let mut kv_sync_ok = false;
+                    while gpu_session_prefix > 0 {
+                        let mut all_ready = true;
+                        for il in 0..gpu_session_prefix {
+                            let blk = &mut self.blocks[il];
+                            if !blk.has_kv {
+                                continue;
+                            }
+                            let ok_blk = if let Some(ref mut gkv) = blk.gpu_kv {
+                                let synced = if gkv.len_tokens != start_pos {
+                                    let cpu_toks =
+                                        blk.k_cache.len() / (blk.n_kv_heads * blk.head_dim);
+                                    cpu_toks == start_pos
+                                        && gkv.sync_from_cpu_f16(&blk.k_cache, &blk.v_cache)
+                                } else {
+                                    true
+                                };
+                                synced && gkv.ensure_capacity(start_pos + 1)
                             } else {
-                                true
+                                false
                             };
-                            synced && gkv.ensure_capacity(start_pos + 1)
-                        } else {
-                            false
-                        };
-                        if !ok_blk {
-                            all_ready = false;
-                            break;
-                        }
-                    }
-                    if all_ready {
-                        kv_sync_ok = true;
-                        break;
-                    }
-                    // Frigjør øverste GPU-lag tapsløst til CPU og forhindre re-promotering i 30s!
-                    self.last_kv_evict = Some(std::time::Instant::now());
-                    let evict_idx = gpu_prefix - 1;
-                    self.blocks[evict_idx].evict_non_experts_from_gpu();
-                    gpu_prefix -= 1;
-
-                    // Fikspunkt-kutt for delte KV-lag + ekte evakuering av kuttet intervall slik at
-                    // både VRAM frigjøres og `gpu_kv` ALDRI kommer i utakt med CPU `k_cache`!
-                    let old_prefix = gpu_prefix;
-                    loop {
-                        let prev_prefix = gpu_prefix;
-                        for j in gpu_prefix..n_layers {
-                            if !self.blocks[j].has_kv && self.blocks[j].kv_source < gpu_prefix {
-                                gpu_prefix = self.blocks[j].kv_source;
+                            if !ok_blk {
+                                all_ready = false;
+                                break;
                             }
                         }
-                        if gpu_prefix == prev_prefix {
+                        if all_ready {
+                            kv_sync_ok = true;
                             break;
                         }
-                    }
-                    for k in gpu_prefix..old_prefix {
-                        self.blocks[k].evict_non_experts_from_gpu();
-                    }
-                }
+                        // Frigjør øverste GPU-lag tapsløst til CPU og forhindre re-promotering i 30s!
+                        self.last_kv_evict = Some(std::time::Instant::now());
+                        self.invalidate_graph();
+                        let evict_idx = gpu_session_prefix - 1;
+                        self.blocks[evict_idx].evict_from_gpu();
+                        gpu_session_prefix -= 1;
+                        pure_gpu_prefix = pure_gpu_prefix.min(gpu_session_prefix);
 
-                if !kv_sync_ok {
-                    self.last_kv_evict = Some(std::time::Instant::now());
-                    // Tapsløs fallback til CPU: last ned evt. GPU KV-cache-haler og tøm gpu_kv!
-                    for blk in &mut self.blocks {
-                        if blk.has_kv {
-                            if let Some(ref gkv) = blk.gpu_kv {
-                                let _ = gkv.download_tail_to_cpu_f32(&mut blk.k_cache, &mut blk.v_cache);
-                            }
-                            blk.gpu_kv = None;
-                        }
-                    }
-                }
-
-                if kv_sync_ok && gpu_prefix > 0 {
-                    if let Some(cuda) = crate::gpu::CudaEngine::global() {
-                        if let Some(mut session) = cuda.begin_decode_session(&x) {
-                            let mut all_gpu_ok = true;
-                            for il in 0..gpu_prefix {
-                                if let Some(flag) = cancel_flag {
-                                    if flag.load(Ordering::Relaxed) {
-                                        bail!("Avbrutt av bruker");
-                                    }
+                        shared_sources_needed_by_cpu.clear();
+                        for j in gpu_session_prefix..n_layers {
+                            if !self.blocks[j].has_kv && self.blocks[j].kv_source < gpu_session_prefix
+                            {
+                                let src = self.blocks[j].kv_source;
+                                if !shared_sources_needed_by_cpu.contains(&src) {
+                                    shared_sources_needed_by_cpu.push(src);
                                 }
-                                let is_swa = self.blocks[il].is_swa;
-                                let has_kv = self.blocks[il].has_kv;
-                                let kv_source = self.blocks[il].kv_source;
-                                let end_t = start_pos + 1;
-                                let start_t = if is_swa && self.sliding_window > 0 {
-                                    end_t.saturating_sub(self.sliding_window)
+                            }
+                        }
+                    }
+
+                    if !kv_sync_ok {
+                        self.last_kv_evict = Some(std::time::Instant::now());
+                        self.invalidate_graph();
+                        for blk in &mut self.blocks {
+                            if blk.has_kv {
+                                if let Some(ref gkv) = blk.gpu_kv {
+                                    let _ =
+                                        gkv.download_tail_to_cpu_f16(&mut blk.k_cache, &mut blk.v_cache);
+                                }
+                                blk.gpu_kv = None;
+                            }
+                        }
+                    }
+
+                    // Hvis vi evakuerte lag mens gpu_ple_possible var satt, bygg CPU PLE-vektor trygt nå!
+                    let use_gpu_ple = gpu_ple_possible && gpu_session_prefix == n_layers;
+                    if self.n_embd_per_layer > 0 && !use_gpu_ple && inp_per_layer.is_none() {
+                        let n_ple = self.n_embd_per_layer;
+                        let ple_proj = self.per_layer_model_proj.as_ref().unwrap();
+                        let ple_norm = self.per_layer_proj_norm.as_ref().unwrap();
+                        let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+                        let tok_ple_scale = (n_ple as f32).sqrt() * inv_sqrt2;
+                        let proj_eps = rms_eps * (n_embd as f32);
+                        let proj_raw = ple_proj.matmul_batched(&x, 1, n_embd)?;
+                        let mut per_layer: Vec<Vec<f32>> =
+                            (0..n_layers).map(|_| vec![0.0f32; n_ple]).collect();
+                        for il in 0..n_layers {
+                            let p_slice = &proj_raw[il * n_ple..(il + 1) * n_ple];
+                            let t_slice = &self.cpu_scratch.tok_ple_row[il * n_ple..(il + 1) * n_ple];
+                            let ss = unsafe { vec_dot_f32_avx2(p_slice, p_slice) };
+                            let inv_rms = 1.0f32 / ((ss / (n_ple as f32)) + proj_eps).sqrt();
+                            for d in 0..n_ple {
+                                per_layer[il][d] = p_slice[d] * inv_rms * ple_norm[d] * inv_sqrt2
+                                    + t_slice[d] * tok_ple_scale;
+                            }
+                        }
+                        inp_per_layer = Some(per_layer);
+                    }
+
+                    // ------------------------------------------------------------------------
+                    // PATH 1: CUDA GRAPH CAPTURE & 1-CALL REPLAY (Full-GPU Dense / Full-GPU MoE / GPU Prefix!)
+                    // ------------------------------------------------------------------------
+                    let graph_eligible = kv_sync_ok
+                        && gpu_session_prefix > 0
+                        && pure_gpu_prefix == gpu_session_prefix
+                        && cuda.supports_cuda_graphs()
+                        && (self.n_embd_per_layer == 0 || use_gpu_ple);
+
+                    if graph_eligible {
+                        if let Some(flag) = cancel_flag {
+                            if flag.load(Ordering::Relaxed) {
+                                bail!("Avbrutt av bruker");
+                            }
+                        }
+                        let vocab_size = self.output.dims[0];
+                        let include_output = gpu_session_prefix == n_layers
+                            && compute_logits
+                            && self.output_norm_gpu.is_some()
+                            && self.output.gpu_buf.is_some();
+
+                        let kv_ptrs: Vec<(u64, u64)> = self.blocks[..gpu_session_prefix]
+                            .iter()
+                            .filter(|b| b.has_kv)
+                            .filter_map(|b| b.gpu_kv.as_ref().map(|kv| (kv.d_k, kv.d_v)))
+                            .collect();
+                        let ws_gen = cuda.workspace_generation();
+
+                        let cache_hit = self.cached_graph.as_ref().map_or(false, |cg| {
+                            cg.ws_gen == ws_gen
+                                && cg.gpu_prefix == gpu_session_prefix
+                                && cg.include_output == include_output
+                                && cg.use_gpu_ple == use_gpu_ple
+                                && cg.kv_ptrs == kv_ptrs
+                        });
+
+                        if !cache_hit {
+                            // Fang en ny CUDA Graph for alle 0..gpu_session_prefix (+ valgfri output-head)!
+                            self.cached_graph = None;
+                            let min_x_bytes = if use_gpu_ple {
+                                n_layers * self.n_embd_per_layer * 4
+                            } else {
+                                0
+                            };
+                            let min_out_bytes = if include_output {
+                                (vocab_size * 4).max(n_embd * 4)
+                            } else {
+                                n_embd * 4
+                            };
+                            let max_inter: usize = self.blocks[..gpu_session_prefix]
+                                .iter()
+                                .map(|b| {
+                                    let fi = b.ffn_gate.dims[0];
+                                    let ne = b.moe.as_ref().map(|m| m.n_expert).unwrap_or(0);
+                                    fi.max(ne)
+                                })
+                                .max()
+                                .unwrap_or(0)
+                                .max(if use_gpu_ple {
+                                    n_layers * self.n_embd_per_layer
                                 } else {
                                     0
-                                };
-                                let rope_base = if is_swa {
-                                    self.rope_freq_base_swa
-                                } else {
-                                    self.rope_freq_base_full
-                                };
-                                let rope_freqs = if is_swa {
-                                    None
-                                } else {
-                                    self.rope_freqs_full_gpu.as_deref()
-                                };
+                                });
+                            let min_inter_bytes = max_inter * 4;
 
-                                let next_an_arc = if il + 1 < gpu_prefix {
-                                    self.blocks[il + 1]
-                                        .gpu_norms
-                                        .as_ref()
-                                        .map(|n| n.attn_norm.clone())
-                                } else {
-                                    None
-                                };
-
-                                // Split `self.blocks` trygt når `!has_kv` (kv_source < il) for samtidig borrow
-                                let ok = if has_kv {
-                                    let blk = &mut self.blocks[il];
-                                    let norms = blk.gpu_norms.as_ref().unwrap();
-                                    let ple_arg = match (&blk.ple, &inp_per_layer, &norms.ple_post_norm) {
-                                        (Some(p), Some(all_p), Some(pn)) => Some((
-                                            p.inp_gate.gpu_buf.as_deref().unwrap(),
-                                            p.proj.gpu_buf.as_deref().unwrap(),
-                                            pn.as_ref(),
-                                            &all_p[il][..],
-                                            self.n_embd_per_layer,
-                                        )),
-                                        _ => None,
-                                    };
-                                    let args = Gemma4GpuLayerArgs {
+                            if let Some(mut cap_session) = cuda.begin_graph_capture_session(
+                                min_x_bytes,
+                                min_out_bytes,
+                                min_inter_bytes,
+                            ) {
+                                let mut cap_ok = true;
+                                if use_gpu_ple {
+                                    let ple_args = Gemma4GpuPleSetupArgs {
+                                        per_layer_model_proj: self
+                                            .per_layer_model_proj
+                                            .as_ref()
+                                            .and_then(|w| w.gpu_buf.as_deref())
+                                            .unwrap(),
+                                        per_layer_proj_norm: self
+                                            .per_layer_proj_norm_gpu
+                                            .as_deref()
+                                            .unwrap(),
                                         n_embd,
-                                        n_heads: blk.n_heads,
-                                        n_kv_heads: blk.n_kv_heads,
-                                        head_dim: blk.head_dim,
-                                        rope_dim: blk.rope_dim,
-                                        rope_base,
+                                        n_layers,
+                                        n_ple: self.n_embd_per_layer,
                                         rms_eps,
-                                        pos: start_pos,
-                                        has_kv: true,
-                                        start_t,
-                                        end_t,
-                                        layer_output_scale: blk.layer_output_scale.unwrap_or(1.0),
-                                        attn_norm: &norms.attn_norm,
-                                        attn_qkv: blk.attn_qkv.as_ref().and_then(|w| w.gpu_buf.as_deref()),
-                                        attn_q: blk.attn_q.as_ref().and_then(|w| w.gpu_buf.as_deref()),
-                                        attn_k: blk.attn_k.as_ref().and_then(|w| w.gpu_buf.as_deref()),
-                                        attn_v: blk.attn_v.as_ref().and_then(|w| w.gpu_buf.as_deref()),
-                                        attn_q_norm: &norms.attn_q_norm,
-                                        attn_k_norm: norms.attn_k_norm.as_deref(),
-                                        rope_freqs,
-                                        attn_output: blk.attn_output.gpu_buf.as_deref().unwrap(),
-                                        attn_post_norm: &norms.attn_post_norm,
-                                        ffn_norm: &norms.ffn_norm,
-                                        ffn_gate: blk.ffn_gate.gpu_buf.as_deref().unwrap(),
-                                        ffn_up: blk.ffn_up.gpu_buf.as_deref().unwrap(),
-                                        ffn_down: blk.ffn_down.gpu_buf.as_deref().unwrap(),
-                                        ffn_inter: blk.ffn_gate.dims[0],
-                                        ffn_post_norm: &norms.ffn_post_norm,
-                                        ple: ple_arg,
-                                        next_attn_norm: next_an_arc.as_deref(),
                                     };
-                                    session.run_gemma4_dense_layer(&args, blk.gpu_kv.as_mut(), None)
-                                } else {
-                                    let (left_part, right_part) = self.blocks.split_at_mut(il);
-                                    let shared_kv = left_part[kv_source].gpu_kv.as_ref();
-                                    let blk = &right_part[0];
-                                    let norms = blk.gpu_norms.as_ref().unwrap();
-                                    let ple_arg = match (&blk.ple, &inp_per_layer, &norms.ple_post_norm) {
-                                        (Some(p), Some(all_p), Some(pn)) => Some((
-                                            p.inp_gate.gpu_buf.as_deref().unwrap(),
-                                            p.proj.gpu_buf.as_deref().unwrap(),
-                                            pn.as_ref(),
-                                            &all_p[il][..],
-                                            self.n_embd_per_layer,
-                                        )),
-                                        _ => None,
-                                    };
-                                    let args = Gemma4GpuLayerArgs {
-                                        n_embd,
-                                        n_heads: blk.n_heads,
-                                        n_kv_heads: blk.n_kv_heads,
-                                        head_dim: blk.head_dim,
-                                        rope_dim: blk.rope_dim,
-                                        rope_base,
-                                        rms_eps,
-                                        pos: start_pos,
-                                        has_kv: false,
-                                        start_t,
-                                        end_t,
-                                        layer_output_scale: blk.layer_output_scale.unwrap_or(1.0),
-                                        attn_norm: &norms.attn_norm,
-                                        attn_qkv: blk.attn_qkv.as_ref().and_then(|w| w.gpu_buf.as_deref()),
-                                        attn_q: blk.attn_q.as_ref().and_then(|w| w.gpu_buf.as_deref()),
-                                        attn_k: None,
-                                        attn_v: None,
-                                        attn_q_norm: &norms.attn_q_norm,
-                                        attn_k_norm: None,
-                                        rope_freqs,
-                                        attn_output: blk.attn_output.gpu_buf.as_deref().unwrap(),
-                                        attn_post_norm: &norms.attn_post_norm,
-                                        ffn_norm: &norms.ffn_norm,
-                                        ffn_gate: blk.ffn_gate.gpu_buf.as_deref().unwrap(),
-                                        ffn_up: blk.ffn_up.gpu_buf.as_deref().unwrap(),
-                                        ffn_down: blk.ffn_down.gpu_buf.as_deref().unwrap(),
-                                        ffn_inter: blk.ffn_gate.dims[0],
-                                        ffn_post_norm: &norms.ffn_post_norm,
-                                        ple: ple_arg,
-                                        next_attn_norm: next_an_arc.as_deref(),
-                                    };
-                                    session.run_gemma4_dense_layer(&args, None, shared_kv)
-                                };
-
-                                if !ok {
-                                    all_gpu_ok = false;
-                                    break;
+                                    cap_ok = cap_session.prepare_gemma4_ple_gpu(&ple_args, None);
                                 }
-                                start_layer = il + 1;
+                                if cap_ok {
+                                    for il in 0..gpu_session_prefix {
+                                        if !Self::dispatch_gpu_session_layer(
+                                            &mut self.blocks,
+                                            &mut self.cpu_scratch,
+                                            self.rope_freqs_full_gpu.as_deref(),
+                                            None,
+                                            use_gpu_ple,
+                                            n_embd,
+                                            self.n_embd_per_layer,
+                                            rms_eps,
+                                            self.sliding_window,
+                                            self.rope_freq_base_swa,
+                                            self.rope_freq_base_full,
+                                            il,
+                                            gpu_session_prefix,
+                                            start_pos,
+                                            &mut cap_session,
+                                        ) {
+                                            cap_ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if cap_ok && include_output {
+                                    cap_ok = cap_session.launch_output_head_raw(
+                                        self.output_norm_gpu.as_deref().unwrap(),
+                                        self.output.gpu_buf.as_deref().unwrap(),
+                                        n_embd,
+                                        vocab_size,
+                                        rms_eps,
+                                    );
+                                }
+                                if cap_ok {
+                                    if let Some(exec) = cap_session.end_graph_capture(&cuda) {
+                                        self.cached_graph = Some(CachedGemma4Graph {
+                                            exec,
+                                            ws_gen: cuda.workspace_generation(),
+                                            gpu_prefix: gpu_session_prefix,
+                                            include_output,
+                                            use_gpu_ple,
+                                            kv_ptrs,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+
+                        // Spill av innfanget CUDA Graph i ÉTT driver-kall!
+                        if let Some(ref cg) = self.cached_graph {
+                            let end_t = start_pos + 1;
+                            let start_t_swa = if self.sliding_window > 0 {
+                                end_t.saturating_sub(self.sliding_window)
+                            } else {
+                                0
+                            };
+                            let meta = [start_pos as i32, start_t_swa as i32, 0i32, end_t as i32];
+                            let tok_ple_opt = if use_gpu_ple {
+                                Some(&self.cpu_scratch.tok_ple_row[..n_layers * self.n_embd_per_layer])
+                            } else {
+                                None
+                            };
+
+                            if include_output {
+                                if let Some((sampler, recent)) = fast_sample.as_mut() {
+                                    if let Some(fast) = cuda.replay_graph_for_fast_logits(
+                                        &cg.exec,
+                                        &x,
+                                        meta,
+                                        tok_ple_opt,
+                                        vocab_size,
+                                        self.final_logit_softcapping,
+                                        recent,
+                                        sampler.repeat_penalty,
+                                        sampler.temperature,
+                                    ) {
+                                        for blk in &mut self.blocks[..gpu_session_prefix] {
+                                            if blk.has_kv {
+                                                if let Some(ref mut gkv) = blk.gpu_kv {
+                                                    if end_t > gkv.len_tokens {
+                                                        gkv.len_tokens = end_t;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        return Ok(Gemma4ForwardOut::FastToken(
+                                            sampler.sample_from_gpu_fast(fast),
+                                        ));
+                                    }
+                                } else if let Some(logits) = cuda.replay_graph_for_logits(
+                                    &cg.exec,
+                                    &x,
+                                    meta,
+                                    tok_ple_opt,
+                                    vocab_size,
+                                    self.final_logit_softcapping,
+                                ) {
+                                    for blk in &mut self.blocks[..gpu_session_prefix] {
+                                        if blk.has_kv {
+                                            if let Some(ref mut gkv) = blk.gpu_kv {
+                                                if end_t > gkv.len_tokens {
+                                                    gkv.len_tokens = end_t;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    return Ok(Gemma4ForwardOut::Logits(logits));
+                                }
+                            } else {
+                                let need_x_back =
+                                    gpu_session_prefix < n_layers || compute_logits;
+                                let mut x_out_buf = if need_x_back {
+                                    vec![0.0f32; n_embd]
+                                } else {
+                                    Vec::new()
+                                };
+                                let ok = cuda.replay_graph_for_state_x(
+                                    &cg.exec,
+                                    &x,
+                                    meta,
+                                    tok_ple_opt,
+                                    if need_x_back {
+                                        Some(&mut x_out_buf[..])
+                                    } else {
+                                        None
+                                    },
+                                );
+                                if ok {
+                                    if need_x_back {
+                                        x.copy_from_slice(&x_out_buf);
+                                    }
+                                    for blk in &mut self.blocks[..gpu_session_prefix] {
+                                        if blk.has_kv {
+                                            if let Some(ref mut gkv) = blk.gpu_kv {
+                                                if end_t > gkv.len_tokens {
+                                                    gkv.len_tokens = end_t;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    start_layer = gpu_session_prefix;
+                                    if start_layer == n_layers {
+                                        if !compute_logits {
+                                            return Ok(Gemma4ForwardOut::Empty);
+                                        }
+                                        return self.finish_output_head_from_host(&x, fast_sample);
+                                    }
+                                    for &src_idx in &shared_sources_needed_by_cpu {
+                                        if src_idx < start_layer {
+                                            let blk = &mut self.blocks[src_idx];
+                                            if let Some(ref gkv) = blk.gpu_kv {
+                                                let _ = gkv.download_tail_to_cpu_f16(
+                                                    &mut blk.k_cache,
+                                                    &mut blk.v_cache,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ------------------------------------------------------------------------
+                    // PATH 2: UNIFIED CUDA DECODE SESSION
+                    // (Parallell Split-FFN Dense, Event-Overlappet Hybrid MoE, eller fallback uten Graph!)
+                    // ------------------------------------------------------------------------
+                    if kv_sync_ok && gpu_session_prefix > 0 && start_layer == 0 {
+                        if let Some(mut session) = cuda.begin_decode_session(&x) {
+                            let mut all_gpu_ok = true;
+                            if use_gpu_ple {
+                                let ple_args = Gemma4GpuPleSetupArgs {
+                                    per_layer_model_proj: self
+                                        .per_layer_model_proj
+                                        .as_ref()
+                                        .and_then(|w| w.gpu_buf.as_deref())
+                                        .unwrap(),
+                                    per_layer_proj_norm: self
+                                        .per_layer_proj_norm_gpu
+                                        .as_deref()
+                                        .unwrap(),
+                                    n_embd,
+                                    n_layers,
+                                    n_ple: self.n_embd_per_layer,
+                                    rms_eps,
+                                };
+                                let tok_ple_slice =
+                                    &self.cpu_scratch.tok_ple_row[..n_layers * self.n_embd_per_layer];
+                                if !session.prepare_gemma4_ple_gpu(&ple_args, Some(tok_ple_slice)) {
+                                    all_gpu_ok = false;
+                                }
+                            }
+
+                            if all_gpu_ok {
+                                for il in 0..gpu_session_prefix {
+                                    if let Some(flag) = cancel_flag {
+                                        if flag.load(Ordering::Relaxed) {
+                                            bail!("Avbrutt av bruker");
+                                        }
+                                    }
+                                    if !Self::dispatch_gpu_session_layer(
+                                        &mut self.blocks,
+                                        &mut self.cpu_scratch,
+                                        self.rope_freqs_full_gpu.as_deref(),
+                                        inp_per_layer.as_deref(),
+                                        use_gpu_ple,
+                                        n_embd,
+                                        self.n_embd_per_layer,
+                                        rms_eps,
+                                        self.sliding_window,
+                                        self.rope_freq_base_swa,
+                                        self.rope_freq_base_full,
+                                        il,
+                                        gpu_session_prefix,
+                                        start_pos,
+                                        &mut session,
+                                    ) {
+                                        all_gpu_ok = false;
+                                        break;
+                                    }
+                                    start_layer = il + 1;
+                                }
                             }
 
                             if all_gpu_ok && start_layer == n_layers {
                                 drop(inp_per_layer);
                                 if !compute_logits {
-                                    return Ok(Vec::new());
+                                    return Ok(Gemma4ForwardOut::Empty);
                                 }
                                 if let (Some(ref on_gpu), Some(ref out_gpu)) =
                                     (&self.output_norm_gpu, &self.output.gpu_buf)
                                 {
                                     let vocab_size = self.output.dims[0];
-                                    if let Some(logits) = session.finish_logits(
+                                    if let Some((sampler, recent)) = fast_sample.as_mut() {
+                                        if let Some(fast) = session.finish_logits_fast_gpu(
+                                            on_gpu,
+                                            out_gpu,
+                                            n_embd,
+                                            vocab_size,
+                                            rms_eps,
+                                            self.final_logit_softcapping,
+                                            recent,
+                                            sampler.repeat_penalty,
+                                            sampler.temperature,
+                                        ) {
+                                            return Ok(Gemma4ForwardOut::FastToken(
+                                                sampler.sample_from_gpu_fast(fast),
+                                            ));
+                                        }
+                                    } else if let Some(logits) = session.finish_logits(
                                         on_gpu,
                                         out_gpu,
                                         n_embd,
@@ -1641,34 +3044,34 @@ impl Gemma4NativeEngine {
                                         rms_eps,
                                         self.final_logit_softcapping,
                                     ) {
-                                        return Ok(logits);
+                                        return Ok(Gemma4ForwardOut::Logits(logits));
                                     }
                                 }
                                 let _ = session.download_state_x(&mut x);
                                 drop(session);
-                                let normed_last = rms_norm_rows(&x, &self.output_norm, rms_eps);
-                                let mut logits = self.output.matmul_batched(&normed_last, 1, n_embd)?;
-                                if self.final_logit_softcapping > 0.0 {
-                                    let cap = self.final_logit_softcapping;
-                                    let inv_cap = 1.0f32 / cap;
-                                    for v in logits.iter_mut() {
-                                        *v = cap * (*v * inv_cap).tanh();
-                                    }
-                                }
-                                return Ok(logits);
+                                return self.finish_output_head_from_host(&x, fast_sample);
                             } else if start_layer > 0 {
                                 // Hybrid-overgang fra GPU-prefiks til gjenværende CPU-lag: kun ÉN 15 KB DtoH!
                                 if !session.download_state_x(&mut x) {
                                     start_layer = 0;
                                 }
-                                // Sikkerhetsnett: hvis noen gjenværende lag hadde nyere GPU KV-hale (f.eks. ved
-                                // uventet midt-lag-avbrudd), synk dem tapsløst til CPU før CPU-løkken!
+                                drop(session);
+                                for &src_idx in &shared_sources_needed_by_cpu {
+                                    if src_idx < start_layer {
+                                        let blk = &mut self.blocks[src_idx];
+                                        if let Some(ref gkv) = blk.gpu_kv {
+                                            let _ = gkv.download_tail_to_cpu_f16(
+                                                &mut blk.k_cache,
+                                                &mut blk.v_cache,
+                                            );
+                                        }
+                                    }
+                                }
                                 if !all_gpu_ok {
-                                    drop(session);
                                     for blk in &mut self.blocks[start_layer..] {
                                         if blk.has_kv {
                                             if let Some(ref gkv) = blk.gpu_kv {
-                                                let _ = gkv.download_tail_to_cpu_f32(
+                                                let _ = gkv.download_tail_to_cpu_f16(
                                                     &mut blk.k_cache,
                                                     &mut blk.v_cache,
                                                 );
@@ -1681,7 +3084,7 @@ impl Gemma4NativeEngine {
                                 for blk in &mut self.blocks {
                                     if blk.has_kv {
                                         if let Some(ref gkv) = blk.gpu_kv {
-                                            let _ = gkv.download_tail_to_cpu_f32(
+                                            let _ = gkv.download_tail_to_cpu_f16(
                                                 &mut blk.k_cache,
                                                 &mut blk.v_cache,
                                             );
@@ -1709,7 +3112,7 @@ impl Gemma4NativeEngine {
             // - For siste prefill-chunk (seq_len > 1): kjør kun siste token gjennom delte lag -> 2.3x raskere TTFT!
             if il == self.n_layer_kv_from_start && self.n_layer_kv_from_start < n_layers {
                 if !compute_logits {
-                    return Ok(Vec::new());
+                    return Ok(Gemma4ForwardOut::Empty);
                 }
                 if cur_seq_len > 1 {
                     let last_off = (cur_seq_len - 1) * n_embd;
@@ -1726,23 +3129,19 @@ impl Gemma4NativeEngine {
             let n_heads = self.blocks[il].n_heads;
             let n_kv_heads = self.blocks[il].n_kv_heads;
             let head_dim = self.blocks[il].head_dim;
-            let rope_dim = self.blocks[il].rope_dim;
-            let rope_base = if is_swa {
-                self.rope_freq_base_swa
-            } else {
-                self.rope_freq_base_full
-            };
-            let freq_factors = if is_swa {
-                None
-            } else {
-                self.rope_freqs_full.as_deref()
-            };
 
-            let normed = rms_norm_rows(&x, &self.blocks[il].attn_norm, rms_eps);
+            self.cpu_scratch.normed.resize(cur_seq_len * n_embd, 0.0);
+            rms_norm_rows_into(
+                &x,
+                &self.blocks[il].attn_norm,
+                rms_eps,
+                &mut self.cpu_scratch.normed[..cur_seq_len * n_embd],
+            );
+            let normed = &self.cpu_scratch.normed[..cur_seq_len * n_embd];
 
             // Q, K, V projeksjoner
             let (mut q, k_opt, v_opt) = if let Some(ref wqkv) = self.blocks[il].attn_qkv {
-                let qkv = wqkv.matmul_batched(&normed, cur_seq_len, n_embd)?;
+                let qkv = wqkv.matmul_batched(normed, cur_seq_len, n_embd)?;
                 let q_dim = n_heads * head_dim;
                 let kv_dim = n_kv_heads * head_dim;
                 let stride = q_dim + 2 * kv_dim;
@@ -1779,7 +3178,7 @@ impl Gemma4NativeEngine {
                             wq,
                             wk,
                             wv,
-                            &normed,
+                            normed,
                             cur_seq_len,
                             n_embd,
                         )?;
@@ -1789,7 +3188,7 @@ impl Gemma4NativeEngine {
                         let (q_b, k_b) = MmapWeight::matmul_pair_same_input(
                             wq,
                             wk,
-                            &normed,
+                            normed,
                             cur_seq_len,
                             n_embd,
                         )?;
@@ -1797,28 +3196,35 @@ impl Gemma4NativeEngine {
                         (q_b, Some(k_b), Some(v_b))
                     }
                 } else {
-                    let q_b = wq.matmul_batched(&normed, cur_seq_len, n_embd)?;
+                    let q_b = wq.matmul_batched(normed, cur_seq_len, n_embd)?;
                     (q_b, None, None)
                 }
             };
 
-            // Q RMSNorm + Proportional/SWA NEOX RoPE
+            // Q RMSNorm + AVX2 Forhåndsberegnet NEOX RoPE (0 `powf` / 0 `sin_cos` per hode/lag!)
             rms_norm_inplace(&mut q, &self.blocks[il].attn_q_norm, rms_eps);
             for s in 0..cur_seq_len {
                 let pos = cur_start_pos + s;
+                let (cos_tab, sin_tab) = if is_swa {
+                    self.cpu_scratch.ensure_rope_swa(pos, &self.rope_inv_freq_swa);
+                    (&self.cpu_scratch.rope_cos_swa[..], &self.cpu_scratch.rope_sin_swa[..])
+                } else {
+                    self.cpu_scratch.ensure_rope_full(pos, &self.rope_inv_freq_full);
+                    (&self.cpu_scratch.rope_cos_full[..], &self.cpu_scratch.rope_sin_full[..])
+                };
                 for h in 0..n_heads {
                     let base = (s * n_heads + h) * head_dim;
-                    apply_rope_neox_single_row(
-                        &mut q[base..base + head_dim],
-                        pos,
-                        rope_dim,
-                        rope_base,
-                        freq_factors,
-                    );
+                    unsafe {
+                        apply_rope_neox_cached_avx2(
+                            &mut q[base..base + head_dim],
+                            cos_tab,
+                            sin_tab,
+                        );
+                    }
                 }
             }
 
-            // K RMSNorm + Unweighted V RMSNorm + K RoPE + KV-cache oppdatering
+            // K RMSNorm + Unweighted V RMSNorm + K RoPE + FP16 KV-cache oppdatering (lat vekst: 0 OOM!)
             if has_kv {
                 let mut k = k_opt.unwrap();
                 let mut v = v_opt.unwrap();
@@ -1830,31 +3236,45 @@ impl Gemma4NativeEngine {
 
                 for s in 0..cur_seq_len {
                     let pos = cur_start_pos + s;
+                    let (cos_tab, sin_tab) = if is_swa {
+                        self.cpu_scratch.ensure_rope_swa(pos, &self.rope_inv_freq_swa);
+                        (&self.cpu_scratch.rope_cos_swa[..], &self.cpu_scratch.rope_sin_swa[..])
+                    } else {
+                        self.cpu_scratch.ensure_rope_full(pos, &self.rope_inv_freq_full);
+                        (&self.cpu_scratch.rope_cos_full[..], &self.cpu_scratch.rope_sin_full[..])
+                    };
                     for kh in 0..n_kv_heads {
                         let base = (s * n_kv_heads + kh) * head_dim;
-                        apply_rope_neox_single_row(
-                            &mut k[base..base + head_dim],
-                            pos,
-                            rope_dim,
-                            rope_base,
-                            freq_factors,
-                        );
+                        unsafe {
+                            apply_rope_neox_cached_avx2(
+                                &mut k[base..base + head_dim],
+                                cos_tab,
+                                sin_tab,
+                            );
+                        }
                     }
                 }
 
-                // Forhåndsreserver KV-cache ved første bruk for å unngå gjentatte reallokeringer
+                // Konverter til FP16 med maskinvare F16C og legg til i FP16 KV-cache (lat reservasjon!)
+                let elems = k.len();
+                self.cpu_scratch.k_f16_tmp.resize(elems, 0);
+                self.cpu_scratch.v_f16_tmp.resize(elems, 0);
+                unsafe {
+                    f32_to_f16_slice_avx2(&k, &mut self.cpu_scratch.k_f16_tmp[..elems]);
+                    f32_to_f16_slice_avx2(&v, &mut self.cpu_scratch.v_f16_tmp[..elems]);
+                }
                 let blk = &mut self.blocks[il];
                 if blk.k_cache.capacity() == 0 {
-                    let reserve_tokens = if is_swa { 2048 } else { 4096 };
-                    let cap = reserve_tokens * n_kv_heads * head_dim;
+                    // Lat 256-tokens reservasjon (halvert pga FP16 -> ~256 KB i stedet for 16 MB per lag!)
+                    let cap = (cur_seq_len.max(256)) * n_kv_heads * head_dim;
                     blk.k_cache.reserve(cap);
                     blk.v_cache.reserve(cap);
                 }
-                blk.k_cache.extend_from_slice(&k);
-                blk.v_cache.extend_from_slice(&v);
+                blk.k_cache.extend_from_slice(&self.cpu_scratch.k_f16_tmp[..elems]);
+                blk.v_cache.extend_from_slice(&self.cpu_scratch.v_f16_tmp[..elems]);
             }
 
-            // Self-Attention (leser enten egen KV-cache eller delt kv_source KV-cache)
+            // GQA-Gruppert FP16 F16C Self-Attention (leser k_t og v_t ÉN gang for alle gqa_ratio Q-hoder -> 4x-16x raskere!)
             // Merk: Gemma 4 bruker f_attention_scale = 1.0 (ingen 1/sqrt(head_dim)!)
             let src_blk = &self.blocks[kv_source];
             let k_cache_ref = &src_blk.k_cache;
@@ -1864,7 +3284,10 @@ impl Gemma4NativeEngine {
             let gqa_ratio = (n_heads / n_kv_heads).max(1);
             let sliding_win = self.sliding_window;
 
-            let mut attn_out = vec![0.0f32; cur_seq_len * n_heads * head_dim];
+            let attn_elems = cur_seq_len * n_heads * head_dim;
+            self.cpu_scratch.attn_out.resize(attn_elems, 0.0);
+            self.cpu_scratch.attn_out[..attn_elems].fill(0.0);
+
             for s in 0..cur_seq_len {
                 let q_pos = cur_start_pos + s;
                 let end_t = (q_pos + 1).min(total_seq);
@@ -1875,73 +3298,225 @@ impl Gemma4NativeEngine {
                 };
                 let win_len = end_t.saturating_sub(start_t);
                 let q_s = &q[s * n_heads * head_dim..(s + 1) * n_heads * head_dim];
-                let out_s = &mut attn_out[s * n_heads * head_dim..(s + 1) * n_heads * head_dim];
+                let out_s = &mut self.cpu_scratch.attn_out
+                    [s * n_heads * head_dim..(s + 1) * n_heads * head_dim];
 
-                let compute_head = |h: usize, out_h: &mut [f32]| {
-                    let kh = h / gqa_ratio;
-                    let q_h = &q_s[h * head_dim..(h + 1) * head_dim];
-                    let mut stack_scores = [0.0f32; 2048];
-                    let mut heap_scores;
-                    let scores: &mut [f32] = if win_len <= 2048 {
-                        &mut stack_scores[..win_len]
-                    } else {
-                        heap_scores = vec![0.0f32; win_len];
-                        &mut heap_scores[..]
-                    };
-                    let mut max_score = f32::NEG_INFINITY;
-                    for (idx, t) in (start_t..end_t).enumerate() {
-                        let k_off = (t * n_kv_heads + kh) * head_dim;
-                        let k_t = &k_cache_ref[k_off..k_off + head_dim];
-                        // Attention scale = 1.0 i Gemma 4!
-                        let sc = unsafe { vec_dot_f32_avx2(q_h, k_t) };
-                        scores[idx] = sc;
-                        if sc > max_score {
-                            max_score = sc;
+                let group_stride = gqa_ratio * head_dim;
+                let compute_kv_group = |kh: usize, out_group: &mut [f32]| {
+                    let h_base = kh * gqa_ratio;
+                    let mut g = 0usize;
+                    // 4-veis GQA-gruppering (f.eks. Gemma 4 Full-attention gqa_ratio=8 -> 2x4!)
+                    while g + 4 <= gqa_ratio {
+                        let q0 = &q_s[(h_base + g) * head_dim..(h_base + g + 1) * head_dim];
+                        let q1 = &q_s[(h_base + g + 1) * head_dim..(h_base + g + 2) * head_dim];
+                        let q2 = &q_s[(h_base + g + 2) * head_dim..(h_base + g + 3) * head_dim];
+                        let q3 = &q_s[(h_base + g + 3) * head_dim..(h_base + g + 4) * head_dim];
+                        let mut s_stack = [0.0f32; 4 * 512];
+                        let mut s_heap;
+                        let scores: &mut [f32] = if win_len <= 512 {
+                            &mut s_stack[..4 * win_len]
+                        } else {
+                            s_heap = vec![0.0f32; 4 * win_len];
+                            &mut s_heap[..]
+                        };
+                        let mut m0 = f32::NEG_INFINITY;
+                        let mut m1 = f32::NEG_INFINITY;
+                        let mut m2 = f32::NEG_INFINITY;
+                        let mut m3 = f32::NEG_INFINITY;
+                        for (idx, t) in (start_t..end_t).enumerate() {
+                            let k_off = (t * n_kv_heads + kh) * head_dim;
+                            let k_t = &k_cache_ref[k_off..k_off + head_dim];
+                            let (d0, d1, d2, d3) =
+                                unsafe { gqa_dot_f32_f16_x4_avx2(q0, q1, q2, q3, k_t) };
+                            scores[idx * 4] = d0;
+                            scores[idx * 4 + 1] = d1;
+                            scores[idx * 4 + 2] = d2;
+                            scores[idx * 4 + 3] = d3;
+                            if d0 > m0 { m0 = d0; }
+                            if d1 > m1 { m1 = d1; }
+                            if d2 > m2 { m2 = d2; }
+                            if d3 > m3 { m3 = d3; }
                         }
-                    }
-                    let mut sum_exp = 0.0f32;
-                    for sc in scores.iter_mut() {
-                        *sc = (*sc - max_score).exp();
-                        sum_exp += *sc;
-                    }
-                    let inv_sum = 1.0f32 / sum_exp.max(1e-12);
-                    for (idx, t) in (start_t..end_t).enumerate() {
-                        let att = scores[idx] * inv_sum;
-                        let v_off = (t * n_kv_heads + kh) * head_dim;
-                        let v_t = &v_cache_ref[v_off..v_off + head_dim];
-                        unsafe {
-                            vec_axpy_f32_avx2(out_h, att, v_t);
+                        let (mut sum0, mut sum1, mut sum2, mut sum3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                        for idx in 0..win_len {
+                            let e0 = (scores[idx * 4] - m0).exp();
+                            let e1 = (scores[idx * 4 + 1] - m1).exp();
+                            let e2 = (scores[idx * 4 + 2] - m2).exp();
+                            let e3 = (scores[idx * 4 + 3] - m3).exp();
+                            scores[idx * 4] = e0;
+                            scores[idx * 4 + 1] = e1;
+                            scores[idx * 4 + 2] = e2;
+                            scores[idx * 4 + 3] = e3;
+                            sum0 += e0;
+                            sum1 += e1;
+                            sum2 += e2;
+                            sum3 += e3;
                         }
+                        let (i0, i1, i2, i3) = (
+                            1.0f32 / sum0.max(1e-12),
+                            1.0f32 / sum1.max(1e-12),
+                            1.0f32 / sum2.max(1e-12),
+                            1.0f32 / sum3.max(1e-12),
+                        );
+                        let (o01, o23) = out_group[g * head_dim..(g + 4) * head_dim]
+                            .split_at_mut(2 * head_dim);
+                        let (o0, o1) = o01.split_at_mut(head_dim);
+                        let (o2, o3) = o23.split_at_mut(head_dim);
+                        for (idx, t) in (start_t..end_t).enumerate() {
+                            let v_off = (t * n_kv_heads + kh) * head_dim;
+                            let v_t = &v_cache_ref[v_off..v_off + head_dim];
+                            unsafe {
+                                gqa_axpy_f32_f16_x4_avx2(
+                                    o0,
+                                    o1,
+                                    o2,
+                                    o3,
+                                    scores[idx * 4] * i0,
+                                    scores[idx * 4 + 1] * i1,
+                                    scores[idx * 4 + 2] * i2,
+                                    scores[idx * 4 + 3] * i3,
+                                    v_t,
+                                );
+                            }
+                        }
+                        g += 4;
+                    }
+                    // 2-veis GQA-gruppering (Gemma 4 SWA gqa_ratio=2!)
+                    while g + 2 <= gqa_ratio {
+                        let q0 = &q_s[(h_base + g) * head_dim..(h_base + g + 1) * head_dim];
+                        let q1 = &q_s[(h_base + g + 1) * head_dim..(h_base + g + 2) * head_dim];
+                        let mut s_stack = [0.0f32; 2 * 1024];
+                        let mut s_heap;
+                        let scores: &mut [f32] = if win_len <= 1024 {
+                            &mut s_stack[..2 * win_len]
+                        } else {
+                            s_heap = vec![0.0f32; 2 * win_len];
+                            &mut s_heap[..]
+                        };
+                        let (mut m0, mut m1) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+                        for (idx, t) in (start_t..end_t).enumerate() {
+                            let k_off = (t * n_kv_heads + kh) * head_dim;
+                            let k_t = &k_cache_ref[k_off..k_off + head_dim];
+                            let (d0, d1) = unsafe { gqa_dot_f32_f16_x2_avx2(q0, q1, k_t) };
+                            scores[idx * 2] = d0;
+                            scores[idx * 2 + 1] = d1;
+                            if d0 > m0 { m0 = d0; }
+                            if d1 > m1 { m1 = d1; }
+                        }
+                        let (mut sum0, mut sum1) = (0.0f32, 0.0f32);
+                        for idx in 0..win_len {
+                            let e0 = (scores[idx * 2] - m0).exp();
+                            let e1 = (scores[idx * 2 + 1] - m1).exp();
+                            scores[idx * 2] = e0;
+                            scores[idx * 2 + 1] = e1;
+                            sum0 += e0;
+                            sum1 += e1;
+                        }
+                        let (i0, i1) = (1.0f32 / sum0.max(1e-12), 1.0f32 / sum1.max(1e-12));
+                        let (o0, o1) =
+                            out_group[g * head_dim..(g + 2) * head_dim].split_at_mut(head_dim);
+                        for (idx, t) in (start_t..end_t).enumerate() {
+                            let v_off = (t * n_kv_heads + kh) * head_dim;
+                            let v_t = &v_cache_ref[v_off..v_off + head_dim];
+                            unsafe {
+                                gqa_axpy_f32_f16_x2_avx2(
+                                    o0,
+                                    o1,
+                                    scores[idx * 2] * i0,
+                                    scores[idx * 2 + 1] * i1,
+                                    v_t,
+                                );
+                            }
+                        }
+                        g += 2;
+                    }
+                    // Resterende enkelt-hode
+                    while g < gqa_ratio {
+                        let q_h = &q_s[(h_base + g) * head_dim..(h_base + g + 1) * head_dim];
+                        let mut s_stack = [0.0f32; 2048];
+                        let mut s_heap;
+                        let scores: &mut [f32] = if win_len <= 2048 {
+                            &mut s_stack[..win_len]
+                        } else {
+                            s_heap = vec![0.0f32; win_len];
+                            &mut s_heap[..]
+                        };
+                        let mut max_score = f32::NEG_INFINITY;
+                        for (idx, t) in (start_t..end_t).enumerate() {
+                            let k_off = (t * n_kv_heads + kh) * head_dim;
+                            let k_t = &k_cache_ref[k_off..k_off + head_dim];
+                            let sc = unsafe { vec_dot_f32_f16_avx2(q_h, k_t) };
+                            scores[idx] = sc;
+                            if sc > max_score { max_score = sc; }
+                        }
+                        let mut sum_exp = 0.0f32;
+                        for sc in scores.iter_mut() {
+                            *sc = (*sc - max_score).exp();
+                            sum_exp += *sc;
+                        }
+                        let inv_sum = 1.0f32 / sum_exp.max(1e-12);
+                        let out_h = &mut out_group[g * head_dim..(g + 1) * head_dim];
+                        for (idx, t) in (start_t..end_t).enumerate() {
+                            let v_off = (t * n_kv_heads + kh) * head_dim;
+                            let v_t = &v_cache_ref[v_off..v_off + head_dim];
+                            unsafe {
+                                vec_axpy_f32_f16_avx2(out_h, scores[idx] * inv_sum, v_t);
+                            }
+                        }
+                        g += 1;
                     }
                 };
 
-                // Unngå Rayon tråd-barriere overhead på kort kontekst (f.eks. 8 hoder × <128 tokens)
-                if n_heads * win_len < 1024 {
-                    for (h, out_h) in out_s.chunks_mut(head_dim).enumerate() {
-                        compute_head(h, out_h);
+                if n_heads * win_len < 1536 || n_kv_heads < 2 {
+                    for (kh, out_group) in out_s.chunks_mut(group_stride).enumerate() {
+                        compute_kv_group(kh, out_group);
                     }
                 } else {
                     out_s
-                        .par_chunks_mut(head_dim)
+                        .par_chunks_mut(group_stride)
                         .enumerate()
-                        .for_each(|(h, out_h)| compute_head(h, out_h));
+                        .for_each(|(kh, out_group)| compute_kv_group(kh, out_group));
                 }
             }
 
-            let mut proj = self.blocks[il]
-                .attn_output
-                .matmul_batched(&attn_out, cur_seq_len, n_heads * head_dim)?;
-            rms_norm_inplace(&mut proj, &self.blocks[il].attn_post_norm, rms_eps);
+            let proj_elems = cur_seq_len * n_embd;
+            self.cpu_scratch.proj.resize(proj_elems, 0.0);
+            self.blocks[il].attn_output.matmul_batched_into(
+                &self.cpu_scratch.attn_out[..attn_elems],
+                cur_seq_len,
+                n_heads * head_dim,
+                &mut self.cpu_scratch.proj[..proj_elems],
+            )?;
+            rms_norm_inplace(
+                &mut self.cpu_scratch.proj[..proj_elems],
+                &self.blocks[il].attn_post_norm,
+                rms_eps,
+            );
             // attn_res = x + proj
             unsafe {
-                vec_add_f32_avx2(&mut x, &proj);
+                vec_add_f32_avx2(&mut x, &self.cpu_scratch.proj[..proj_elems]);
             }
 
             // Feed-Forward Network (Dense GeGLU eller Parallell Shared GeGLU + MoE GeGLU med ekte GPU+CPU-overlapp!)
             let mut ffn_out = if let Some(ref moe) = self.blocks[il].moe {
-                // 1) Klargjør input for både Shared Dense MLP og MoE Router + Eksperter
-                let mlp_in = rms_norm_rows(&x, &self.blocks[il].ffn_norm, rms_eps);
-                let moe_in = rms_norm_rows(&x, &moe.pre_ffw_norm_2, rms_eps);
+                // 1) Klargjør input for både Shared Dense MLP og MoE Router + Eksperter (gjenbrukt scratch!)
+                let emb_elems = cur_seq_len * n_embd;
+                self.cpu_scratch.mlp_in.resize(emb_elems, 0.0);
+                self.cpu_scratch.moe_in.resize(emb_elems, 0.0);
+                rms_norm_rows_into(
+                    &x,
+                    &self.blocks[il].ffn_norm,
+                    rms_eps,
+                    &mut self.cpu_scratch.mlp_in[..emb_elems],
+                );
+                rms_norm_rows_into(
+                    &x,
+                    &moe.pre_ffw_norm_2,
+                    rms_eps,
+                    &mut self.cpu_scratch.moe_in[..emb_elems],
+                );
+                let mlp_in = &self.cpu_scratch.mlp_in[..emb_elems];
+                let moe_in = &self.cpu_scratch.moe_in[..emb_elems];
 
                 // 2) Kjør den lille MoE-routeren FØRST (~20 µs på GPU) slik at vi vet nøyaktig
                 //    hvilke 8 eksperter som er aktive og kan starte GPU Shared MLP + GPU-eksperter
@@ -2277,12 +3852,18 @@ impl Gemma4NativeEngine {
                 }
                 cur_mlp
             } else {
-                let ffn_in = rms_norm_rows(&x, &self.blocks[il].ffn_norm, rms_eps);
+                self.cpu_scratch.normed.resize(cur_seq_len * n_embd, 0.0);
+                rms_norm_rows_into(
+                    &x,
+                    &self.blocks[il].ffn_norm,
+                    rms_eps,
+                    &mut self.cpu_scratch.normed[..cur_seq_len * n_embd],
+                );
                 MmapWeight::ffn_geglu_batched(
                     &self.blocks[il].ffn_gate,
                     &self.blocks[il].ffn_up,
                     &self.blocks[il].ffn_down,
-                    &ffn_in,
+                    &self.cpu_scratch.normed[..cur_seq_len * n_embd],
                     cur_seq_len,
                     n_embd,
                 )?
@@ -2356,40 +3937,16 @@ impl Gemma4NativeEngine {
         drop(inp_per_layer);
 
         if !compute_logits {
-            return Ok(Vec::new());
+            return Ok(Gemma4ForwardOut::Empty);
         }
 
         let last_hidden = &x[(cur_seq_len - 1) * n_embd..cur_seq_len * n_embd];
-        // Kjør siste output_norm + 262k lm_head + GPU logit_softcap i ÉN GPU-rundtur dersom output ligger i VRAM!
-        if let (Some(ref on_gpu), Some(ref out_gpu)) = (&self.output_norm_gpu, &self.output.gpu_buf) {
-            if let Some(cuda) = crate::gpu::CudaEngine::global() {
-                if let Some(mut session) = cuda.begin_decode_session(last_hidden) {
-                    let vocab_size = self.output.dims[0];
-                    if let Some(logits) = session.finish_logits(
-                        on_gpu,
-                        out_gpu,
-                        n_embd,
-                        vocab_size,
-                        rms_eps,
-                        self.final_logit_softcapping,
-                    ) {
-                        return Ok(logits);
-                    }
-                }
-            }
-        }
-
-        let normed_last = rms_norm_rows(last_hidden, &self.output_norm, rms_eps);
-        let mut logits = self.output.matmul_batched(&normed_last, 1, n_embd)?;
-
-        if self.final_logit_softcapping > 0.0 {
-            let cap = self.final_logit_softcapping;
-            let inv_cap = 1.0f32 / cap;
-            for v in logits.iter_mut() {
-                *v = cap * (*v * inv_cap).tanh();
-            }
-        }
-
-        Ok(logits)
+        self.finish_output_head_from_host(last_hidden, fast_sample)
     }
+}
+
+enum Gemma4ForwardOut {
+    Logits(Vec<f32>),
+    FastToken(u32),
+    Empty,
 }

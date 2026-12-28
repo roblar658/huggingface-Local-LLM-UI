@@ -11,4 +11,6 @@ cache/
 *.msi
 *.wixobj
 *.wixpdb
+**/__pycache__/
+*.pyc
 

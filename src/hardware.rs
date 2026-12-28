@@ -154,13 +154,16 @@ impl ResourceGovernor {
             .map(|n| n.get())
             .unwrap_or(4)
             .max(1);
+        let sys_info = System::new();
+        let physical_cores = sys_info.physical_core_count().unwrap_or(total_cores).max(1);
 
-        // Trygt under maksimalt: bruk nesten alle kjerner (spesielt viktig når lag er fordelt mellom GPU og CPU),
-        // men hold alltid 2 tråder ledig til Windows, UI og CUDA-driveren på 6+ kjerne-CPUer.
-        let submax_threads = if total_cores <= 2 {
+        // På moderne Hyper-Threading / Hybrid P+E CPU-er (f.eks. Intel i7-13620H 10 fysiske / 16 logiske)
+        // gir 1 tråd per fysiske kjerne HØYERE AVX2+FMA DDR5-båndbredde (unngår HT-kamp om FMA-porter og L1d-cache)
+        // samtidig som logiske tråder holdes fri til Windows, UI og CUDA-driveren!
+        let submax_threads = if physical_cores >= 4 && physical_cores < total_cores {
+            physical_cores
+        } else if total_cores <= 2 {
             1
-        } else if total_cores <= 4 {
-            total_cores - 1
         } else if total_cores <= 8 {
             total_cores - 1
         } else {
